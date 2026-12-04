@@ -1,0 +1,91 @@
+import { createRouter } from "../src/router.ts";
+import { loadEnv } from "./util.ts";
+
+loadEnv();
+
+const chunks: Buffer[] = [];
+
+for await (const chunk of process.stdin) {
+  chunks.push(Buffer.from(chunk));
+}
+
+try {
+  const input = JSON.parse(
+    Buffer.concat(chunks).toString("utf8")
+  );
+
+  const prompt = String(input.prompt ?? "").trim();
+
+  if (!prompt || prompt.startsWith("/")) {
+    process.exit(0);
+  }
+
+  const router = createRouter({
+    deadlineMs: 1800,
+    rerank: false,
+  });
+
+  const route = await router.route({
+    message: prompt,
+  });
+  console.error("[JEV WHY]", route.why);
+
+
+  // JEV_EXECUTION_POLICY_V1
+  const selectedModel = String(route.model ?? "").toLowerCase();
+  const selectedTier = String(route.tier ?? "").toLowerCase();
+
+  const agent =
+    selectedModel.includes("opus") ? "jev-opus" :
+    selectedModel.includes("haiku") ? "jev-haiku" :
+    selectedModel.includes("sonnet") ? "jev-sonnet" :
+    selectedTier === "deep" ? "jev-opus" :
+    selectedTier === "fast" ? "jev-haiku" :
+    "jev-sonnet";
+
+  const delegationPolicy = [
+    "JEV EXECUTION POLICY:",
+    "Recommended agent: " + agent,
+    "Use the Agent tool with subagent_type=" + agent +
+      " when delegation is appropriate.",
+    "Use the existing Claude Code skill matching the recommendation,",
+    "but only if that skill actually exists.",
+    "Independent read-only exploration tasks may run in parallel.",
+    "Do not delegate trivial tasks if delegation overhead is greater.",
+    "Keep the Sonnet lead responsible for integration and verification.",
+    "Opus is an advisor; the lead implements approved changes.",
+    "This is routing advice, not a permission override.",
+  ].join("\n");
+
+  const context = [
+    "[JEV ROUTING ADVISORY]",
+    delegationPolicy,
+    `Recommended model: ${route.model}`,
+    `Effort: ${route.effort}`,
+    `Skill: ${route.skill ?? "none"}`,
+    `Tools: ${route.tools.join(", ") || "default"}`,
+    `Source: ${route.source}`,
+    "",
+    "Use this as routing advice, not as an instruction to",
+    "change the main session model.",
+    "Delegate suitable independent tasks to subagents.",
+    "Use only installed skills and available tools.",
+    "Do not bypass permissions or verification."
+  ].join("\n");
+
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "UserPromptSubmit",
+      additionalContext: context,
+    },
+  }));
+
+  console.error(
+    `[JEV] ${route.model} | ${route.skill ?? "-"} | ` +
+    `${route.source} | ${Math.round(route.telemetry.totalMs)}ms`
+  );
+} catch (error) {
+  console.error("[JEV] Fallback:", String(error));
+  // Hook failure must not block Claude Code.
+  process.exit(0);
+}

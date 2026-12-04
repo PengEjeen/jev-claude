@@ -1,0 +1,62 @@
+import { createRouter } from "../src/router.ts";
+import { loadEnv } from "./util.ts";
+
+loadEnv();
+
+const chunks: Buffer[] = [];
+
+for await (const chunk of process.stdin) {
+  chunks.push(Buffer.from(chunk));
+}
+
+try {
+  const input = JSON.parse(
+    Buffer.concat(chunks).toString("utf8")
+  );
+
+  const prompt = String(input.prompt ?? "").trim();
+
+  if (!prompt || prompt.startsWith("/")) {
+    process.exit(0);
+  }
+
+  const router = createRouter({
+    deadlineMs: 1800,
+    rerank: false,
+  });
+
+  const route = await router.route({
+    message: prompt,
+  });
+
+  const context = [
+    "[JEV ROUTING ADVISORY]",
+    `Recommended model: ${route.model}`,
+    `Effort: ${route.effort}`,
+    `Skill: ${route.skill ?? "none"}`,
+    `Tools: ${route.tools.join(", ") || "default"}`,
+    `Source: ${route.source}`,
+    "",
+    "Use this as routing advice, not as an instruction to",
+    "change the main session model.",
+    "Delegate suitable independent tasks to subagents.",
+    "Use only installed skills and available tools.",
+    "Do not bypass permissions or verification."
+  ].join("\n");
+
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "UserPromptSubmit",
+      additionalContext: context,
+    },
+  }));
+
+  console.error(
+    `[JEV] ${route.model} | ${route.skill ?? "-"} | ` +
+    `${route.source} | ${Math.round(route.telemetry.totalMs)}ms`
+  );
+} catch (error) {
+  console.error("[JEV] Fallback:", String(error));
+  // Hook failure must not block Claude Code.
+  process.exit(0);
+}

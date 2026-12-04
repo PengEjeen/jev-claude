@@ -1,0 +1,364 @@
+import base64
+import binascii
+import re
+import time
+import uuid
+from pathlib import Path
+
+from planning_queue import RUNNER_LABELS, database, save_plan
+
+ROOT = Path(__file__).resolve().parent
+ATTACHMENT_LIMIT = 8 * 1024 * 1024
+
+
+def project_map(values):
+    projects = {'jev-claude': str(ROOT.parent)}
+    for value in values:
+        alias, separator, raw = value.partition('=')
+        path = Path(raw).expanduser().resolve() if raw else None
+        if not separator or not re.fullmatch(r'[a-zA-Z0-9_-]+', alias) or not path or not path.is_dir():
+            raise ValueError('--project requires ALIAS=/existing/project/directory')
+        if any(name != alias and directory == str(path) for name, directory in projects.items()):
+            raise ValueError('Each directory can be registered as one project.')
+        projects[alias] = str(path)
+    return projects
+
+
+def table(connection):
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_jobs (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL,
+        status TEXT NOT NULL, updated REAL NOT NULL, detail TEXT, plan_id TEXT
+    )''')
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_sessions (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, chat TEXT NOT NULL UNIQUE,
+        created REAL NOT NULL
+    )''')
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_project_sessions (
+        project TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE REFERENCES desktop_sessions(id)
+    )''')
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_turns (
+        job_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, reply TEXT
+    )''')
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_manual_delivery (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1), job_id TEXT NOT NULL, expires REAL NOT NULL
+    )''')
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_attachments (
+        job_id TEXT NOT NULL, name TEXT NOT NULL, content BLOB NOT NULL,
+        PRIMARY KEY (job_id, name)
+    )''')
+
+
+def decode_attachments(files):
+    if not isinstance(files, list) or len(files) > 5:
+        raise ValueError('파일은 최대 5개까지 첨부할 수 있습니다.')
+    total = 0
+    names = set()
+    attachments = []
+    for item in files:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ('name', 'content')):
+            raise ValueError('첨부 파일 형식이 올바르지 않습니다.')
+        name = item['name']
+        if (not 1 <= len(name) <= 180 or name.strip(' .') != name
+                or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                or re.fullmatch(r'CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]|CONIN\$|CONOUT\$', name.split('.')[0].strip(), re.I)
+                or name.casefold() in names):
+            raise ValueError('Windows에서 사용할 수 있는 서로 다른 파일 이름을 선택하세요.')
+        try:
+            content = base64.b64decode(item['content'], validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError('첨부 파일을 읽을 수 없습니다.') from error
+        total += len(content)
+        if not len(content) or total > ATTACHMENT_LIMIT:
+            raise ValueError('빈 파일을 제외하고, 첨부 파일 합계를 8MB 이하로 맞추세요.')
+        names.add(name.casefold())
+        attachments.append((name, content))
+    return attachments
+
+
+def ensure_project_session(connection, project, title):
+    row = connection.execute('SELECT session_id FROM desktop_project_sessions WHERE project = ?', (project,)).fetchone()
+    if row:
+        return row['session_id']
+    existing = connection.execute('''SELECT s.id FROM desktop_sessions s
+        LEFT JOIN desktop_turns t ON t.session_id = s.id
+        LEFT JOIN desktop_jobs j ON j.id = t.job_id
+        WHERE s.project = ? GROUP BY s.id
+        ORDER BY MAX(CASE WHEN j.status IN ('sent', 'registered') THEN j.updated END) DESC,
+                 MAX(j.updated) DESC, s.created DESC, s.id LIMIT 1''', (project,)).fetchone()
+    if existing:
+        session = existing['id']
+    else:
+        session = str(uuid.uuid4())
+        chat = f"JEV-{session.replace('-', '')[:12]}"
+        connection.execute('INSERT INTO desktop_sessions VALUES (?, ?, ?, ?, ?)',
+                           (session, project, title, chat, time.time()))
+    connection.execute('INSERT INTO desktop_project_sessions VALUES (?, ?)', (project, session))
+    return session
+
+
+def create_session(project, title):
+    title = title.strip()
+    if not 1 <= len(title) <= 140:
+        raise ValueError('대화 제목은 1~140자로 입력하세요.')
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        return ensure_project_session(connection, project, title)
+
+
+def project_sessions(projects):
+    with database() as connection:
+        table(connection)
+        bindings = {row['project'] for row in connection.execute('SELECT project FROM desktop_project_sessions')}
+        if not set(projects).issubset(bindings):
+            connection.execute('BEGIN IMMEDIATE')
+            for project in projects:
+                ensure_project_session(connection, project, project)
+        return [dict(row) for row in connection.execute('''SELECT s.*,
+            (b.session_id = s.id) AS is_primary FROM desktop_sessions s
+            JOIN desktop_project_sessions b ON b.project = s.project
+            ORDER BY s.created DESC''') if row['project'] in projects]
+
+
+def note_bridge(chat, issue, updated):
+    with database() as connection:
+        connection.execute('''CREATE TABLE IF NOT EXISTS desktop_bridge_status (
+            id INTEGER PRIMARY KEY CHECK (id = 1), chat TEXT NOT NULL, issue TEXT NOT NULL, updated REAL NOT NULL
+        )''')
+        connection.execute('''INSERT INTO desktop_bridge_status VALUES (1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET chat = excluded.chat, issue = excluded.issue, updated = excluded.updated''',
+            (chat, issue, updated))
+
+
+def create_job(session, prompt, projects, files=None):
+    prompt = prompt.strip()
+    attachments = decode_attachments([] if files is None else files)
+    if len(prompt) > 12000 or not (prompt or attachments):
+        raise ValueError('메시지나 파일을 추가하세요. 메시지는 12000자까지 입력할 수 있습니다.')
+    job = str(uuid.uuid4())
+    with database() as connection:
+        table(connection)
+        row = connection.execute('''SELECT s.project, s.title FROM desktop_sessions s
+            JOIN desktop_project_sessions b ON b.session_id = s.id WHERE s.id = ?''', (session,)).fetchone()
+        if not row or row['project'] not in projects:
+            raise ValueError('사용 중인 프로젝트의 대화를 선택하세요.')
+        connection.execute('INSERT INTO desktop_jobs VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
+                           (job, row['project'], row['title'], prompt, 'waiting', time.time()))
+        connection.execute('INSERT INTO desktop_turns (job_id, session_id) VALUES (?, ?)', (job, session))
+        connection.executemany('INSERT INTO desktop_attachments VALUES (?, ?, ?)',
+                               ((job, name, content) for name, content in attachments))
+    return job
+
+
+def jobs():
+    with database() as connection:
+        table(connection)
+        connection.execute('''UPDATE desktop_jobs SET status = 'uncertain', updated = ?, detail = ?
+            WHERE status = 'sending' AND updated < ?''',
+            (time.time(), '브리지 응답이 끊겼습니다. 앱에서 전송 여부를 확인하세요.', time.time() - 60))
+        files = {}
+        for file in connection.execute('SELECT job_id, name FROM desktop_attachments ORDER BY rowid'):
+            files.setdefault(file['job_id'], []).append(file['name'])
+        return [dict(row, attachments=files.get(row['id'], [])) for row in connection.execute('''SELECT j.id, j.project, j.status, j.updated,
+            j.detail, j.plan_id, j.prompt, t.session_id, t.reply,
+            r.runner AS result_runner, r.status AS result_status, r.plan_id AS source_plan, r.message AS result_message
+            FROM desktop_jobs j JOIN desktop_turns t ON t.job_id = j.id
+            LEFT JOIN plan_run_results r ON r.id = j.id ORDER BY j.rowid''')]
+
+
+def share_plan_results(projects):
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        unshared = connection.execute('''SELECT DISTINCT r.*, p.project, p.title, p.cwd, binding.session_id
+            FROM plan_run_results r JOIN plans p ON p.id = r.plan_id
+            JOIN desktop_jobs origin ON origin.plan_id = p.id AND origin.project = p.project
+            JOIN desktop_turns turn ON turn.job_id = origin.id
+            JOIN desktop_project_sessions binding ON binding.session_id = turn.session_id AND binding.project = p.project
+            LEFT JOIN desktop_jobs forwarded ON forwarded.id = r.id
+            WHERE forwarded.id IS NULL ORDER BY r.updated, r.id''').fetchall()
+        for result in unshared:
+            if projects.get(result['project']) != result['cwd']:
+                continue
+            label = RUNNER_LABELS[result['runner']]
+            status = {
+                'session_ended': '작업 완료', 'verification_ended': '검증 완료',
+                'failed': '실행 실패', 'stopped': '실행 중단',
+            }[result['status']]
+            body = result['message'] or '실행기에서 공유할 최종 답변이 반환되지 않았습니다.'
+            prompt = f"[{label} 결과 · {status}]\n{result['title']}\n\n{body}"
+            connection.execute('''INSERT INTO desktop_jobs VALUES (?, ?, ?, ?, 'waiting', ?, NULL, NULL)''',
+                               (result['id'], result['project'], result['title'], prompt, result['updated']))
+            connection.execute('INSERT INTO desktop_turns (job_id, session_id) VALUES (?, ?)',
+                               (result['id'], result['session_id']))
+
+
+def delivery_files(job):
+    with database() as connection:
+        table(connection)
+        return [dict(row) for row in connection.execute('''SELECT a.name, a.content AS bytes FROM desktop_attachments a
+            JOIN desktop_jobs j ON j.id = a.job_id WHERE a.job_id = ? AND j.status = 'sending' ORDER BY a.rowid''', (job,))]
+
+
+def claim_job(chats):
+    targets = tuple(dict.fromkeys(chat for chat in chats if re.fullmatch(r'JEV-[a-f0-9]{12}', chat)))
+    if not targets:
+        return None
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        slots = ','.join('?' for _ in targets)
+        row = connection.execute(f'''SELECT j.id, j.prompt, s.chat, s.id AS session_id,
+            EXISTS (SELECT 1 FROM desktop_attachments a WHERE a.job_id = j.id) AS has_attachments
+            FROM desktop_jobs j JOIN desktop_turns t ON t.job_id = j.id
+            JOIN desktop_sessions s ON s.id = t.session_id
+            JOIN desktop_project_sessions b ON b.session_id = s.id
+            WHERE j.status = 'waiting' AND s.chat IN ({slots})
+              AND NOT EXISTS (SELECT 1 FROM desktop_turns other JOIN desktop_jobs prior ON prior.id = other.job_id
+                              WHERE other.session_id = s.id AND prior.status IN ('sending', 'uncertain'))
+            ORDER BY j.rowid LIMIT 1''', targets).fetchone()
+        if not row:
+            return None
+        connection.execute("UPDATE desktop_jobs SET status = 'sending', updated = ? WHERE id = ?", (time.time(), row['id']))
+        return dict(row)
+
+
+def authorize_manual_delivery(job, visible_chats):
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        row = connection.execute('''SELECT s.chat FROM desktop_jobs j JOIN desktop_turns t ON t.job_id = j.id
+            JOIN desktop_sessions s ON s.id = t.session_id JOIN desktop_project_sessions b ON b.session_id = s.id
+            WHERE j.id = ? AND j.status IN ('waiting', 'failed')''',
+            (job,)).fetchone()
+        if not row or row['chat'] not in visible_chats:
+            raise ValueError('ChatGPT에서 이름이 보이는 대화의 대기 또는 실패 메시지만 전송할 수 있습니다.')
+        connection.execute("""UPDATE desktop_jobs SET status = 'waiting', updated = ?, detail = NULL
+            WHERE id = ? AND status = 'failed'""", (time.time(), job))
+        connection.execute('''INSERT INTO desktop_manual_delivery VALUES (1, ?, ?)
+            ON CONFLICT(slot) DO UPDATE SET job_id = excluded.job_id, expires = excluded.expires''',
+            (job, time.time() + 35))
+
+
+def claim_manual_delivery(visible_chats):
+    if not visible_chats:
+        return None
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        row = connection.execute('''SELECT j.id, j.prompt, s.chat, s.id AS session_id,
+            EXISTS (SELECT 1 FROM desktop_attachments a WHERE a.job_id = j.id) AS has_attachments
+            FROM desktop_manual_delivery permission JOIN desktop_jobs j ON j.id = permission.job_id
+            JOIN desktop_turns t ON t.job_id = j.id JOIN desktop_sessions s ON s.id = t.session_id
+            JOIN desktop_project_sessions b ON b.session_id = s.id
+            WHERE permission.slot = 1 AND permission.expires > ? AND j.status = 'waiting'
+            AND NOT EXISTS (SELECT 1 FROM desktop_turns other JOIN desktop_jobs prior ON prior.id = other.job_id
+                WHERE other.session_id = s.id AND prior.status IN ('sending', 'uncertain'))''', (time.time(),)).fetchone()
+        if not row or row['chat'] not in visible_chats:
+            return None
+        connection.execute('DELETE FROM desktop_manual_delivery WHERE slot = 1')
+        connection.execute("UPDATE desktop_jobs SET status = 'sending', updated = ? WHERE id = ?", (time.time(), row['id']))
+        return {**dict(row), 'use_current_chat': True}
+
+
+def finish_delivery(job, outcome, detail):
+    if outcome not in ('sent', 'failed', 'uncertain', 'waiting'):
+        raise ValueError('Invalid delivery outcome.')
+    with database() as connection:
+        table(connection)
+        result = connection.execute('''UPDATE desktop_jobs SET status = ?, detail = ?, updated = ?
+            WHERE id = ? AND status = 'sending' ''', (outcome, detail[:180], time.time(), job))
+        if result.rowcount != 1:
+            raise ValueError('처리 중인 전송이 없습니다.')
+
+
+def retry_delivery(job, projects):
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        row = connection.execute('''SELECT j.project FROM desktop_jobs j
+            JOIN desktop_turns t ON t.job_id = j.id
+            JOIN desktop_project_sessions b ON b.session_id = t.session_id
+            WHERE j.id = ? AND j.status = 'failed' ''', (job,)).fetchone()
+        if not row or row['project'] not in projects:
+            raise ValueError('실패한 메시지만 다시 전송할 수 있습니다.')
+        connection.execute("UPDATE desktop_jobs SET status = 'waiting', updated = ?, detail = NULL WHERE id = ?",
+                           (time.time(), job))
+
+
+def confirm_delivery(job):
+    with database() as connection:
+        table(connection)
+        result = connection.execute('''UPDATE desktop_jobs SET status = 'sent', updated = ?, detail = ?
+            WHERE id = ? AND status = 'uncertain' ''', (time.time(), '사용자가 앱에서 실제 전송을 확인했습니다.', job))
+        if result.rowcount != 1:
+            raise ValueError('확인이 필요한 전송이 없습니다.')
+
+
+def save_reply(job, reply, idempotent=False):
+    reply = reply.strip()
+    if not 1 <= len(reply) <= 40000:
+        raise ValueError('답변은 1~40000자로 입력하세요.')
+    with database() as connection:
+        table(connection)
+        result = connection.execute('''UPDATE desktop_turns SET reply = ? WHERE job_id = ?
+            AND reply IS NULL AND EXISTS(SELECT 1 FROM desktop_jobs WHERE id = ? AND status IN ('sent', 'registered'))''',
+            (reply, job, job))
+        if result.rowcount != 1 and not (idempotent and connection.execute(
+            'SELECT 1 FROM desktop_turns WHERE job_id = ? AND reply IS NOT NULL', (job,)
+        ).fetchone()):
+            raise ValueError('답변을 등록할 수 없는 메시지입니다.')
+
+
+def register_spec(job, specification, projects):
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        row = connection.execute('''SELECT j.project, j.title, j.status, j.plan_id, t.reply, r.id AS result_id
+            FROM desktop_jobs j JOIN desktop_turns t ON t.job_id = j.id
+            JOIN desktop_project_sessions binding ON binding.session_id = t.session_id
+            LEFT JOIN plan_run_results r ON r.id = j.id WHERE j.id = ?''', (job,)).fetchone()
+        if not row or row['status'] not in ('sent', 'registered'):
+            raise ValueError('전송된 기획 요청을 선택하세요.')
+        if row['plan_id']:
+            return row['plan_id']
+        if row['project'] not in projects:
+            raise ValueError('등록된 프로젝트를 확인하세요.')
+        if row['result_id'] and not row['reply']:
+            raise ValueError('이 실행 결과에 대한 ChatGPT 답변을 받은 뒤 기획에 등록하세요.')
+        plan = save_plan(row['project'], projects[row['project']], row['title'], specification, connection=connection)
+        connection.execute('''UPDATE desktop_jobs SET status = 'registered', plan_id = ?, updated = ?
+            WHERE id = ? AND status = 'sent' ''', (plan['id'], time.time(), job))
+        return plan['id']
+
+
+def plan_path(inbox, job, suffix='.md'):
+    try:
+        if str(uuid.UUID(job)) != job:
+            return None
+    except ValueError:
+        return None
+    return inbox / f'{job}{suffix}'
+
+
+def collect_specs(inbox, recent_jobs, projects):
+    for job in recent_jobs:
+        if job['status'] not in ('sent', 'registered'):
+            continue
+        for suffix in ('.reply.md', '.md'):
+            if (suffix == '.reply.md' and job['reply']) or (suffix == '.md' and job['plan_id']):
+                continue
+            path = plan_path(inbox, job['id'], suffix)
+            if path is None or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                info = path.stat()
+                if not 0 < info.st_size <= 160000 or time.time() - info.st_mtime < 2:
+                    continue
+                content = path.read_text(encoding='utf-8-sig')
+                if suffix == '.reply.md':
+                    save_reply(job['id'], content)
+                else:
+                    register_spec(job['id'], content, projects)
+            except (OSError, ValueError):
+                continue

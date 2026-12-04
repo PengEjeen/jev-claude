@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"/home/pengejeen/myport/jev-claude/jev-harness-router\" && \"/home/pengejeen/myport/jev-claude/jev-harness-router/node_modules/.bin/tsx\" \"/home/pengejeen/myport/jev-claude/jev-harness-router/bin/claude-hook.ts\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
