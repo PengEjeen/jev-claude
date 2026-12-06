@@ -135,16 +135,19 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
       const failure = error instanceof JevError ? error.failure : "network";
       const reason = error instanceof Error ? error.message : String(error);
       const fallback = heuristicRoute(input, catalog);
-      return finish(
-        { ...fallback, why: [`jev ${failure}: ${reason}`, ...fallback.why] },
-        "fallback",
-        since(),
-        Math.min(since(), this.deadlineMs),
-        1,
-        0,
-        0,
-        null,
-      );
+      return {
+        ...finish(
+          { ...fallback, why: [`jev ${failure}: ${reason}`, ...fallback.why] },
+          "fallback",
+          since(),
+          Math.min(since(), this.deadlineMs),
+          1,
+          0,
+          0,
+          null,
+        ),
+        failure,
+      };
     }
 
     let result = decide(first.answers, tools, thresholds, catalog);

@@ -15,11 +15,8 @@ export function requireKey(): void {
     console.error("MOCK=1 — answers come from the local heuristic, not from Jev. Numbers below are not measurements.\n");
     return;
   }
-  if (process.env.JEV_PROVIDER === "inference") {
-    if (process.env.INFERENCE_API_KEY) return;
-    console.error("INFERENCE_API_KEY is not set");
-    process.exit(1);
-  }
+  const order = (process.env.JEV_PROVIDER ?? "typesafe").split(",").map(name => name.trim());
+  if (order.includes("inference") && process.env.INFERENCE_API_KEY) return;
   if (process.env.TYPESAFE_API_KEY) return;
   console.error(
     "TYPESAFE_API_KEY is not set. Put it in .env (see .env.example) or export it.\n" +

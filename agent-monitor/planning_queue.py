@@ -32,6 +32,8 @@ def database(path=None):
             title TEXT NOT NULL, specification TEXT NOT NULL, fingerprint TEXT UNIQUE NOT NULL,
             status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL
         )''')
+        if 'review' not in {row[1] for row in connection.execute('PRAGMA table_info(plans)')}:
+            connection.execute('ALTER TABLE plans ADD COLUMN review TEXT')
         connection.execute('''CREATE TABLE IF NOT EXISTS plan_run_results (
             id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, runner TEXT NOT NULL,
             status TEXT NOT NULL, message TEXT NOT NULL, updated REAL NOT NULL
@@ -39,7 +41,7 @@ def database(path=None):
         yield connection
 
 
-def save_plan(project, cwd, title, specification, connection=None):
+def save_plan(project, cwd, title, specification, connection=None, status='queued'):
     title = title.strip()
     specification = specification.strip()
     if not 1 <= len(title) <= 140 or not 1 <= len(specification) <= 40000:
@@ -48,9 +50,9 @@ def save_plan(project, cwd, title, specification, connection=None):
     plan_id = str(uuid.uuid4())
     now = time.time()
     with (database() if connection is None else nullcontext(connection)) as connection:
-        connection.execute('''INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-            ON CONFLICT(fingerprint) DO NOTHING''',
-            (plan_id, project, cwd, title, specification, fingerprint, now, now))
+        connection.execute('''INSERT INTO plans (id, project, cwd, title, specification, fingerprint, status, created, updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(fingerprint) DO NOTHING''',
+            (plan_id, project, cwd, title, specification, fingerprint, status, now, now))
         row = connection.execute('SELECT id, project, status FROM plans WHERE fingerprint = ?', (fingerprint,)).fetchone()
     return dict(row)
 
@@ -60,10 +62,14 @@ def plan_summaries():
     if not path.is_file():
         return []
     with database(path) as connection:
-        return [dict(row) for row in connection.execute('''
-            SELECT id, project, cwd, title, status, created, updated FROM plans
+        rows = [dict(row) for row in connection.execute('''
+            SELECT id, project, cwd, title, status, created, updated,
+                   (review IS NOT NULL AND review != '') AS reviewed FROM plans
             ORDER BY created DESC LIMIT 100
         ''')]
+    for row in rows:
+        row['reviewed'] = bool(row['reviewed'])
+    return rows
 
 
 def final_message(path, runner):
@@ -107,13 +113,17 @@ def run_headless(command, plan, runner, prompt):
         return code, final_message(response, runner) if code == 0 else ''
 
 
-def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None):
+def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, skip_review=False):
     if runner not in RUNNER_LABELS:
         raise ValueError('Unknown runner.')
     with database() as connection:
         connection.execute('BEGIN IMMEDIATE')
         plan = connection.execute('SELECT * FROM plans WHERE id = ?', (plan_id,)).fetchone()
-        eligible = ('queued', 'session_ended') if runner == 'verify' else ('queued',)
+        eligible = ('queued', 'reviewed', 'session_ended') if runner == 'verify' else ('queued', 'reviewed')
+        if skip_review:
+            eligible += ('review-pending',)
+        if plan and plan['status'] == 'review-pending' and not skip_review:
+            raise SystemExit('Plan is awaiting Opus review. Run `review <plan-id>` first or pass --skip-review.')
         if not plan or plan['status'] not in eligible:
             raise SystemExit('No eligible plan with that ID.')
         if allowed_projects is not None and plan['cwd'] not in allowed_projects:
@@ -173,12 +183,46 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None):
                                    (str(uuid.uuid4()), plan_id, runner, result_status, message, updated))
 
 
+REVIEW_PROMPT = '''Review the implementation plan below as a read-only advisor. Do not edit files or run commands.
+List, concisely: (1) gaps or missing requirements, (2) risks and failure modes, (3) concrete improvements,
+(4) whether the acceptance criteria are verifiable. End with a one-line verdict: APPROVE or REVISE.
+
+'''
+
+
+def review_plan(plan_id):
+    with database() as connection:
+        plan = connection.execute('SELECT * FROM plans WHERE id = ?', (plan_id,)).fetchone()
+    if not plan or plan['status'] not in ('review-pending', 'reviewed'):
+        raise SystemExit('No plan awaiting review with that ID.')
+    prompt = REVIEW_PROMPT + plan['title'] + '\n\n' + plan['specification']
+    environment = os.environ.copy()
+    environment['PATH'] = os.pathsep.join([str(Path.home() / '.local' / 'bin'), *os.get_exec_path(environment)])
+    cwd = plan['cwd'] if Path(plan['cwd']).is_dir() else None
+    result = subprocess.run([os.environ.get('JEV_CLAUDE_BIN', 'claude'), '-p', '--agent', 'jev-opus', '--permission-mode', 'plan'], input=prompt,
+                            text=True, capture_output=True, cwd=cwd, env=environment, check=False, timeout=900)
+    text = result.stdout.strip()
+    if result.returncode != 0 or not text:
+        raise SystemExit(f'Review failed (exit {result.returncode}): {result.stderr.strip()[:500]}')
+    with database() as connection:
+        connection.execute("UPDATE plans SET review = ?, status = 'reviewed', updated = ? WHERE id = ? AND status IN ('review-pending', 'reviewed')",
+                           (text[:RESULT_LIMIT], time.time(), plan_id))
+    print(text)
+    return 0
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Open a ChatGPT plan in its local Claude Code checkout')
-    parser.add_argument('plan_id')
+    parser = argparse.ArgumentParser(description='Open a ChatGPT plan in its local Claude Code checkout, or review it first')
+    parser.add_argument('command_or_plan_id', metavar='[review] plan_id')
+    parser.add_argument('plan_id', nargs='?')
+    parser.add_argument('--skip-review', action='store_true', help='run a plan that is still review-pending')
     args = parser.parse_args()
     try:
-        return run_plan(args.plan_id)
+        if args.command_or_plan_id == 'review':
+            if not args.plan_id:
+                parser.error('review requires a plan id')
+            return review_plan(args.plan_id)
+        return run_plan(args.command_or_plan_id, skip_review=args.skip_review)
     except OSError as error:
         parser.exit(1, f'Could not start Claude Code: {error}\n')
 

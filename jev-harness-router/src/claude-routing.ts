@@ -79,6 +79,7 @@ export async function routeClaudeTask(
     latencyMs: route.telemetry.totalMs,
     inputTokens: route.telemetry.inputTokens,
     outputTokens: route.telemetry.outputTokens,
+    failure: route.failure ?? null,
   });
 
   return { route: { ...route, model, effort, skill, tools }, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,

@@ -19,6 +19,7 @@ import desktop_jobs
 from planning_queue import plan_summaries, run_plan, state_file
 
 PAGE = Path(__file__).with_name('index.html')
+DASHBOARD = Path(__file__).with_name('dashboard.html')
 RECENT_SECONDS = 24 * 60 * 60
 QUIET_SECONDS = 5 * 60
 TAIL_BYTES = 2 * 1024 * 1024
@@ -156,6 +157,7 @@ def routing_events(path, projects_by_session, now):
             'model': record.get('model'), 'codexMode': record.get('codexMode'),
             'latencyMs': record.get('latencyMs'), 'failed': record.get('failed'),
             'interrupted': record.get('interrupted'),
+            'failure': record.get('failure') if isinstance(record.get('failure'), str) else None,
         })
     return events
 
@@ -220,8 +222,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if self.path == '/api/status':
             body = json.dumps({**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None))}, ensure_ascii=False).encode()
             content_type = 'application/json; charset=utf-8'
-        elif self.path == '/':
-            body = PAGE.read_bytes()
+        elif self.path in ('/', '/dashboard', '/legacy'):
+            # '/' keeps the controller page in --control mode: windows-bridge.ps1 pins its origin to '/'.
+            controller = bool(getattr(self.server, 'control_token', None))
+            page = DASHBOARD if self.path == '/dashboard' or (self.path == '/' and not controller) else PAGE
+            body = page.read_bytes()
             content_type = 'text/html; charset=utf-8'
         else:
             self.send_error(404)
@@ -365,7 +370,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     size = stream.seek(0, os.SEEK_END)
                     stream.seek(max(0, size - 8000))
                     return {'text': stream.read(8000).decode(errors='replace')}
-            eligible = ('queued', 'session_ended') if runner == 'verify' else ('queued',)
+            eligible = ('queued', 'reviewed', 'session_ended') if runner == 'verify' else ('queued', 'reviewed')
             if plans[0]['status'] not in eligible:
                 raise ValueError('현재 상태에서는 이 실행기를 시작할 수 없습니다.')
             Thread(target=run_from_control, args=(plan_id, runner, tuple(projects.values())), daemon=True).start()

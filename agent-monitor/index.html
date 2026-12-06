@@ -245,7 +245,7 @@
   const overview = document.getElementById('overview');
   const connection = document.getElementById('connection');
   const totals = document.getElementById('totals');
-  const statuses = {running:'실행 중', queued:'기획 접수', session_ended:'세션 종료', verification_ended:'검증 세션 종료', complete:'완료', failed:'실패', stopped:'중단', unknown:'상태 미확인', unconfirmed:'종료 미확인', waiting:'전송 대기', sending:'전송 중', sent:'앱으로 전송', uncertain:'전송 확인 필요', registered:'JEV 접수'};
+  const statuses = {running:'실행 중', queued:'기획 접수', 'review-pending':'Opus 검토 대기', reviewed:'검토 완료', session_ended:'세션 종료', verification_ended:'검증 세션 종료', complete:'완료', failed:'실패', stopped:'중단', unknown:'상태 미확인', unconfirmed:'종료 미확인', waiting:'전송 대기', sending:'전송 중', sent:'앱으로 전송', uncertain:'전송 확인 필요', registered:'JEV 접수'};
   const runners = [['Claude 구현','claude'],['Codex 수정','fix'],['Codex 검증','verify']];
   const runnerNames = Object.fromEntries(runners.map(([name, id]) => [id, name]));
   const active = new Set(['running', 'unconfirmed']);
@@ -446,14 +446,14 @@
       if (plan) {
         actions.append(element('span', 'state', statuses[plan.status]));
         for (const [label, runner] of runners) {
-          if (plan.status === 'queued' || (plan.status === 'session_ended' && runner === 'verify')) {
+          if (plan.status === 'queued' || plan.status === 'reviewed' || (plan.status === 'session_ended' && runner === 'verify')) {
             actions.append(jobButton(label, async () => {
               await control({action:'run', plan:plan.id, runner});
               controlMessage(label + ' 실행을 요청했습니다. 끝나면 결과를 이 프로젝트의 ChatGPT 대화로 보냅니다.');
             }));
           }
         }
-        if (plan.status !== 'queued') for (const [label, runner] of runners) {
+        if (!['queued', 'reviewed', 'review-pending'].includes(plan.status)) for (const [label, runner] of runners) {
           actions.append(jobButton(label + ' 로그', async () => {
             const log = await control({action:'log', plan:plan.id, runner});
             const output = byName('control-output');

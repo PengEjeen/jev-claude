@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { routeClaudeTask } from "../src/claude-routing.ts";
+import { record } from "../src/claude-telemetry.ts";
 
 vi.mock("../src/claude-telemetry.ts", () => ({ record: vi.fn() }));
 
@@ -112,5 +113,28 @@ describe("Claude Code runner selection", () => {
 
     expect(decision.route.source).toBe("fallback");
     expect(decision.codexMode).toBeNull();
+  });
+
+  it("records the failure class on fallback routes and null otherwise", async () => {
+    vi.mocked(record).mockClear();
+    stubInference([]).mockRejectedValueOnce(new Error("HTTP 402: insufficient balance"));
+    const failed = await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "prompt");
+    expect(failed.route.failure).toBe("network");
+    expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ source: "fallback", failure: "network" });
+    expect(failed.route.why[0]).toContain("insufficient balance");
+
+    stubInference([]);
+    await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "fork");
+    expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ source: "jev", failure: null });
+  });
+
+  it("surfaces plugin candidates on fallback routes", async () => {
+    stubInference([]).mockRejectedValueOnce(new Error("backend unavailable"));
+    const decision = await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "prompt");
+    expect(decision.route.source).toBe("fallback");
+    expect(decision.fallbackPlugins).not.toBeNull();
+    expect(decision.fallbackPlugins).toEqual(expect.objectContaining({
+      skills: expect.any(Array), agents: expect.any(Array), mcpServers: expect.any(Array),
+    }));
   });
 });

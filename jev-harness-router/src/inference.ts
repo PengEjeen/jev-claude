@@ -117,10 +117,9 @@ export async function inferenceSystemOne<Q extends Questions>(
   };
 
   if (!response.ok) {
-    throw new Error(
-      `Inference.sh HTTP ${response.status}: ${
-        body.detail ?? body.title ?? "Request failed"
-      }`
+    throw Object.assign(
+      new Error(`Inference.sh HTTP ${response.status}: ${body.detail ?? body.title ?? "Request failed"}`),
+      { status: response.status },
     );
   }
 

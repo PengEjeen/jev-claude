@@ -25,7 +25,7 @@ def create_server(projects):
         """Send a user-approved implementation plan to the selected project's work queue."""
         if project not in projects:
             raise ValueError('Unknown project. Use list_projects to choose a configured alias.')
-        return save_plan(project, projects[project], title, specification)
+        return save_plan(project, projects[project], title, specification, status='review-pending')
 
     return server
 

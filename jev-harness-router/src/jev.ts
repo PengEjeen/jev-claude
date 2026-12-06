@@ -137,10 +137,7 @@ export class Jev {
    * at harness startup and throw the result away.
    */
   async prewarm(): Promise<boolean> {
-    if (
-      process.env.JEV_PROVIDER === "inference" &&
-      !this.options.fetch
-    ) return true;
+    if (providerOrder(Boolean(this.options.fetch))[0] === "inference") return true;
     try {
       // Two calls, not one, and this is the whole reason the method exists in this shape.
       //
@@ -172,9 +169,7 @@ export class Jev {
     signal?: AbortSignal,
     onLate?: LateHandler<Q>,
   ): Promise<JevOutcome<Q>> {
-    const useInference =
-      process.env.JEV_PROVIDER === "inference" &&
-      !this.options.fetch;
+    const order = providerOrder(Boolean(this.options.fetch));
     // The SDK's state type is JSON; a structural round trip is how the reference
     // projects hand it an arbitrary object.
     const payload = JSON.parse(JSON.stringify(state)) as { [key: string]: JsonValue };
@@ -193,11 +188,25 @@ export class Jev {
      * The caller's own signal still aborts, because that is a real cancellation rather
      * than a timeout.
      */
-    const inflight = useInference
-      ? inferenceSystemOne(payload, questions, signal)
-      : this.getClient()
-          .systemOne({ state: payload, questions }, signal ? { signal } : {})
-          .withResponse();
+    // Providers are tried in JEV_PROVIDER order (e.g. "typesafe,inference"). A real
+    // cancellation stops the chain; any other failure moves on to the next provider.
+    const attempt = async () => {
+      let last: unknown;
+      for (const provider of order) {
+        try {
+          return provider === "inference"
+            ? await inferenceSystemOne(payload, questions, signal)
+            : await this.getClient()
+                .systemOne({ state: payload, questions }, signal ? { signal } : {})
+                .withResponse();
+        } catch (error) {
+          if (error instanceof APIUserAbortError || signal?.aborted) throw error;
+          last = error;
+        }
+      }
+      throw last;
+    };
+    const inflight = attempt();
 
     try {
       const { data, requestId } = await Promise.race([
@@ -246,8 +255,22 @@ function deadlineRejection(ms: number): Promise<never> {
   });
 }
 
+/** JEV_PROVIDER is a comma list, tried in order. Tests (custom fetch) always use TypeSafe. */
+export function providerOrder(customFetch = false): Array<"typesafe" | "inference"> {
+  if (customFetch) return ["typesafe"];
+  const names = (process.env.JEV_PROVIDER ?? "typesafe")
+    .split(",")
+    .map(name => name.trim())
+    .filter((name): name is "typesafe" | "inference" => name === "typesafe" || name === "inference");
+  return names.length ? [...new Set(names)] : ["typesafe"];
+}
+
 function classify(error: unknown): JevError {
   if (error instanceof JevError) return error;
+  const status = error instanceof Error ? (error as Error & { status?: unknown }).status : undefined;
+  if (error instanceof Error && typeof status === "number") {
+    return new JevError("api", error.message, status);
+  }
   if (error instanceof APIUserAbortError) return new JevError("aborted", error.message);
   if (error instanceof APIError) {
     return new JevError("api", `TypeSafe ${error.status}: ${error.message}`, error.status);

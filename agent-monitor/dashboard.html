@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Monitor · 현황</title>
+<style>
+  :root{color-scheme:dark;--bg:#101414;--panel:#171d1c;--edge:#344441;--text:#ecf3ef;--muted:#acbbb7;--live:#8bddb5;--claude:#efae87;--codex:#a6b9ff;--route:#9ce0db;--bad:#ff9b91;--warn:#ecc783;--mono:"IBM Plex Mono","Cascadia Code",Consolas,monospace}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,"Noto Sans KR","Malgun Gothic",sans-serif}
+  main{max-width:1500px;margin:auto;padding:16px;display:grid;gap:14px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--edge);padding-bottom:10px}
+  h1{margin:0;font-size:24px} h2{margin:0 0 8px;font-size:15px;color:var(--muted);font-weight:600}
+  a{color:var(--route)} .muted{color:var(--muted)} .mono{font-family:var(--mono);font-size:12px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .kpi,.card{background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:12px 14px}
+  .kpi b{display:block;font-size:28px;line-height:1.1} .kpi span{color:var(--muted);font-size:13px}
+  .kpi.bad b{color:var(--bad)} .kpi.ok b{color:var(--live)}
+  .pipeline{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+  .stage{border:1px solid var(--edge);border-radius:8px;padding:10px;background:#1b2322}
+  .stage.active{border-color:var(--live);box-shadow:0 0 0 1px var(--live) inset}
+  .stage b{display:block} .stage .n{font:12px var(--mono);color:var(--muted)}
+  .stage ul{margin:6px 0 0;padding:0;list-style:none;font:12px var(--mono);color:var(--route);overflow-wrap:anywhere}
+  .cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #293735;vertical-align:top;overflow-wrap:anywhere}
+  th{color:var(--muted);font-weight:600}
+  .st-running{color:var(--live)} .st-failed{color:var(--bad)} .st-stopped,.st-unconfirmed{color:var(--warn)}
+  .tag{font-family:var(--mono)} .tag.Claude{color:var(--claude)} .tag.Codex{color:var(--codex)}
+  .note{margin:8px 0 0;font-size:12px} .flow{font-size:12px;color:var(--muted)} .flow .cur{color:var(--live);font-weight:700} .flow .bad{color:var(--bad);font-weight:700}
+  .scroll{max-height:340px;overflow:auto}
+  .empty{color:var(--muted);padding:8px 0}
+  @media(max-width:900px){.cols{grid-template-columns:1fr}.pipeline{grid-template-columns:1fr 1fr}}
+</style>
+<main>
+  <header>
+    <h1>Agent Monitor</h1>
+    <div><span id="conn" class="mono muted">연결 중…</span> · <a href="/legacy">이전 화면(채팅/제어)</a></div>
+  </header>
+
+  <section class="kpis" aria-label="요약">
+    <div class="kpi ok"><b id="k-running">–</b><span>실행 중 에이전트</span></div>
+    <div class="kpi"><b id="k-sessions">–</b><span>최근 24시간 세션</span></div>
+    <div class="kpi"><b id="k-plans">–</b><span>기획 대기·진행</span></div>
+    <div class="kpi"><b id="k-routes">–</b><span>라우팅 호출</span></div>
+    <div class="kpi bad"><b id="k-failed">–</b><span>실패·중단</span></div>
+    <div class="kpi"><b id="k-latency">–</b><span>평균 라우팅 지연(ms)</span></div>
+  </section>
+
+  <section class="card">
+    <h2>파이프라인 (최근 라우팅 기준)</h2>
+    <div class="pipeline" id="pipeline"></div>
+    <p class="muted note">단계는 라우팅 이벤트의 에이전트 이름(planner, backend, reviewer, jev-opus 등)으로 추정한 값이며, 실제 진행 상태를 직접 기록한 것은 아닙니다.</p>
+  </section>
+
+  <div class="cols">
+    <section class="card">
+      <h2>에이전트 / 세션</h2>
+      <div class="scroll"><table><thead><tr><th>엔진</th><th>프로젝트</th><th>모델</th><th>상태</th><th>갱신</th></tr></thead><tbody id="sessions"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>기획 대기열 (접수 → Opus 검토 → 실행)</h2>
+      <div class="scroll"><table><thead><tr><th>ID</th><th>제목</th><th>단계</th><th>갱신</th></tr></thead><tbody id="plans"></tbody></table></div>
+    </section>
+  </div>
+
+  <div class="cols">
+    <section class="card">
+      <h2>라우팅 이벤트 (최신순)</h2>
+      <div class="scroll"><table><thead><tr><th>시각</th><th>종류</th><th>에이전트</th><th>모델</th><th>지연</th><th>결과</th></tr></thead><tbody id="events"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>실행 중인 프로세스</h2>
+      <div class="scroll"><table><thead><tr><th>PID</th><th>엔진</th><th>프로젝트</th></tr></thead><tbody id="procs"></tbody></table></div>
+    </section>
+  </div>
+</main>
+<script>
+const STAGES = [
+  ['기획', ['planner','pm','research','explorer','jev-haiku']],
+  ['설계·구현', ['designer','backend','frontend','worker','jev-sonnet']],
+  ['리뷰', ['reviewer','jev-opus']],
+  ['QA', ['qa']],
+  ['승인', ['human','approval']],
+];
+const $ = id => document.getElementById(id);
+const fmt = t => t ? new Date(t * 1000).toLocaleTimeString('ko-KR', {hour12:false}) : '–';
+const base = p => String(p || '').split('/').filter(Boolean).pop() || '–';
+
+function cell(tr, text, cls) {
+  const td = document.createElement('td');
+  td.textContent = text ?? '–';
+  if (cls) td.className = cls;
+  tr.appendChild(td);
+  return td;
+}
+function fill(id, rows, cols, emptyText) {
+  const body = $(id);
+  body.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    cell(tr, emptyText, 'empty').colSpan = cols;
+    body.appendChild(tr);
+    return;
+  }
+  for (const cells of rows) {
+    const tr = document.createElement('tr');
+    for (const [text, cls] of cells) {
+      if (text && typeof text === 'object') flowCell(tr, text); else cell(tr, text, cls);
+    }
+    body.appendChild(tr);
+  }
+}
+const PLAN_FLOW = ['접수', 'Opus 검토 대기', '검토 완료', '실행'];
+const planStage = p => {
+  const s = String(p.status || '');
+  if (s === 'review-pending') return 1;
+  if (s === 'reviewed' || (p.reviewed && s === 'queued')) return 2;
+  if (s === 'queued') return 0;
+  return ['running', 'session_ended', 'verification_ended', 'complete'].includes(s) ? 3 : -1;
+};
+function flowCell(tr, p) {
+  const td = document.createElement('td');
+  td.className = 'flow';
+  const cur = planStage(p);
+  PLAN_FLOW.forEach((label, i) => {
+    if (i) td.append(' → ');
+    const span = document.createElement('span');
+    span.textContent = label;
+    if (i === cur) span.className = 'cur';
+    td.appendChild(span);
+  });
+  if (cur < 0) {
+    const span = document.createElement('span');
+    span.className = 'bad';
+    span.textContent = ' · ' + (p.status || '–');
+    td.appendChild(span);
+  } else if (p.status !== 'queued' && cur === 3) {
+    td.append(' (' + p.status + ')');
+  }
+  tr.appendChild(td);
+}
+const stageOf = agent => STAGES.findIndex(([, names]) => names.includes(String(agent || '').toLowerCase()));
+
+function render(d) {
+  const sessions = d.sessions || [], events = d.events || [], plans = d.plans || [], procs = d.processes || [];
+  const routes = events.filter(e => e.kind === 'route');
+  const isBad = e => e.failed || e.interrupted || e.failure != null || e.source === 'fallback';
+  const failed = events.filter(isBad).length + sessions.filter(s => s.status === 'failed').length;
+  const lat = routes.map(e => e.latencyMs).filter(v => typeof v === 'number');
+  $('k-running').textContent = sessions.filter(s => s.status === 'running').length;
+  $('k-sessions').textContent = sessions.length;
+  $('k-plans').textContent = plans.filter(p => !/done|complete|closed|failed/i.test(p.status || '')).length;
+  $('k-routes').textContent = routes.length;
+  $('k-failed').textContent = failed;
+  $('k-latency').textContent = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : '–';
+
+  const buckets = STAGES.map(() => new Set());
+  let latest = -1, latestTime = 0;
+  for (const e of events) {
+    const i = stageOf(e.agent);
+    if (i < 0) continue;
+    buckets[i].add(e.agent);
+    if (e.updated > latestTime) { latestTime = e.updated; latest = i; }
+  }
+  const pipe = $('pipeline');
+  pipe.replaceChildren();
+  STAGES.forEach(([label], i) => {
+    const el = document.createElement('div');
+    el.className = 'stage' + (i === latest ? ' active' : '');
+    const b = document.createElement('b'); b.textContent = label;
+    const n = document.createElement('span'); n.className = 'n';
+    n.textContent = i === latest ? '현재 단계' : (buckets[i].size ? '거침' : '대기');
+    const ul = document.createElement('ul');
+    for (const a of buckets[i]) { const li = document.createElement('li'); li.textContent = a; ul.appendChild(li); }
+    el.append(b, n, ul);
+    pipe.appendChild(el);
+  });
+
+  fill('sessions', [...sessions].sort((a, b) => b.updated - a.updated).map(s => [
+    [s.engine, 'tag ' + s.engine], [base(s.project)], [s.model || '–'],
+    [s.status, 'st-' + s.status], [fmt(s.updated)],
+  ]), 5, '최근 24시간 세션 없음');
+  fill('plans', plans.map(p => [[String(p.id).slice(0, 8), 'mono'], [p.title || base(p.project)], [p, 'flow'], [fmt(p.updated)]]),
+    4, '접수된 기획 없음');
+  fill('events', [...events].sort((a, b) => b.updated - a.updated).slice(0, 60).map(e => [
+    [fmt(e.updated), 'mono'], [e.kind], [e.agent || '–'], [e.model || '–'],
+    [typeof e.latencyMs === 'number' ? Math.round(e.latencyMs) + 'ms' : '–'],
+    [e.failure != null ? '실패: ' + e.failure : e.failed ? '실패' : e.interrupted ? '중단' : e.source === 'fallback' ? '폴백' : '정상',
+      isBad(e) ? 'st-failed' : 'st-running'],
+  ]), 6, '라우팅 이벤트 없음');
+  fill('procs', procs.map(p => [[p.pid, 'mono'], [p.engine, 'tag ' + p.engine], [base(p.project)]]), 3, '실행 중인 프로세스 없음');
+}
+
+async function tick() {
+  try {
+    const r = await fetch('/api/status', {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+    $('conn').textContent = '실시간 · ' + new Date().toLocaleTimeString('ko-KR', {hour12:false});
+    $('conn').style.color = 'var(--live)';
+  } catch (e) {
+    $('conn').textContent = '연결 끊김 · 재시도 중';
+    $('conn').style.color = 'var(--bad)';
+  }
+}
+tick();
+setInterval(tick, 3000);
+</script>

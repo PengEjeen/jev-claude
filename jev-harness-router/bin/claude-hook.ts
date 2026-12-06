@@ -30,6 +30,9 @@ async function main() {
     typeof input.transcript_path === "string" ? input.transcript_path : undefined,
   );
 
+  const selfRouting = route.source === "fallback" && !readOnly && !codexMode;
+  const catalogCommand = `'${fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url)).replaceAll("'", "'\\''")}' '${fileURLToPath(new URL("./catalog.ts", import.meta.url)).replaceAll("'", "'\\''")}'`;
+
   const context = [
     "[JEV ORCHESTRATION POLICY]",
     `Source: ${route.source}`,
@@ -41,7 +44,17 @@ async function main() {
     ...(!route.skill && candidateSkill ? [
       `The installed ${agent} definition does not allow Skill. If the lead has Skill, invoke ${candidateSkill} in the lead session.`,
     ] : []),
-    `Tools: ${route.tools.join(", ") || "default"}`,
+    `Tools: ${selfRouting ? "all available (lead decides)" : route.tools.join(", ") || "default"}`,
+    ...(selfRouting ? [
+      `JEV routing is unavailable on every configured provider${route.failure ? ` (${route.failure})` : ""}. The keyword fallback in this policy is only a hint.`,
+      "SELF-ROUTING: you are the orchestrator. Classify the task yourself, then dispatch it directly:",
+      "- Exploration, search or reading many files: Agent jev-haiku (parallel when independent).",
+      "- Implementation, debugging, tests: Agent jev-sonnet. Give each worker disjoint files and a concrete verification command.",
+      "- Architecture decisions, hard failures, final review: Agent jev-opus.",
+      "- Prefer a matching ecc plugin skill or subagent from the candidates above when one fits the task.",
+      `- Need more candidates? Run via Bash: ${catalogCommand} "<task description>" [limit]. It lists matching installed skills, subagents and MCP servers.`,
+      "- Execute trivial tasks yourself. Report which agents you used and what each verified.",
+    ] : []),
     ...(disableQa ? ["Honor the latest user instruction to skip QA. Do not recommend, invoke or delegate QA."] : []),
     ...(mcpServers.length ? [`MCP servers: ${mcpServers.join(", ")}. Use Claude's ToolSearch to find their live tools when available.`] : []),
     ...(fallbackPlugins?.skills.length ? [`JEV did not complete selection. Consider these installed plugin skills if relevant: ${fallbackPlugins.skills.join(", ")}.`] : []),

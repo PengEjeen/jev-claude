@@ -69,6 +69,8 @@ export interface RouteDecision<C extends CatalogSpec = DefaultCatalogSpec> {
   /** Short, human-readable notes on why this route came out the way it did. */
   readonly why: readonly string[];
   readonly telemetry: Telemetry;
+  /** Set on fallback routes: the `JevError.failure` class (deadline|aborted|api|network). */
+  readonly failure?: string | null;
 }
 
 export interface Telemetry {

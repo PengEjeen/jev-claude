@@ -1,0 +1,17 @@
+{
+  "name": "agent-monitor",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Local dashboard for Claude/Codex agent activity, JEV routing events and the ChatGPT planning queue. Python server, no Node runtime dependencies.",
+  "scripts": {
+    "setup": "python3 -m pip install -r requirements-planning.txt",
+    "start": "python3 server.py --port 8765",
+    "snapshot": "python3 server.py --snapshot",
+    "plan": "python3 planning_queue.py",
+    "tunnel": "bash start-planning-tunnel.sh",
+    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py desktop_jobs.py"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
