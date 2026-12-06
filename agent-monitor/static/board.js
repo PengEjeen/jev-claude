@@ -7,6 +7,7 @@ import {statusLabel, RUNNERS, stamp, when} from './fmt.js';
 import {showLog, runnerOfLog} from './logs.js';
 import {hrefFor} from './shell.js';
 
+const CAP_MARKER = '[자동 수정 한도 도달]';   // the planning daemon appends this to the review of a plan that hit the revision cap
 let built = null;
 
 function build(panel) {
@@ -30,11 +31,12 @@ function makeCard() {
   const review = h('details', {class: 'review', hidden: true}, h('summary', null, '검토 내용 보기'), h('pre', {tabindex: 0}));
   const actions = h('div', {class: 'card-actions'});
   const note = h('p', {class: 'plan-note muted small', hidden: true});
-  return h('li', {class: 'plan-card', testid: 'plan-card'}, h('div', {class: 'plan-head'}, title, verdict), h('div', {class: 'plan-status'}, status), meta, review, note, actions);
+  const cap = h('p', {class: 'plan-cap', testid: 'plan-capped', role: 'note', hidden: true});
+  return h('li', {class: 'plan-card', testid: 'plan-card'}, h('div', {class: 'plan-head'}, title, verdict), h('div', {class: 'plan-status'}, status), meta, review, cap, note, actions);
 }
 
 function updateCard(li, plan, project) {
-  const [head, statusRow, meta, review, note, actions] = li.children;
+  const [head, statusRow, meta, review, cap, note, actions] = li.children;
   setAttr(li, 'data-status', plan.status);
   setAttr(li, 'data-plan', plan.id);
   setText(head.firstChild, plan.title || '(제목 없음)');
@@ -42,8 +44,16 @@ function updateCard(li, plan, project) {
   const v = plan.verdict;
   whenChanged(verdict, 'v', v || '', () => verdict.replaceChildren(...(v ? [v === 'APPROVE' ? badge('승인', 'ok', 'check') : v === 'REVISE' ? badge('수정 요청', 'warn', 'warn') : badge(String(v), 'neutral')] : [])));
   const slot = statusRow.firstChild;
-  whenChanged(slot, 's', plan.status, () => slot.replaceChildren(badge(statusLabel(plan.status), plan.status === 'running' ? 'ok' : plan.status === 'failed' || plan.status === 'stopped' ? 'bad' : plan.status === 'needs-revision' ? 'warn' : 'neutral',
-    plan.status === 'running' ? 'play' : plan.status === 'failed' ? 'x' : null)));
+  // Automatic revision chain: revisionRound counts the plans this one revises (server side); the cap is 3 per original.
+  const round = Number.isInteger(plan.revisionRound) && plan.revisionRound > 0 ? plan.revisionRound : 0;
+  const limit = Number.isInteger(plan.revisionCap) && plan.revisionCap > 0 ? plan.revisionCap : 3;
+  const capped = plan.capped === true || (typeof plan.review === 'string' && plan.review.includes(CAP_MARKER));
+  whenChanged(slot, 's', [plan.status, round, limit], () => slot.replaceChildren(badge(statusLabel(plan.status), plan.status === 'running' ? 'ok' : plan.status === 'failed' || plan.status === 'stopped' ? 'bad' : plan.status === 'needs-revision' ? 'warn' : 'neutral',
+    plan.status === 'running' ? 'play' : plan.status === 'failed' ? 'x' : null),
+    ...(round ? [badge('수정 라운드 ' + round + '/' + limit, round >= limit ? 'warn' : 'info', 'clock')] : [])));
+  if (round) setAttr(statusRow, 'data-round', String(round)); else setAttr(statusRow, 'data-round', null);
+  setHidden(cap, !capped);
+  setText(cap, capped ? '자동 수정 한도(' + limit + '회)에 도달했습니다. 더 이상 자동으로 고치지 않으니 사람이 명세를 고쳐 직접 다시 등록해야 합니다.' : '');
   setText(meta, ['접수 ' + stamp(plan.created), plan.started ? '시작 ' + stamp(plan.started) : '', '갱신 ' + when(plan.updated), '#' + String(plan.id).slice(0, 8)].filter(Boolean).join(' · '));
   setHidden(review, !plan.review);
   if (plan.review) {

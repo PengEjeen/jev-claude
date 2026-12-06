@@ -9,10 +9,12 @@ import os
 import re
 import secrets
 import signal
+import socket
 import sqlite3
 import sys
 import time
 import uuid
+import math
 from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +43,19 @@ TAIL_BYTES = 2 * 1024 * 1024
 IGNORED_PROJECT_PREFIXES = ('/tmp/',)
 TEST_SESSION_PREFIXES = ('manual-test', 'typesafe-manual-test', 'chain-test', 'selfroute-test')
 REVIEW_TEXT_LIMIT = 4000
+REVISION_CAP = 3                      # planning_daemon: at most 3 automatic revisions per original plan
+CAP_MARKER = '[자동 수정 한도 도달]'    # appended to a plan's review when the cap was reached
+HEARTBEAT_NAME = 'daemon.heartbeat.json'
+HEARTBEAT_STALE_SECONDS = 20
+HEARTBEAT_READ_LIMIT = 64 * 1024
+HEARTBEAT_QUEUE_KEYS = ('review_pending', 'reviewed', 'running', 'needs_revision', 'failed_last_24h')
+STATUS_MAX_STALE_SECONDS = 10         # a refresh in progress may be covered by a result at most this old
+STATUS_TTL_SECONDS = 1.5              # snapshot() walks every transcript; concurrent pollers share one result for this long
+EVENT_LIMIT = 2000                    # newest routing events kept in /api/status (the file tail can hold far more)
+SESSION_LIMIT = 1500
+REQUEST_TIMEOUT_SECONDS = 20          # slow or silent clients must not hold a thread forever
+STARTED_AT = time.time()
+STARTED_MONO = time.monotonic()
 CONFIG_FILE_LIMIT = 64 * 1024  # per project config file read
 CONFIG_ITEM_LIMIT = 40         # agents / skills / servers listed per project
 CONFIG_TEXT_LIMIT = 300
@@ -171,7 +186,7 @@ def is_test_session(session_id):
 
 
 def plan_reviews(limit=100):
-    """Read verdict/review per plan id; tolerant of columns that do not exist yet."""
+    """Read verdict/review/revision chain per plan id; tolerant of columns that do not exist yet."""
     path = state_file()
     if not path.is_file():
         return {}
@@ -181,11 +196,21 @@ def plan_reviews(limit=100):
         return {}
     try:
         columns = {row[1] for row in connection.execute('PRAGMA table_info(plans)')}
-        wanted = [name for name in ('verdict', 'review') if name in columns]
+        wanted = [name for name in ('verdict', 'review', 'revises') if name in columns]
         if not wanted:
             return {}
         rows = connection.execute(f'SELECT id, {", ".join(wanted)} FROM plans ORDER BY created DESC LIMIT ?', (limit,))
-        return {row[0]: dict(zip(wanted, row[1:])) for row in rows}
+        found = {row[0]: dict(zip(wanted, row[1:])) for row in rows}
+        if 'revises' in columns:  # chain depth needs ancestors that may be older than the newest `limit` plans
+            parents = dict(connection.execute('SELECT id, revises FROM plans WHERE revises IS NOT NULL LIMIT 20000'))
+            for plan_id, extra in found.items():
+                depth, current, seen = 0, plan_id, set()
+                while current in parents and current not in seen and depth < 50:
+                    seen.add(current)
+                    current = parents[current]
+                    depth += 1
+                extra['revisionRound'] = depth
+        return found
     except sqlite3.Error:
         return {}
     finally:
@@ -200,6 +225,10 @@ def with_reviews(plans):
             plan['verdict'] = extra['verdict']
         if isinstance(extra.get('review'), str) and extra['review']:
             plan['review'] = extra['review'][:REVIEW_TEXT_LIMIT]
+            plan['capped'] = CAP_MARKER in extra['review']  # decided on the full text: the marker sits at the very end
+        if extra.get('revisionRound'):
+            plan['revisionRound'] = extra['revisionRound']
+            plan['revisionCap'] = REVISION_CAP
     return plans
 
 
@@ -395,7 +424,7 @@ def routing_events(path, projects_by_session, now):
             'model': record.get('model'), 'codexMode': record.get('codexMode'),
             'latencyMs': record.get('latencyMs'), 'failed': record.get('failed'),
             'interrupted': record.get('interrupted'),
-            'failure': record.get('failure') if isinstance(record.get('failure'), str) else None,
+            'failure': record.get('failure')[:500] if isinstance(record.get('failure'), str) else None,
         })
     return events
 
@@ -572,13 +601,31 @@ def process_list():
                'project': project}
 
 
+_session_cache = {}  # path -> (mtime, size, parsed item); finished transcripts are not re-read on every poll
+
+
+def parse_session(parser, path, updated, now, seen, cacheable=True):
+    key = str(path)
+    seen.add(key)
+    size = path.stat().st_size
+    hit = _session_cache.get(key)
+    if cacheable and hit and hit[0] == updated and hit[1] == size:
+        return dict(hit[2])
+    item = parser(path, updated, now)
+    if cacheable and item.get('status') != 'running':  # 'running' turns into 'unconfirmed' as the clock advances, so it is always re-evaluated
+        _session_cache[key] = (updated, size, dict(item))
+    return item
+
+
 def snapshot(home=None, now=None, include_processes=True, include_usage=True):
     home = home or Path.home()
+    injected_now = now  # a caller-supplied clock (tests) must not be mixed with results cached under the real clock
     now = time.time() if now is None else now
     codex_home = Path(os.environ.get('CODEX_HOME', home / '.codex'))
     claude_home = Path(os.environ.get('CLAUDE_CONFIG_DIR', home / '.claude'))
     sources = ((claude_home / 'projects', claude_session), (codex_home / 'sessions', codex_session))
     sessions = []
+    seen_sessions = set()
     for root, parser in sources:
         candidates = []
         for path in root.rglob('*.jsonl'):
@@ -590,17 +637,19 @@ def snapshot(home=None, now=None, include_processes=True, include_usage=True):
                 candidates.append((updated, path))
         for updated, path in sorted(candidates, reverse=True):
             try:
-                item = parser(path, updated, now)
+                item = parse_session(parser, path, updated, now, seen_sessions, injected_now is None)
                 if str(item.get('project') or '').startswith(IGNORED_PROJECT_PREFIXES):
                     continue
                 sessions.append(item)
             except OSError:
                 continue
+    for key in [key for key in _session_cache if key not in seen_sessions]:
+        del _session_cache[key]
     projects_by_session = {item['id']: item['project'] for item in sessions if item['project']}
     for item in sessions:
         item['project'] = projects_by_session.get(item['parent']) or item['project']
-    events = routing_events(claude_home / 'jev-router' / 'events.jsonl', projects_by_session, now)
-    return {'updated': now, 'sessions': sessions, 'events': events, 'plans': with_reviews(plan_summaries()),
+    events = routing_events(claude_home / 'jev-router' / 'events.jsonl', projects_by_session, now)[-EVENT_LIMIT:]
+    return {'updated': now, 'sessions': sessions[:SESSION_LIMIT], 'events': events, 'plans': with_reviews(plan_summaries()),
             'processes': list(process_list()) if include_processes else [],
             'usage': usage_snapshot(claude_home, projects_by_session, now) if include_usage else None}
 
@@ -622,16 +671,193 @@ def static_asset(name):
         return None
 
 
-def status_etag(payload):
+def _finite(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**9 else None
+
+
+def pid_alive(pid):
+    """True/False for a real pid, None when the value cannot be a pid. Zombies count as gone."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 1 < pid < 2**31:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as stream:
+            return stream.read(512).rpartition(b')')[2].split()[:1] != [b'Z']
+    except (OSError, IndexError):
+        return True
+
+
+def read_heartbeat():
+    """(data, problem): data is the parsed heartbeat dict; problem is None, 'missing', 'unreadable' or 'invalid'."""
+    path = state_file().with_name(HEARTBEAT_NAME)
+    for attempt in (0, 1):
+        try:
+            with path.open('rb') as stream:
+                raw = stream.read(HEARTBEAT_READ_LIMIT + 1)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, 'missing'
+        except OSError:
+            return None, 'unreadable'
+        try:
+            data = json.loads(raw.decode('utf-8')) if len(raw) <= HEARTBEAT_READ_LIMIT else None
+        except (ValueError, UnicodeError):
+            data = None
+        if isinstance(data, dict):
+            return data, None
+        if attempt == 0:
+            time.sleep(0.05)  # the writer is atomic, but tolerate a partial read once before calling it broken
+    return None, 'invalid'
+
+
+def automation_status(now=None):
+    """Planning-daemon liveness from its heartbeat file. Only whitelisted, size-bounded fields leave this function."""
+    now = time.time() if now is None else now
+    data, problem = read_heartbeat()
+    if problem == 'missing':
+        return {'state': 'missing', 'ageSeconds': None, 'pidAlive': None}
+    out = {'state': 'stale', 'ageSeconds': None, 'pidAlive': None}
+    if problem:
+        out['problem'] = problem
+        return out
+    ts = _finite(data.get('ts'))
+    pid = data.get('pid') if isinstance(data.get('pid'), int) and not isinstance(data.get('pid'), bool) else None
+    queue = data.get('queue') if isinstance(data.get('queue'), dict) else {}
+    last_error = data.get('last_error')
+    projects = data.get('projects') if isinstance(data.get('projects'), list) else []
+    out.update({
+        'pid': pid, 'ts': ts, 'started': _finite(data.get('started')), 'version': _count(data.get('version')),
+        'autorun': data['autorun'] if isinstance(data.get('autorun'), bool) else None,
+        'autorevise': data['autorevise'] if isinstance(data.get('autorevise'), bool) else None,
+        'projects': [clip(item, 60) for item in projects[:50] if isinstance(item, str)],
+        'queue': {key: _count(queue.get(key)) for key in HEARTBEAT_QUEUE_KEYS},
+        'last_error': clip(last_error, 300) if isinstance(last_error, str) and last_error.strip() else None,
+        'pidAlive': pid_alive(pid)})
+    if ts is None:
+        out['problem'] = 'invalid'
+        return out
+    out['ageSeconds'] = round(max(0.0, now - ts), 1)
+    if ts - now > 60:
+        out['problem'] = 'clock'   # heartbeat claims to be from the future: not trustworthy
+    elif out['pidAlive'] is False:
+        out['problem'] = 'process-gone'
+    elif out['ageSeconds'] <= HEARTBEAT_STALE_SECONDS:
+        out['state'] = 'running'
+    return out
+
+
+def stable_digest(payload):
     """Hash of everything except the clock-derived fields, so an unchanged snapshot can answer 304."""
     stable = {**payload, 'updated': 0}
     if isinstance(stable.get('usage'), dict):
         stable['usage'] = {**stable['usage'], 'since5h': 0}
-    digest = hashlib.sha1(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
-    return f'"{digest[:24]}"'
+    if isinstance(stable.get('automation'), dict):
+        stable['automation'] = {**stable['automation'], 'ts': 0, 'ageSeconds': 0}  # `state` stays: a state change must bust the ETag
+    return hashlib.sha1(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def status_etag(payload):
+    return f'"{stable_digest(payload)[:24]}"'
+
+
+_status_lock = Lock()
+_status_cache = {}
+
+
+def cached_status(server, now=None):
+    """The expensive part of /api/status (transcript scan, usage), shared by concurrent pollers for STATUS_TTL_SECONDS.
+
+    Returns {'payload', 'stable': stable-hash of payload, 'body': JSON bytes}. The entry is never mutated after it is published.
+    """
+    key = (id(server), str(Path.home()), os.environ.get('CLAUDE_CONFIG_DIR'), os.environ.get('CODEX_HOME'), str(state_file()))
+    entry = _status_cache.get(key)
+    age = time.monotonic() - entry['mono'] if entry else None
+    if entry and age < STATUS_TTL_SECONDS:
+        return entry
+    # Expired: exactly one thread recomputes. The others keep serving the previous result (stale-while-revalidate, at most
+    # STATUS_MAX_STALE_SECONDS old) instead of queueing behind a CPU-bound scan; with nothing usable they wait for it.
+    if not _status_lock.acquire(blocking=entry is None or age > STATUS_MAX_STALE_SECONDS):
+        return entry
+    try:
+        entry = _status_cache.get(key)
+        if entry and time.monotonic() - entry['mono'] < STATUS_TTL_SECONDS:
+            return entry
+        payload = {**snapshot(now=now), 'controller': bool(getattr(server, 'control_token', None)),
+                   'registered': [{'name': name, 'path': path} for name, path in getattr(server, 'control_projects', {}).items()]}
+        entry = {'mono': time.monotonic(), 'payload': payload, 'body': json.dumps(payload, ensure_ascii=False).encode(),
+                 'stable': stable_digest(payload)}
+        if len(_status_cache) > 8:
+            _status_cache.clear()
+        _status_cache[key] = entry
+        return entry
+    finally:
+        _status_lock.release()
+
+
+def status_response(server, if_none_match=None):
+    """(status, body, etag). The automation block is computed per request so a dead daemon shows up immediately."""
+    entry = cached_status(server)
+    automation = automation_status()
+    auto_stable = {**automation, 'ts': 0, 'ageSeconds': 0}
+    tag = '"' + hashlib.sha1((entry['stable'] + json.dumps(auto_stable, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()[:24] + '"'
+    if if_none_match == tag:
+        return 304, b'', tag
+    body = entry['body'][:-1] + b',"automation":' + json.dumps(automation, ensure_ascii=False).encode() + b'}'
+    return 200, body, tag
+
+
+def db_state():
+    path = state_file()
+    if not path.is_file():
+        return 'missing'
+    try:
+        connection = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=1)
+        try:
+            connection.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()
+        finally:
+            connection.close()
+        return 'ok'
+    except sqlite3.Error:
+        return 'unreadable'
+
+
+_project_cache = {}
+
+
+def cached_project_config(server, requested):
+    entry = cached_status(server)
+    allowed = allowed_project_paths(server, entry['payload']['sessions'])
+    try:
+        real = str(Path(requested).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if real not in allowed:
+        return None
+    hit = _project_cache.get(real)
+    if hit and time.monotonic() - hit[0] < STATUS_TTL_SECONDS:
+        return hit[1]
+    config = project_config(requested, allowed, Path.home())
+    if config is not None:
+        if len(_project_cache) > 64:
+            _project_cache.clear()
+        _project_cache[real] = (time.monotonic(), config)
+    return config
 
 
 class MonitorHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT_SECONDS
+    head_only = False
+
     def valid_host(self):
         host, separator, port = self.headers.get('Host', '').rpartition(':')
         try:
@@ -640,27 +866,45 @@ class MonitorHandler(BaseHTTPRequestHandler):
             allowed_host = False
         return bool(separator and port == str(self.server.server_port) and allowed_host)
 
+    def do_HEAD(self):
+        self.head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self.head_only = False
+
     def do_GET(self):
+        try:
+            self.serve_get()
+        except (ConnectionError, socket.timeout):
+            self.close_connection = True
+        except Exception as error:  # a request must never kill its thread silently or leave the client hanging
+            print(f'monitor: {self.command} {self.path[:200]!r} failed: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            try:
+                self.respond(500, 'application/json; charset=utf-8', b'{"error":"internal"}')
+            except OSError:
+                self.close_connection = True
+
+    def serve_get(self):
         if not self.valid_host():
             self.send_error(403)
             return
         parts = urlsplit(self.path)
         route = parts.path
         headers = None
+        if route == '/healthz':
+            state = db_state()
+            body = json.dumps({'ok': state != 'unreadable', 'pid': os.getpid(), 'uptimeSeconds': round(time.monotonic() - STARTED_MONO, 1),
+                               'time': time.time(), 'db': state}).encode()
+            self.respond(200 if state != 'unreadable' else 503, 'application/json; charset=utf-8', body)
+            return
         if route == '/api/status':
-            payload = {**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None)),
-                       'registered': [{'name': name, 'path': path} for name, path in getattr(self.server, 'control_projects', {}).items()]}
-            tag = status_etag(payload)
-            if self.headers.get('If-None-Match') == tag:  # nothing but the clock changed: skip the body
-                self.respond(304, 'application/json; charset=utf-8', b'', {'ETag': tag})
-                return
-            body = json.dumps(payload, ensure_ascii=False).encode()
-            content_type = 'application/json; charset=utf-8'
-            headers = {'ETag': tag}
+            status, body, tag = status_response(self.server, self.headers.get('If-None-Match'))
+            self.respond(status, 'application/json; charset=utf-8', body, {'ETag': tag})
+            return
         elif route == '/api/project':
             query = parse_qs(parts.query)
-            snap = snapshot(include_processes=False, include_usage=False)
-            config = project_config(query.get('path', [''])[0], allowed_project_paths(self.server, snap['sessions']), Path.home())
+            config = cached_project_config(self.server, query.get('path', [''])[0])
             if config is None:
                 self.send_error(404)
                 return
@@ -697,7 +941,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
-        if status != 304:
+        if status != 304 and not self.head_only:
             self.wfile.write(body)
 
     def do_POST(self):
@@ -844,6 +1088,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
         pass
 
 
+class MonitorServer(ThreadingHTTPServer):
+    request_queue_size = 128   # the default of 5 drops SYNs under a burst: clients then stall for the 1 s / 3 s TCP retries
+    daemon_threads = True
+
+
 def run_from_control(plan_id, runner, projects):
     try:
         run_plan(plan_id, runner=runner, headless=True, allowed_projects=projects)
@@ -877,7 +1126,7 @@ def main():
         if not 32 <= len(control_token) <= 128 or not all(char.isascii() and (char.isalnum() or char in '-_') for char in control_token):
             parser.error('A valid launcher key is required on stdin.')
     try:
-        with ThreadingHTTPServer(('0.0.0.0', args.port), MonitorHandler) as server:
+        with MonitorServer(('0.0.0.0', args.port), MonitorHandler) as server:
             if args.control:
                 try:
                     server.control_projects = desktop_jobs.project_map(args.project)

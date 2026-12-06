@@ -8,14 +8,15 @@
 // Without BASE_URL the test seeds a fake HOME and starts its own read-only and --control servers on PORT_BASE+.
 // With BASE_URL only the data-independent checks run (console, layout, keyboard) against that already-running server.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { APP } from './lib.mjs';
 import path from 'node:path';
 import {
   CONTROL_KEY, Report, TAB_IDS, openTab, allTabsText, VIEWPORTS, alive, fakeAgentProcess, fontEnv, healthBanner, json, launch, layoutProbe, newPage,
-  projectTabs, seedHome, selectProject, sessionToggles, startServer, text, textHasNumber, usageBar,
+  projectTabs, seedHome, selectProject, sessionToggles, startServer, text, tid, textHasNumber, usageBar,
 } from './lib.mjs';
 
 const require = createRequire(import.meta.url);
@@ -43,7 +44,7 @@ try {
     base = plain.url;
     const api = await json(base + '/api/status');
     R.check('seed: API exposes both seeded projects and every plan status',
-      api.sessions.length >= 5 && api.plans.length === 9 && new Set(api.plans.map(p => p.status)).size === 7
+      api.sessions.length >= 5 && api.plans.length === 13 && new Set(api.plans.map(p => p.status)).size === 7
       && ['review-pending', 'reviewed', 'needs-revision', 'running', 'session_ended', 'failed', 'queued'].every(s => api.plans.some(p => p.status === s)),
       `sessions=${api.sessions.length} plans=${api.plans.map(p => p.status).join(',')}`);
     R.check('seed: per-project usage in API equals seeded transcripts', api.usage.projects[manifest.alpha]?.today.total.out === manifest.alphaOutputTokens && api.usage.projects[manifest.beta]?.today.total.out === manifest.betaOutputTokens,
@@ -141,7 +142,8 @@ try {
     else { const t = await projectTabs(page); if (await t.count() > 1) await t.nth(1).click(); await page.waitForTimeout(500); }
     if (await page.locator('[data-testid="tab-agents"]').count()) await openTab(page, 'agents');
     await page.waitForTimeout(800);
-    const toggles = await sessionToggles(page);
+    // External mode: the ARIA fallback would also match chrome buttons (feed toggle, automation pill), so use the testid only.
+    const toggles = EXTERNAL ? tid(page, 'session-toggle') : await sessionToggles(page);
     const count = await toggles.count();
     R.check('sessions: expandable session rows exist', EXTERNAL ? true : count >= 3, `count=${count}`);
     if (!count) { await context.close(); return; }
@@ -323,6 +325,135 @@ try {
       }
       const app = await fetch(base + '/');
       R.check('L9: the new page keeps its strict script-src CSP', /script-src 'self'/.test(app.headers.get('content-security-policy') || ''));
+    });
+
+    /* ---------- 4b. automation heartbeat, revision badges, server robustness ---------- */
+    await section('automation', async () => {
+      const hb = (over = {}) => ({ pid: process.pid, ts: Date.now() / 1000, started: 1.7e9, autorun: true, autorevise: true, projects: ['alpha', 'beta'],
+        queue: { review_pending: 2, reviewed: 1, running: 1, needs_revision: 1, failed_last_24h: 0 }, last_error: null, version: 1, ...over });
+      const put = (data, raw) => { const tmp = manifest.heartbeat + '.tmp'; writeFileSync(tmp, raw ?? JSON.stringify(data)); renameSync(tmp, manifest.heartbeat); };
+      const absent = () => { try { unlinkSync(manifest.heartbeat); } catch { /* already gone */ } };
+      const pillText = page => page.getByTestId('automation-pill').innerText();
+      const waitPill = (page, re) => page.waitForFunction(r => new RegExp(r).test(document.querySelector('[data-testid=automation-pill]').innerText), re.source, { timeout: 9000 }).then(() => true, () => false);
+      const api = async (headers = {}) => { const r = await fetch(plain.url + '/api/status', { headers }); return { r, body: r.status === 200 ? await r.json() : null }; };
+
+      // --- API contract
+      put(hb({ extra_secret: 'KEY-LEAK', last_error: 'x'.repeat(5000) }));
+      let { r, body } = await api();
+      R.check('automation api: fresh heartbeat -> running, age small, pid alive, only whitelisted fields, error clipped',
+        body.automation.state === 'running' && body.automation.ageSeconds < 5 && body.automation.pidAlive === true && !('extra_secret' in body.automation) && !JSON.stringify(body.automation).includes('KEY-LEAK')
+        && body.automation.last_error.length <= 300 && body.automation.queue.review_pending === 2, JSON.stringify(body.automation).slice(0, 200));
+      put(hb());
+      const etag1 = (await api()).r.headers.get('etag');
+      await new Promise(res => setTimeout(res, 1800)); put(hb());
+      const again = await api({ 'If-None-Match': etag1 });
+      R.check('automation api: a newer heartbeat with unchanged data still answers 304 (clock fields are not in the ETag)', again.r.status === 304, `status ${again.r.status}`);
+      put(hb({ ts: Date.now() / 1000 - 60 }));
+      const stale = await api({ 'If-None-Match': etag1 });
+      R.check('automation api: stale (60 s old) -> state stale, ETag changes (200, not 304)', stale.r.status === 200 && stale.body.automation.state === 'stale' && stale.body.automation.ageSeconds >= 59, `${stale.r.status} ${stale.body?.automation.state}`);
+      put(hb({ pid: 2147483000 }));
+      R.check('automation api: fresh timestamp but the process is gone -> stale (process-gone)', (await api()).body.automation.state === 'stale' && (await api()).body.automation.problem === 'process-gone');
+      put(null, '{"pid": 12, "ts": 1');   // truncated
+      const broken = (await api()).body.automation;
+      R.check('automation api: truncated/malformed heartbeat -> stale with a problem, never running', broken.state === 'stale' && broken.problem === 'invalid', JSON.stringify(broken));
+      for (const [label, raw] of [['array', '[1,2]'], ['strings', JSON.stringify({ pid: 'a', ts: 'now', queue: 5, projects: 'x', autorun: 'yes' })], ['nan', '{"ts": NaN, "pid": 1}'], ['huge', '{"ts":1,"p":"' + 'z'.repeat(200000) + '"}']]) {
+        put(null, raw); const a = (await api()).body.automation;
+        R.check(`automation api: ${label} heartbeat is tolerated (stale, no crash, no 500)`, a.state === 'stale', JSON.stringify(a).slice(0, 120));
+      }
+      absent();
+      R.check('automation api: no heartbeat file -> missing', (await api()).body.automation.state === 'missing');
+      const hz = await fetch(plain.url + '/healthz'); const hzb = await hz.json();
+      R.check('healthz: ok, pid, uptime, time, db readable; Host check applies', hz.status === 200 && hzb.ok === true && typeof hzb.pid === 'number' && hzb.uptimeSeconds >= 0 && Math.abs(hzb.time - Date.now() / 1000) < 5 && hzb.db === 'ok'
+        && Object.keys(hzb).sort().join() === 'db,ok,pid,time,uptimeSeconds', JSON.stringify(hzb));
+      const foreign = await new Promise(res => { const q = httpRequest({ host: '127.0.0.1', port: new URL(plain.url).port, path: '/healthz', headers: { Host: 'evil.example:80' } }, x => { x.resume(); res(x.statusCode); }); q.on('error', () => res(0)); q.end(); });
+      R.check('healthz: a foreign Host header is refused (403)', foreign === 403, String(foreign));
+      const head = await fetch(plain.url + '/api/status', { method: 'HEAD' });
+      R.check('HEAD /api/status and /healthz: 200 with headers and an empty body', head.status === 200 && (await head.text()) === '' && (await fetch(plain.url + '/healthz', { method: 'HEAD' })).status === 200);
+      const big = await fetch(plain.url + '/api/status?' + 'a=b&'.repeat(30000));
+      R.check('hostile: a 120 KB query string is refused cleanly (414), server stays up', big.status === 414 && (await fetch(plain.url + '/healthz')).status === 200, String(big.status));
+      const t0 = Date.now(); const many = await Promise.all(Array.from({ length: 60 }, () => fetch(plain.url + '/api/status').then(x => x.status)));
+      R.check('hostile: 60 parallel /api/status all answer 200, quickly (shared snapshot cache)', many.every(x => x === 200) && Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
+      for (const bad of ['/static/../server.py', '/static/%2e%2e/server.py', '/static/app.js%00', '/api/project?path=%00', '/api/project?path=/etc']) {
+        R.check('hostile: ' + bad + ' -> 404', (await fetch(plain.url + bad)).status === 404);
+      }
+
+      // --- UI: pill in all three states (+ stale with an error), popover, per-project line
+      const { page, problems, context } = await newPage(browser, VIEWPORTS.desktop);
+      put(hb()); await page.goto(DASH); await settle(page);
+      R.check('automation pill: running -> 자동화 동작 중', await waitPill(page, /자동화 동작 중/) && (await page.getByTestId('automation-pill').getAttribute('data-automation')) === 'running', await pillText(page));
+      await page.getByTestId('automation-pill').click();
+      const pop = page.getByTestId('automation-pop');
+      const popText = await pop.innerText();
+      R.check('automation popover: autorun/autorevise on, projects, global queue counts, started time, last error', /자동 실행\s*켜짐/.test(popText) && /자동 수정 요청\s*켜짐/.test(popText) && /alpha, beta/.test(popText)
+        && /검토 대기 2/.test(popText) && /대기열 \(전체 합계\)/.test(popText) && /시작/.test(popText) && /마지막 오류\s*없음/.test(popText) && (await page.getByTestId('automation-pill').getAttribute('aria-expanded')) === 'true', popText.replace(/\s+/g, ' ').slice(0, 300));
+      await shot(page, 'automation-running-1440');
+      await page.keyboard.press('Escape');
+      R.check('automation popover: Escape closes it and returns focus to the pill', await pop.isHidden() && await page.evaluate(() => document.activeElement.dataset.testid === 'automation-pill'));
+      await selectProject(page, 'alpha');
+      let line = await page.getByTestId('project-automation').innerText();
+      R.check('project header: watched project says so and labels the queue as a total over all projects', /감시 중/.test(line) && /전체 대기열\(모든 프로젝트 합계\)/.test(line), line);
+      await selectProject(page, 'beta'); put(hb({ projects: ['alpha'], autorun: false })); await waitPill(page, /자동 실행 꺼짐/);
+      line = await page.getByTestId('project-automation').innerText();
+      R.check('project header: a project the daemon does not watch is called out', /감시하지 않습니다/.test(line), line);
+      await selectProject(page, 'alpha');
+      line = await page.getByTestId('project-automation').innerText();
+      R.check('autorun off: pill and project header say approved plans wait for a human', /자동화 동작 중 · 자동 실행 꺼짐/.test(await pillText(page)) && /사람이 실행할 때까지 대기/.test(line), `${await pillText(page)} | ${line}`);
+      await page.getByTestId('automation-pill').click();
+      R.check('autorun off: the popover states it plainly', /사람이 직접 실행할 때까지 대기/.test(await page.getByTestId('autorun-off-note').innerText()));
+      await page.keyboard.press('Escape');
+
+      put(hb({ ts: Date.now() / 1000 - 45, last_error: 'planner crashed: KeyError', autorun: true }));
+      R.check('automation pill: stale -> 자동화 응답 없음 · N초 전 (red state, not colour alone) with the last error', await waitPill(page, /자동화 응답 없음 · \d+초 전/) && /KeyError/.test(await pillText(page))
+        && (await page.getByTestId('automation-pill').getAttribute('data-state')) === 'bad', await pillText(page));
+      const age1 = Number((await pillText(page)).match(/(\d+)초 전/)[1]); await page.waitForTimeout(3500);
+      const age2 = Number((await pillText(page)).match(/(\d+)초 전/)?.[1] ?? 0);
+      R.check('automation pill: the stale age keeps counting between polls (answers are 304)', age2 >= age1 + 2, `${age1}s -> ${age2}s`);
+      await page.getByTestId('automation-pill').click();
+      R.check('automation popover (stale): alert with the reason and the last error', /멈췄을 수 있습니다/.test(await pop.innerText()) && /planner crashed: KeyError/.test(await page.getByTestId('automation-last-error').innerText()));
+      await shot(page, 'automation-stale-1440');
+      await page.keyboard.press('Escape');
+      line = await page.getByTestId('project-automation').innerText();
+      R.check('project header (stale): says new plans may not be processed', /자동화 응답 없음/.test(line), line);
+
+      absent();
+      R.check('automation pill: no heartbeat -> 자동화 꺼짐', await waitPill(page, /^\s*자동화 꺼짐\s*$/) && (await page.getByTestId('automation-pill').getAttribute('data-automation')) === 'missing', await pillText(page));
+      await page.getByTestId('automation-pill').click();
+      R.check('automation popover (missing): explains that nothing is processed automatically', /자동으로 검토·실행되지 않습니다/.test(await pop.innerText()));
+      await page.keyboard.press('Escape');
+      await shot(page, 'automation-missing-1440');
+      put(hb()); R.check('automation pill: recovers to 동작 중 when the daemon comes back', await waitPill(page, /자동화 동작 중/));
+      R.check('automation: no console problems', problems.length === 0, problems.join(' | '));
+      await context.close();
+
+      // --- 390px: pill visible, popover fits, no overflow
+      const m = await newPage(browser, VIEWPORTS.phone, { hasTouch: true });
+      put(hb({ ts: Date.now() / 1000 - 90, last_error: 'a very long error message that must not push the page wider than the phone screen at all' }));
+      await m.page.goto(DASH); await settle(m.page); await waitPill(m.page, /응답 없음/);
+      await m.page.getByTestId('automation-pill').click(); await m.page.waitForTimeout(300);
+      const probe = await layoutProbe(m.page);
+      const box = await m.page.getByTestId('automation-pop').boundingBox();
+      R.check('automation @390px: pill + popover fit the screen, no horizontal scroll, targets >= 36px', probe.scrollW <= probe.vw && box.x >= 0 && box.x + box.width <= probe.vw + 1 && probe.small.length === 0 && probe.clipped.length === 0,
+        `scrollW=${probe.scrollW} box=${JSON.stringify(box)} small=${probe.small} clipped=${probe.clipped}`);
+      await shot(m.page, 'automation-stale-390');
+      R.check('automation @390px: no console problems', m.problems.length === 0, m.problems.join(' | '));
+      await m.context.close();
+      put(hb());
+
+      // --- plan board: revision rounds and the cap note
+      const b = await newPage(browser, VIEWPORTS.desktop);
+      await b.page.goto(DASH); await settle(b.page);
+      await selectProject(b.page, 'alpha'); await openTab(b.page, 'plan'); await b.page.waitForTimeout(500);
+      const cardOf = t => b.page.getByTestId('plan-card').filter({ hasText: t });
+      const roundOf = async t => (await cardOf(t).innerText()).match(/수정 라운드 (\d)\/(\d)/)?.slice(1).join('/') ?? 'none';
+      R.check('revision badge: original has none, then 1/3, 2/3, 3/3', (await roundOf('ALPHA-CHAIN orig')) === 'none' && (await roundOf('ALPHA-CHAIN r1')) === '1/3' && (await roundOf('ALPHA-CHAIN r2')) === '2/3' && (await roundOf('ALPHA-CHAIN r3')) === '3/3',
+        [await roundOf('ALPHA-CHAIN orig'), await roundOf('ALPHA-CHAIN r1'), await roundOf('ALPHA-CHAIN r2'), await roundOf('ALPHA-CHAIN r3')].join(' '));
+      R.check('revision badge: unrelated plans have no round badge', (await roundOf('ALPHA-ONLY 검토 완료 기획')) === 'none');
+      R.check('capped note: shown only on the plan that hit the cap, visible without opening the review', await cardOf('ALPHA-CHAIN r3').getByTestId('plan-capped').isVisible() && /한도\(3회\)에 도달/.test(await cardOf('ALPHA-CHAIN r3').getByTestId('plan-capped').innerText())
+        && (await b.page.locator('[data-testid=plan-capped]:visible').count()) === 1);
+      await shot(b.page, 'plan-board-revisions-1440');
+      R.check('plan board: no console problems', b.problems.length === 0, b.problems.join(' | '));
+      await b.context.close();
+      put(hb());
     });
 
     /* ---------- 5. control mode ---------- */

@@ -16,6 +16,7 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>Agent Monitor</strong></div>
     <ul class="usage" id="usage-bar" data-testid="usage-bar" aria-label="토큰 사용량 (전체 계정, 추정)"></ul>
     <a class="pill" id="health-pill" data-testid="health-pill" data-state="none" href="#/overview">JEV 확인 중</a>
+    <button type="button" class="pill" id="auto-pill" data-testid="automation-pill" data-state="none" data-automation="unknown" aria-expanded="false" aria-controls="auto-pop">자동화 확인 중</button>
     <div class="status-group">
       <span class="conn" id="conn" data-state="connecting">
         <span class="conn-dot" aria-hidden="true"></span>
@@ -28,6 +29,7 @@
       <button type="button" class="icon-btn" id="feed-toggle" aria-expanded="true" aria-controls="feed" data-testid="feed-toggle">실시간</button>
     </div>
     <div class="control-pop" id="control-pop" hidden></div>
+    <div class="control-pop auto-pop" id="auto-pop" data-testid="automation-pop" role="region" aria-label="기획 자동화 상세" hidden></div>
   </header>
 
   <div id="health-banner" class="banner" data-testid="health-banner" role="alert" hidden></div>
@@ -52,6 +54,7 @@
         </div>
         <p class="ph-note muted" id="ph-note"></p>
       </div>
+      <p class="ph-auto" id="ph-auto" data-testid="project-automation" hidden></p>
       <section class="now" id="now" data-testid="now-strip" aria-label="지금 상태">
         <button type="button" class="now-toggle" id="now-toggle" aria-expanded="false" aria-controls="now-body">
           <span id="now-summary">상태 확인 중</span>

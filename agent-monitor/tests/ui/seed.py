@@ -133,13 +133,30 @@ specs = [
     (GHOST, 'review-pending', 'GHOST-ONLY 기획', None, None),
 ]
 plan_ids = {}
+ALIAS = {ALPHA: 'alpha', BETA: 'beta', GHOST: 'ghost'}  # plans carry the project alias of the submitting daemon/ChatGPT project
 for proj, status, title, verdict, review in specs:
-    saved = planning_queue.save_plan('seed', proj, title, 'spec ' + title)
+    saved = planning_queue.save_plan(ALIAS[proj], proj, title, 'spec ' + title)
     with planning_queue.database() as c:
         c.execute('UPDATE plans SET status=?, verdict=?, review=? WHERE id=?', (status, verdict, review, saved['id']))
     plan_ids[status + ('-b' if proj == BETA else '-g' if proj == GHOST else '-a')] = saved['id']
     if title in ('ALPHA-ONLY 검토 완료 기획', 'BETA-ONLY 검토 완료'):  # a run log makes the 로그 보기 button appear
         write(planning_queue.state_file().with_name(saved['id'] + '-claude.log'), 'seed log line ' + title + '\n')
 
+# revision chain (original -> r1 -> r2 -> r3): the last one hit the automatic revision cap
+chain, prev = {}, None
+for label, status, review in (('orig', 'needs-revision', '요구사항 누락'), ('r1', 'needs-revision', '여전히 누락'),
+                              ('r2', 'needs-revision', '한 번 더 수정 필요'),
+                              ('r3', 'needs-revision', '검토 의견: 여전히 부족합니다.\n\n[자동 수정 한도 도달] 사람이 명세를 고쳐 등록하세요.')):
+    saved = planning_queue.save_plan('alpha', ALPHA, 'ALPHA-CHAIN ' + label, 'chain spec ' + label, revises=prev)
+    with planning_queue.database() as c:
+        c.execute('UPDATE plans SET status=?, verdict=?, review=? WHERE id=?', (status, 'REVISE', review, saved['id']))
+    chain[label] = prev = saved['id']
+
+# daemon heartbeat (fresh, owned by the parent process = the test runner, which is alive). The UI test rewrites it per state.
+heartbeat = planning_queue.state_file().with_name('daemon.heartbeat.json')
+heartbeat.write_text(json.dumps({'pid': os.getppid(), 'ts': time.time(), 'started': time.time() - 3600, 'autorun': True, 'autorevise': True,
+                                 'projects': ['alpha', 'beta'], 'queue': {'review_pending': 2, 'reviewed': 1, 'running': 1, 'needs_revision': 1, 'failed_last_24h': 0},
+                                 'last_error': None, 'version': 1}))
+
 print(json.dumps({'root': str(ROOT), 'home': str(HOME), 'alpha': ALPHA, 'beta': BETA, 'outside': OUTSIDE, 'ghost': GHOST, 'dup': DUP,
-                  'plans': plan_ids, 'alphaOutputTokens': USAGE['alpha'], 'betaOutputTokens': USAGE['beta']}))
+                  'plans': plan_ids, 'chain': chain, 'heartbeat': str(heartbeat), 'alphaOutputTokens': USAGE['alpha'], 'betaOutputTokens': USAGE['beta']}))

@@ -10,6 +10,7 @@ import {renderAgents} from './agents.js';
 import {renderActivity} from './activity.js';
 import {renderUsage} from './usage.js';
 import {initLogs, closeLog} from './logs.js';
+import {renderAutomation, bindAutomation} from './automation.js';
 
 const $ = (id) => document.getElementById(id);
 const RENDERERS = {chat: renderChat, plan: renderBoard, agents: renderAgents, activity: renderActivity, usage: renderUsage};
@@ -140,6 +141,7 @@ function render() {
   S.route = resolveRoute();
   const project = currentProject();
   renderTopbar();
+  renderAutomation();
   renderRail();
   const overview = S.route.kind === 'overview';
   $('app').dataset.route = overview ? 'overview' : 'project';
@@ -167,6 +169,7 @@ let running = false;
 let again = false;
 
 function setConnection(state) {
+  S.connection = state;
   const root = $('conn');
   if (root.dataset.state !== state) {
     root.dataset.state = state;
@@ -187,6 +190,7 @@ async function fetchStatus() {
     if (!response.ok) throw new Error('status ' + response.status);
     const snap = await response.json();
     S.snap = snap;
+    S.snapAt = Date.now();   // the automation age keeps counting from here while later answers are 304
     S.etag = response.headers.get('ETag') || '';
     S.model = buildModel(snap);
   } finally {
@@ -274,8 +278,10 @@ function init() {
   const pop = $('control-pop');
   const mode = $('control-mode');
   const closePop = () => { setHidden(pop, true); mode.setAttribute('aria-expanded', 'false'); };
+  const closeAuto = bindAutomation(closePop);
   mode.addEventListener('click', () => {
     const open = pop.hidden;
+    if (open) closeAuto();
     setHidden(pop, !open);
     mode.setAttribute('aria-expanded', String(open));
     if (open) (pop.querySelector('input, button') || pop).focus?.();
