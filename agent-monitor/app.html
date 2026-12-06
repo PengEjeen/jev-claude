@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="referrer" content="no-referrer">
+<title>Agent Monitor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip" href="#main">본문으로 건너뛰기</a>
+<div id="app" class="app" data-feed="open">
+  <header class="topbar" aria-label="전체 상태">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>Agent Monitor</strong></div>
+    <ul class="usage" id="usage-bar" data-testid="usage-bar" aria-label="토큰 사용량 (전체 계정, 추정)"></ul>
+    <a class="pill" id="health-pill" data-testid="health-pill" data-state="none" href="#/overview">JEV 확인 중</a>
+    <div class="status-group">
+      <span class="conn" id="conn" data-state="connecting">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <span id="conn-text" role="status" aria-live="polite" data-testid="connection">연결 중</span>
+        <time id="conn-time" class="muted"></time>
+      </span>
+      <span class="render-error" id="render-error" role="alert" hidden>화면 표시 오류 · 콘솔을 확인하고 새로고침하세요</span>
+      <button type="button" class="chip-btn" id="control-mode" data-testid="control-mode" data-state="readonly" aria-expanded="false" aria-controls="control-pop">읽기 전용</button>
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="테마 전환">테마</button>
+      <button type="button" class="icon-btn" id="feed-toggle" aria-expanded="true" aria-controls="feed" data-testid="feed-toggle">실시간</button>
+    </div>
+    <div class="control-pop" id="control-pop" hidden></div>
+  </header>
+
+  <div id="health-banner" class="banner" data-testid="health-banner" role="alert" hidden></div>
+
+  <nav class="rail" id="rail" aria-label="프로젝트 목록">
+    <div class="rail-list" id="rail-list" role="tablist" aria-orientation="vertical" aria-label="프로젝트">
+      <a class="rail-item rail-overview" id="rail-overview" role="tab" data-testid="project-tab" data-project="overview" href="#/overview">
+        <span class="rail-main"><span class="rail-name">개요</span></span>
+        <span class="rail-sub">모든 프로젝트 한눈에</span>
+      </a>
+    </div>
+    <p class="rail-note muted" id="rail-note"></p>
+  </nav>
+
+  <main class="main" id="main" tabindex="-1">
+    <section class="overview" id="view-overview" aria-label="전체 프로젝트 개요" hidden></section>
+    <section class="workspace" id="view-project" hidden>
+      <div class="project-head" id="project-head">
+        <div class="ph-title">
+          <h1 id="ph-name"></h1>
+          <p class="mono muted" id="ph-path"></p>
+        </div>
+        <p class="ph-note muted" id="ph-note"></p>
+      </div>
+      <section class="now" id="now" data-testid="now-strip" aria-label="지금 상태">
+        <button type="button" class="now-toggle" id="now-toggle" aria-expanded="false" aria-controls="now-body">
+          <span id="now-summary">상태 확인 중</span>
+        </button>
+        <div class="now-body" id="now-body">
+          <div class="now-cell" id="now-work"></div>
+          <div class="now-cell" id="now-plan"></div>
+          <div class="now-cell" id="now-fail"></div>
+          <ol class="flow" id="now-flow" aria-label="프로젝트 흐름"></ol>
+        </div>
+      </section>
+      <div class="tabs" id="tabs" role="tablist" aria-label="프로젝트 작업 공간"></div>
+      <div class="panels" id="panels">
+        <section class="panel panel-chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="-1" hidden></section>
+        <section class="panel" id="panel-plan" role="tabpanel" aria-labelledby="tab-plan" tabindex="-1" hidden></section>
+        <section class="panel" id="panel-agents" role="tabpanel" aria-labelledby="tab-agents" tabindex="-1" hidden></section>
+        <section class="panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" tabindex="-1" hidden></section>
+        <section class="panel" id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="-1" hidden></section>
+      </div>
+      <aside class="logdrawer" id="logdrawer" role="region" aria-label="실행 로그" hidden>
+        <div class="logdrawer-head">
+          <strong id="logdrawer-title">실행 로그</strong>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="logdrawer-refresh">새로고침</button>
+          <button type="button" class="btn" id="logdrawer-close">닫기</button>
+        </div>
+        <pre id="logdrawer-text" tabindex="0"></pre>
+      </aside>
+    </section>
+  </main>
+
+  <aside class="feed" id="feed" data-testid="live-feed" aria-label="실시간 활동">
+    <div class="feed-head">
+      <h2>실시간 활동</h2>
+      <span class="muted" id="feed-scope"></span>
+    </div>
+    <ol class="feed-list" id="feed-list"></ol>
+  </aside>
+</div>
+
+<div class="toast" id="toast" hidden>
+  <p id="toast-text" role="status" aria-live="polite"></p>
+  <p id="toast-alert" role="alert"></p>
+  <button type="button" class="icon-btn" id="toast-close" aria-label="알림 닫기">닫기</button>
+</div>
+<noscript><p class="noscript">이 화면은 JavaScript가 필요합니다. 이전 화면은 <a href="/legacy">/legacy</a>에서 볼 수 있습니다.</p></noscript>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

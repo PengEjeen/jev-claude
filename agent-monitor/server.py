@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -22,8 +23,16 @@ from threading import Lock, Thread
 import desktop_jobs
 from planning_queue import plan_summaries, run_plan, state_file
 
-PAGE = Path(__file__).with_name('index.html')
-DASHBOARD = Path(__file__).with_name('dashboard.html')
+PAGE = Path(__file__).with_name('index.html')            # served at /legacy (old controller UI)
+DASHBOARD = Path(__file__).with_name('dashboard.html')    # served at /dashboard-old (old read-only dashboard)
+APP_PAGE = Path(__file__).with_name('app.html')           # unified UI served at / and /dashboard
+STATIC_DIR = Path(__file__).with_name('static').resolve()
+STATIC_TYPES = {'.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8'}
+STATIC_NAME = re.compile(r'[a-z0-9][a-z0-9_-]*\.(?:js|css)')  # flat directory, no separators or dots besides the extension
+# Scripts and styles from this origin only. Inline styles are not needed: the UI sets styles through the CSSOM
+# (element.style / custom properties), which style-src 'self' does not block.
+PAGE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 RECENT_SECONDS = 24 * 60 * 60
 QUIET_SECONDS = 5 * 60
 TAIL_BYTES = 2 * 1024 * 1024
@@ -343,7 +352,7 @@ def allowed_project_paths(server, sessions):
             try:
                 if raw:
                     paths[str(Path(raw).resolve())] = raw
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, ValueError):  # ValueError: NUL byte in a transcript cwd
                 continue
     return paths
 
@@ -596,6 +605,32 @@ def snapshot(home=None, now=None, include_processes=True, include_usage=True):
             'usage': usage_snapshot(claude_home, projects_by_session, now) if include_usage else None}
 
 
+def read_file(path):
+    return path.read_bytes()
+
+
+def static_asset(name):
+    """Serve only flat, whitelisted-extension files that really live in static/ (no traversal, no symlink escapes)."""
+    if not STATIC_NAME.fullmatch(name):
+        return None
+    try:
+        real = (STATIC_DIR / name).resolve()
+        if real.parent != STATIC_DIR or not real.is_file():
+            return None
+        return real.read_bytes(), STATIC_TYPES[real.suffix]
+    except OSError:
+        return None
+
+
+def status_etag(payload):
+    """Hash of everything except the clock-derived fields, so an unchanged snapshot can answer 304."""
+    stable = {**payload, 'updated': 0}
+    if isinstance(stable.get('usage'), dict):
+        stable['usage'] = {**stable['usage'], 'since5h': 0}
+    digest = hashlib.sha1(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    return f'"{digest[:24]}"'
+
+
 class MonitorHandler(BaseHTTPRequestHandler):
     def valid_host(self):
         host, separator, port = self.headers.get('Host', '').rpartition(':')
@@ -609,12 +644,21 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if not self.valid_host():
             self.send_error(403)
             return
-        if self.path == '/api/status':
-            body = json.dumps({**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None)),
-                                    'registered': [{'name': name, 'path': path} for name, path in getattr(self.server, 'control_projects', {}).items()]}, ensure_ascii=False).encode()
+        parts = urlsplit(self.path)
+        route = parts.path
+        headers = None
+        if route == '/api/status':
+            payload = {**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None)),
+                       'registered': [{'name': name, 'path': path} for name, path in getattr(self.server, 'control_projects', {}).items()]}
+            tag = status_etag(payload)
+            if self.headers.get('If-None-Match') == tag:  # nothing but the clock changed: skip the body
+                self.respond(304, 'application/json; charset=utf-8', b'', {'ETag': tag})
+                return
+            body = json.dumps(payload, ensure_ascii=False).encode()
             content_type = 'application/json; charset=utf-8'
-        elif self.path.startswith('/api/project?'):
-            query = parse_qs(urlsplit(self.path).query)
+            headers = {'ETag': tag}
+        elif route == '/api/project':
+            query = parse_qs(parts.query)
             snap = snapshot(include_processes=False, include_usage=False)
             config = project_config(query.get('path', [''])[0], allowed_project_paths(self.server, snap['sessions']), Path.home())
             if config is None:
@@ -622,28 +666,39 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 return
             body = json.dumps(config, ensure_ascii=False).encode()
             content_type = 'application/json; charset=utf-8'
-        elif self.path in ('/', '/dashboard', '/legacy'):
-            # '/' keeps the controller page in --control mode: windows-bridge.ps1 pins its origin to '/'.
-            controller = bool(getattr(self.server, 'control_token', None))
-            page = DASHBOARD if self.path == '/dashboard' or (self.path == '/' and not controller) else PAGE
-            body = page.read_bytes()
-            content_type = 'text/html; charset=utf-8'
+        elif route in ('/', '/dashboard'):
+            # windows-bridge.ps1 pins the page origin to '/', so the unified UI lives there.
+            body, content_type = read_file(APP_PAGE), 'text/html; charset=utf-8'
+            headers = {'Content-Security-Policy': PAGE_CSP, 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY'}
+        elif route in ('/legacy', '/dashboard-old'):
+            # Legacy pages rely on inline scripts, so no script-blocking CSP here: only anti-framing.
+            body, content_type = read_file(PAGE if route == '/legacy' else DASHBOARD), 'text/html; charset=utf-8'
+            headers = {'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer'}
+        elif route.startswith('/static/'):
+            asset = static_asset(route[len('/static/'):])
+            if asset is None:
+                self.send_error(404)
+                return
+            body, content_type = asset
         else:
             self.send_error(404)
             return
-        self.respond(200, content_type, body)
+        self.respond(200, content_type, body, headers)
 
     def json_response(self, status, data):
         self.respond(status, 'application/json; charset=utf-8', json.dumps(data, ensure_ascii=False).encode())
 
-    def respond(self, status, content_type, body):
+    def respond(self, status, content_type, body, headers=None):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        if status != 304:
+            self.wfile.write(body)
 
     def do_POST(self):
         if self.path != '/api/control' or not getattr(self.server, 'control_token', None):
