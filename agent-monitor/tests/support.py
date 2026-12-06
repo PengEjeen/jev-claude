@@ -5,7 +5,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import unittest
 from pathlib import Path
@@ -14,25 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import planning_queue  # noqa: E402
 
-FAKE_CLAUDE = textwrap.dedent('''\
-    #!%(python)s
-    import json, os, sys
-    args = sys.argv[1:]
-    stdin = sys.stdin.read()
-    with open(os.environ['FAKE_CLAUDE_LOG'], 'a') as log:
-        log.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'stdin': stdin}) + '\\n')
-    if os.environ.get('FAKE_CLAUDE_FAIL'):
-        sys.stderr.write('boom')
-        sys.exit(3)
-    if '--agent' in args:
-        sys.stdout.write(os.environ.get('FAKE_REVIEW', 'Looks fine.\\nVERDICT: APPROVE'))
-    else:
-        if os.environ.get('FAKE_WRITE', '1') == '1':
-            with open('hello.txt', 'w') as out:
-                out.write('hi\\n')
-        denials = [{'tool_name': 'Write'}] if os.environ.get('FAKE_DENY') else []
-        print(json.dumps({'type': 'result', 'is_error': False, 'result': 'implemented', 'permission_denials': denials}))
-''')
+FAKE_SOURCE = Path(__file__).with_name('fake_claude.py')
+
+
+def install_fake(path):
+    path.write_text('#!%s\n' % sys.executable + FAKE_SOURCE.read_text())
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
 class StateCase(unittest.TestCase):
@@ -51,12 +37,15 @@ class StateCase(unittest.TestCase):
             self.git(path, 'add', '.')
             self.git(path, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init')
         self.fake = root / 'fake-claude'
-        self.fake.write_text(FAKE_CLAUDE % {'python': sys.executable})
-        self.fake.chmod(self.fake.stat().st_mode | stat.S_IXUSR)
+        install_fake(self.fake)
         self.calls = root / 'calls.jsonl'
-        env = {'XDG_STATE_HOME': str(root / 'state'), 'JEV_CLAUDE_BIN': str(self.fake), 'FAKE_CLAUDE_LOG': str(self.calls)}
-        saved = {key: os.environ.get(key) for key in list(env) + ['JEV_AUTORUN', 'JEV_STALE_SECONDS', 'FAKE_REVIEW',
-                                                                  'FAKE_CLAUDE_FAIL', 'FAKE_WRITE', 'FAKE_DENY']}
+        self.pids = root / 'fake-pids'
+        env = {'XDG_STATE_HOME': str(root / 'state'), 'JEV_CLAUDE_BIN': str(self.fake), 'FAKE_CLAUDE_LOG': str(self.calls), 'JEV_KILL_GRACE': '0.3',
+               'FAKE_PIDS': str(self.pids)}
+        saved = {key: os.environ.get(key) for key in list(env) + [
+            'JEV_AUTORUN', 'JEV_STALE_SECONDS', 'FAKE_REVIEW', 'FAKE_CLAUDE_FAIL', 'FAKE_WRITE', 'FAKE_DENY', 'FAKE_MODE',
+            'FAKE_SLEEP', 'FAKE_SLOW_IF', 'FAKE_REVISE_IF', 'JEV_REVIEW_TIMEOUT', 'JEV_RUN_TIMEOUT', 'JEV_MAX_OUTPUT_MB',
+            'JEV_POLL_SECONDS', 'JEV_AUTOREVISE', 'JEV_KILL_GRACE', 'FAKE_ONCE']}
         for key in saved:
             os.environ.pop(key, None)
         os.environ.update(env)

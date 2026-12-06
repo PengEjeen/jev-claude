@@ -15,6 +15,7 @@ NEXT_STEPS = {
     'running': 'Implementation is running. Poll plan_status for the outcome.',
     'session_ended': 'Implementation finished. Report this to the user; a human reviews and approves the result.',
     'failed': 'The run failed. Tell the user; do not resubmit unless they ask.',
+    'stopped': 'The run was stopped (daemon shutdown or interruption). Tell the user; do not resubmit unless they ask.',
 }
 
 

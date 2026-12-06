@@ -12,8 +12,9 @@
     "up": "bash start-monitor.sh up",
     "down": "bash start-monitor.sh down",
     "tunnel": "bash start-planning-tunnel.sh",
-    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py planning_daemon.py desktop_jobs.py tests/support.py tests/test_planning.py tests/test_revision_loop.py && bash -n start-monitor.sh && bash -n start-planning-tunnel.sh",
-    "test": "python3 -m unittest discover -s tests"
+    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py planning_daemon.py desktop_jobs.py supervisor.py tests/support.py tests/fake_claude.py tests/selftest.py tests/test_*.py && bash -n start-monitor.sh && bash -n start-planning-tunnel.sh",
+    "test": "python3 -m unittest discover -s tests",
+    "selftest": "python3 tests/selftest.py"
   },
   "engines": {
     "node": ">=18"

@@ -365,6 +365,7 @@ def queue_revision_feedback(projects):
             JOIN desktop_project_sessions binding ON binding.session_id = turn.session_id AND binding.project = p.project
             WHERE p.status = 'needs-revision' AND p.verdict = 'REVISE'
               AND NOT EXISTS (SELECT 1 FROM desktop_feedback f WHERE f.plan_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM plans child WHERE child.revises = p.id)
             GROUP BY p.id ORDER BY p.created''').fetchall()
         for plan in candidates:
             if projects.get(plan['project']) != plan['cwd']:
@@ -388,21 +389,102 @@ def queue_revision_feedback(projects):
     return acted
 
 
+FENCE = re.compile(r'^\s{0,3}(`{3,}|~{3,})([^`\n]*)$')
+SPEC_MARKER = re.compile(r'^\s{0,3}(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:revised|updated|final|new|corrected|수정된|최종|개정)?\s*'
+                         r'(?:spec(?:ification)?|plan|명세(?:서)?|기획(?:서)?)(?:\s+(?:below|follows))?\s*[:：]?\s*(?:\*\*|__)?\s*[:：]?\s*$', re.I)
+PREAMBLE_LIMIT = 600
+
+
+def top_level_blocks(lines):
+    """Number of CommonMark fenced blocks at top level (a closing fence needs the same character, >= length, no info)."""
+    count, opener = 0, None
+    for line in lines:
+        match = FENCE.match(line)
+        if not match:
+            continue
+        mark, info = match.groups()
+        if opener is None:
+            opener, count = mark, count + 1
+        elif mark[0] == opener[0] and len(mark) >= len(opener) and not info.strip():
+            opener = None
+    return count
+
+
+def unwrap_fence(text):
+    """If the text is essentially one fenced block (a short preamble/postscript is allowed), return the inside; else unchanged."""
+    lines = text.split('\n')
+    fences = [index for index, line in enumerate(lines) if FENCE.match(line)]
+    if len(fences) < 2:
+        return text
+    first, last = fences[0], fences[-1]
+    opener, closer = FENCE.match(lines[first]).group(1), FENCE.match(lines[last])
+    before, after = '\n'.join(lines[:first]).strip(), '\n'.join(lines[last + 1:]).strip()
+    inner = '\n'.join(lines[first + 1:last]).strip()
+    if not inner or closer.group(2).strip() or closer.group(1)[0] != opener[0] or len(closer.group(1)) < len(opener):
+        return text
+    if len(before) > PREAMBLE_LIMIT or len(after) > PREAMBLE_LIMIT or 2 * len(inner) < len(before) + len(after):
+        return text   # the fence is only part of a longer document (e.g. a code sample inside a spec)
+    if top_level_blocks(lines) != 1 and (len(before) > 200 or len(after) > 200):
+        return text
+    return inner
+
+
+def extract_spec(reply):
+    """ChatGPT's reply -> specification: the inside of a wrapping code fence (short preamble allowed), or the part after a
+    clear 'spec' label line ('Revised specification:', '**수정된 명세**'); otherwise the reply verbatim. Never empty."""
+    text = (reply or '').strip()
+    lines = text.split('\n')
+    opener = None   # lines inside a code fence are content, never a label
+    for index, line in enumerate(lines[:40]):
+        fence = FENCE.match(line)
+        if fence:
+            mark, info = fence.groups()
+            if opener is None:
+                opener = mark
+            elif mark[0] == opener[0] and len(mark) >= len(opener) and not info.strip():
+                opener = None
+            continue
+        label = line.strip()
+        if opener or len(label) > 60 or not SPEC_MARKER.match(line):
+            continue
+        before = '\n'.join(lines[:index]).strip()
+        if len(before) > PREAMBLE_LIMIT:
+            break
+        labelled = label.rstrip('*_').endswith((':', '：')) or label.startswith(('**', '__')) or (label.startswith('#') and before)
+        rest = '\n'.join(lines[index + 1:]).strip()
+        if labelled and len(rest) >= 20:
+            return unwrap_fence(rest)
+    return unwrap_fence(text) or text
+
+
 def register_revision(connection, job, reply):
-    """If job is an automatic Opus feedback message, turn ChatGPT's reply into a review-pending revision plan."""
+    """If job is an automatic Opus feedback message, turn ChatGPT's reply into a review-pending revision plan (once)."""
     if not autorevise_enabled():
         return None
     row = connection.execute('''SELECT f.plan_id AS old, j.plan_id AS new FROM desktop_feedback f
         JOIN desktop_jobs j ON j.id = f.job_id WHERE f.job_id = ? AND f.kind = 'revise' ''', (job,)).fetchone()
     if not row or row['new']:
         return None
-    old = connection.execute('SELECT project, cwd, title FROM plans WHERE id = ?', (row['old'],)).fetchone()
+    old = connection.execute('SELECT project, cwd, title, review FROM plans WHERE id = ?', (row['old'],)).fetchone()
     if not old:
         return None
-    plan = save_plan(old['project'], old['cwd'], old['title'], reply, connection=connection,
-                     status='review-pending', revises=row['old'])
+    now = time.time()
+    # Superseded: someone (a human, MCP resubmission, an earlier delivery of this reply) already revised that plan.
+    child = connection.execute("SELECT id FROM plans WHERE revises = ? AND status != 'failed' ORDER BY created LIMIT 1", (row['old'],)).fetchone()
+    if child:
+        connection.execute("UPDATE desktop_jobs SET status = 'registered', plan_id = ?, updated = ?, detail = ? WHERE id = ?",
+                           (child['id'], now, '이미 수정본이 등록되어 새 기획을 만들지 않았습니다.', job))
+        return child['id']
+    try:
+        plan = save_plan(old['project'], old['cwd'], old['title'], extract_spec(reply), connection=connection,
+                         status='review-pending', revises=row['old'])
+    except ValueError as error:   # e.g. over-long reply: keep the reply, tell the human, never lose the transaction
+        connection.execute('UPDATE plans SET review = ?, updated = ? WHERE id = ?',
+                           ((old['review'] or '') + f"\n\n[자동 수정 답변을 등록하지 못했습니다: {error}]", now, row['old']))
+        connection.execute('UPDATE desktop_jobs SET detail = ?, updated = ? WHERE id = ?', ('답변을 기획으로 등록하지 못했습니다.', now, job))
+        return None
     connection.execute("UPDATE desktop_jobs SET status = 'registered', plan_id = ?, updated = ? WHERE id = ?",
-                       (plan['id'], time.time(), job))
+                       (plan['id'], now, job))
     return plan['id']
 
 
