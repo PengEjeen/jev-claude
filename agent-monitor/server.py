@@ -5,7 +5,10 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
+import signal
+import sqlite3
 import sys
 import time
 import uuid
@@ -13,7 +16,8 @@ from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+from threading import Lock, Thread
 
 import desktop_jobs
 from planning_queue import plan_summaries, run_plan, state_file
@@ -23,6 +27,24 @@ DASHBOARD = Path(__file__).with_name('dashboard.html')
 RECENT_SECONDS = 24 * 60 * 60
 QUIET_SECONDS = 5 * 60
 TAIL_BYTES = 2 * 1024 * 1024
+# Routing events from these smoke-test sessions are noise on the dashboard.
+# Throwaway project dirs (scratch/test runs) must not show up as projects.
+IGNORED_PROJECT_PREFIXES = ('/tmp/',)
+TEST_SESSION_PREFIXES = ('manual-test', 'typesafe-manual-test', 'chain-test', 'selfroute-test')
+REVIEW_TEXT_LIMIT = 4000
+CONFIG_FILE_LIMIT = 64 * 1024  # per project config file read
+CONFIG_ITEM_LIMIT = 40         # agents / skills / servers listed per project
+CONFIG_TEXT_LIMIT = 300
+USAGE_READ_BUDGET = 16 * 1024 * 1024  # max new transcript bytes parsed per request; the rest continues next refresh
+USAGE_WINDOW_SECONDS = 5 * 60 * 60
+# ESTIMATE ONLY: USD per 1M tokens, from Anthropic's published first-party list prices (cached 2026-11-03).
+# (input, output, cache_read). Cache-write prices are not documented here, so cache-creation tokens are never priced.
+# A model missing from this table, or with cache_read None, is shown as tokens only for that part.
+PRICE_ESTIMATE_PER_MTOK = {
+    'claude-opus-5-5': (4.00, 20.00, 0.20),
+    'claude-sonnet-5-5': (2.00, 10.00, 0.10),
+    'claude-haiku-5-5': (0.10, 0.50, None),
+}
 
 
 def read_json(path):
@@ -135,6 +157,213 @@ def claude_session(path, updated, now):
             'model': model, 'status': status, 'updated': updated}
 
 
+def is_test_session(session_id):
+    return isinstance(session_id, str) and session_id.startswith(TEST_SESSION_PREFIXES)
+
+
+def plan_reviews(limit=100):
+    """Read verdict/review per plan id; tolerant of columns that do not exist yet."""
+    path = state_file()
+    if not path.is_file():
+        return {}
+    try:
+        connection = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2)
+    except sqlite3.Error:
+        return {}
+    try:
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(plans)')}
+        wanted = [name for name in ('verdict', 'review') if name in columns]
+        if not wanted:
+            return {}
+        rows = connection.execute(f'SELECT id, {", ".join(wanted)} FROM plans ORDER BY created DESC LIMIT ?', (limit,))
+        return {row[0]: dict(zip(wanted, row[1:])) for row in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+
+
+def with_reviews(plans):
+    reviews = plan_reviews()
+    for plan in plans:
+        extra = reviews.get(plan.get('id'), {})
+        if extra.get('verdict'):
+            plan['verdict'] = extra['verdict']
+        if isinstance(extra.get('review'), str) and extra['review']:
+            plan['review'] = extra['review'][:REVIEW_TEXT_LIMIT]
+    return plans
+
+
+def clip(value, limit=CONFIG_TEXT_LIMIT):
+    text = ' '.join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def read_config_text(root, path):
+    """Read a small text file only if it really lives inside root (no symlink escapes)."""
+    try:
+        real = path.resolve()
+        real.relative_to(root)
+        if not real.is_file():
+            return None
+        with real.open('rb') as stream:
+            return stream.read(CONFIG_FILE_LIMIT).decode('utf-8', errors='replace')
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def list_field(value):
+    if isinstance(value, list):
+        return [clip(item, 60) for item in value[:30]]
+    return [clip(part, 60) for part in re.split(r'[,\s]+', str(value or '')) if part][:30]
+
+
+def parse_markdown_agent(text):
+    meta, body = {}, text
+    if text.startswith('---'):
+        head, _, rest = text[3:].partition('\n---')
+        body = rest
+        key = None
+        for line in head.splitlines():
+            item = re.match(r'^\s+-\s+(.*)$', line)
+            if item and key:
+                meta[key] = (meta[key] if isinstance(meta.get(key), list) else []) + [item.group(1).strip().strip('"\'')]
+                continue
+            pair = re.match(r'^([A-Za-z0-9_-]+):\s*(.*)$', line)
+            if pair:
+                key = pair.group(1).lower()
+                value = pair.group(2).strip().strip('"\'')
+                meta[key] = value if value else []
+    role = next((line.strip() for line in body.splitlines() if line.strip()), '')
+    return meta, role
+
+
+def parse_toml_agent(text):
+    """Tiny top-level-only TOML reader (Python 3.7 has no tomllib): key = "str" / array / triple-quoted."""
+    meta, lines, i = {}, text.splitlines(), 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if line.startswith('['):
+            break
+        pair = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*(.*)$', line)
+        if not pair:
+            continue
+        key, value = pair.group(1).lower(), pair.group(2).strip()
+        if value.startswith('"""'):
+            chunk = [value[3:]]
+            while '"""' not in chunk[-1] and i < len(lines):
+                chunk.append(lines[i])
+                i += 1
+            meta[key] = '\n'.join(chunk).split('"""')[0]
+        elif value.startswith('['):
+            meta[key] = re.findall(r'"([^"]*)"', value)
+        else:
+            meta[key] = value.strip('"\'')
+    role = next((line.strip() for line in str(meta.get('developer_instructions', '')).splitlines() if line.strip()), '')
+    return meta, role
+
+
+def agent_entries(root, directory, scope):
+    entries = []
+    try:
+        files = sorted(directory.glob('*.md')) + sorted(directory.glob('*.toml'))
+    except OSError:
+        return entries
+    for path in files[:CONFIG_ITEM_LIMIT]:
+        text = read_config_text(root, path)
+        if text is None:
+            continue
+        meta, role = (parse_markdown_agent if path.suffix == '.md' else parse_toml_agent)(text)
+        entries.append({'name': clip(meta.get('name') or path.stem, 80), 'scope': scope, 'file': path.name,
+                        'description': clip(meta.get('description', '')), 'model': clip(meta.get('model', ''), 80),
+                        'tools': list_field(meta.get('tools') or meta.get('allowed-tools') or ''),
+                        'role': clip(role)})
+    return entries
+
+
+def settings_summary(root):
+    out = {'files': [], 'hooks': {}, 'permissions': {}}
+    for path in sorted((root / '.claude').glob('settings*.json'))[:6]:
+        text = read_config_text(root, path)
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            continue
+        out['files'].append(path.name)
+        hooks = data.get('hooks')
+        for event, groups in (hooks.items() if isinstance(hooks, dict) else []):
+            count = sum(len(g.get('hooks', [])) if isinstance(g, dict) and isinstance(g.get('hooks'), list) else 1
+                        for g in groups) if isinstance(groups, list) else 0
+            out['hooks'][clip(event, 40)] = out['hooks'].get(clip(event, 40), 0) + count
+        permissions = data.get('permissions')
+        for kind in ('allow', 'ask', 'deny'):
+            rules = permissions.get(kind) if isinstance(permissions, dict) else None
+            if isinstance(rules, list):
+                out['permissions'][kind] = out['permissions'].get(kind, 0) + len(rules)
+    return out  # counts only: no commands, rules, env values or secrets
+
+
+def skill_entries(root):
+    skills = []
+    base = root / '.claude' / 'skills'
+    try:
+        folders = sorted(path for path in base.iterdir() if path.is_dir())[:CONFIG_ITEM_LIMIT]
+    except OSError:
+        return skills
+    for folder in folders:
+        text = read_config_text(root, folder / 'SKILL.md')
+        if text is None:
+            continue
+        meta, _role = parse_markdown_agent(text)
+        skills.append({'name': clip(meta.get('name') or folder.name, 80), 'description': clip(meta.get('description', ''))})
+    return skills
+
+
+def mcp_entries(root):
+    servers = {}
+    text = read_config_text(root, root / '.mcp.json')
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        data = {}
+    found = data.get('mcpServers') if isinstance(data, dict) else None
+    for name, spec in (found.items() if isinstance(found, dict) else []):
+        kind = spec.get('type') if isinstance(spec, dict) else None
+        servers[clip(name, 60)] = clip(kind or ('stdio' if isinstance(spec, dict) and 'command' in spec else 'unknown'), 20)
+    return [{'name': name, 'type': kind} for name, kind in sorted(servers.items())[:CONFIG_ITEM_LIMIT]]  # never args/env/urls
+
+
+def allowed_project_paths(server, sessions):
+    paths = {}
+    for source in (list(getattr(server, 'control_projects', {}).values()), [item['project'] for item in sessions]):
+        for raw in source:
+            try:
+                if raw:
+                    paths[str(Path(raw).resolve())] = raw
+            except (OSError, RuntimeError):
+                continue
+    return paths
+
+
+def project_config(requested, allowed, home):
+    """Read-only agent setup for one project. Only for paths registered with --project or seen in sessions."""
+    try:
+        real = str(Path(requested).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if real not in allowed or not Path(real).is_dir():
+        return None
+    root = Path(real)
+    user_root = Path(os.environ.get('CLAUDE_CONFIG_DIR', home / '.claude')).resolve()
+    agents = agent_entries(root, root / '.claude' / 'agents', 'project')
+    agents += agent_entries(user_root, user_root / 'agents', 'user')
+    return {'path': allowed[real], 'agents': agents, 'settings': settings_summary(root),
+            'skills': skill_entries(root), 'mcp': mcp_entries(root)}
+
+
 def routing_events(path, projects_by_session, now):
     try:
         records = tail(path)
@@ -147,7 +376,7 @@ def routing_events(path, projects_by_session, now):
         updated = event_time(record, 0)
         if kind not in ('route', 'fork', 'agent_result') or now - updated >= RECENT_SECONDS:
             continue
-        if session_id not in projects_by_session:
+        if session_id not in projects_by_session or is_test_session(session_id):
             continue
         events.append({
             'kind': kind, 'session': session_id, 'project': projects_by_session[session_id],
@@ -160,6 +389,163 @@ def routing_events(path, projects_by_session, now):
             'failure': record.get('failure') if isinstance(record.get('failure'), str) else None,
         })
     return events
+
+
+_usage_lock = Lock()
+_usage_files = {}  # path -> {'mtime','size','offset','project','items': {key: (ts, model, in, out, cc, cr)}}
+_router_state = {'path': None, 'size': 0, 'offset': 0, 'items': []}
+
+
+def _counts(usage, key):
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _read_new(path, state, budget, on_record):
+    """Parse only complete lines appended since state['offset']; returns bytes consumed."""
+    try:
+        size = path.stat().st_size
+        if size < state['offset']:  # truncated or rewritten: start over
+            state['offset'] = 0
+            state['items'] = {} if isinstance(state['items'], dict) else []
+        if size == state['offset'] or budget <= 0:
+            return 0
+        with path.open('rb') as stream:
+            stream.seek(state['offset'])
+            chunk = stream.read(min(size - state['offset'], budget))
+    except OSError:
+        return 0
+    end = chunk.rfind(b'\n') + 1
+    if end == 0:
+        if len(chunk) < budget and state['offset'] + len(chunk) >= size:
+            end = len(chunk)  # last line without newline, file fully read
+        else:
+            return len(chunk)
+    for line in chunk[:end].splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(record, dict):
+            on_record(record)
+    state['offset'] += end
+    return end
+
+
+def _empty_bucket():
+    return {'in': 0, 'out': 0, 'cacheRead': 0, 'cacheWrite': 0, 'calls': 0}
+
+
+def _add(bucket, item):
+    bucket['in'] += item[2]
+    bucket['out'] += item[3]
+    bucket['cacheWrite'] += item[4]
+    bucket['cacheRead'] += item[5]
+    bucket['calls'] += 1
+
+
+def _cost(models):
+    """Estimated USD for priced models; tokens that could not be priced are reported, never guessed."""
+    usd, unpriced, uncounted = 0.0, [], {'cacheWrite': 0, 'cacheReadUnpriced': 0}
+    for model, tokens in models.items():
+        price = PRICE_ESTIMATE_PER_MTOK.get(model)
+        uncounted['cacheWrite'] += tokens['cacheWrite']
+        if price is None:
+            unpriced.append(model)
+            continue
+        usd += (tokens['in'] * price[0] + tokens['out'] * price[1]) / 1e6
+        if price[2] is None:
+            uncounted['cacheReadUnpriced'] += tokens['cacheRead']
+        else:
+            usd += tokens['cacheRead'] * price[2] / 1e6
+    return {'usd': round(usd, 4), 'unpricedModels': sorted(unpriced), 'excludedTokens': uncounted}
+
+
+def _scope(items, since):
+    total, models = _empty_bucket(), {}
+    for item in items:
+        if item[0] >= since:
+            _add(total, item)
+            _add(models.setdefault(item[1] or 'unknown', _empty_bucket()), item)
+    return {'total': total, 'models': models, 'cost': _cost(models)}
+
+
+def usage_snapshot(claude_home, projects_by_session, now):
+    """Token usage from Claude Code transcripts (read-only, incremental, counts only - never message content)."""
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    since_five = now - USAGE_WINDOW_SECONDS
+    earliest = min(midnight, since_five)
+    budget = USAGE_READ_BUDGET
+    partial = False
+    with _usage_lock:
+        live = set()
+        for path in (claude_home / 'projects').rglob('*.jsonl'):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < earliest:
+                continue
+            key = str(path)
+            live.add(key)
+            state = _usage_files.setdefault(key, {'offset': 0, 'project': None, 'items': {}})
+            if state['offset'] >= stat.st_size:
+                continue
+            if budget <= 0:
+                partial = True
+                continue
+
+            def on_record(record, state=state, stat=stat):
+                state['project'] = state['project'] or record.get('cwd')
+                message = record.get('message')
+                if record.get('type') != 'assistant' or not isinstance(message, dict) or not isinstance(message.get('usage'), dict):
+                    return
+                usage = message['usage']
+                ident = (message.get('id') or record.get('uuid') or str(state['offset'])) + '|' + str(record.get('requestId') or '')
+                state['items'][ident] = (event_time(record, stat.st_mtime), message.get('model'),
+                                         _counts(usage, 'input_tokens'), _counts(usage, 'output_tokens'),
+                                         _counts(usage, 'cache_creation_input_tokens'), _counts(usage, 'cache_read_input_tokens'))
+            budget -= _read_new(path, state, budget, on_record)
+            if state['offset'] < stat.st_size:
+                partial = True
+        for key in [k for k in _usage_files if k not in live]:
+            del _usage_files[key]
+        by_project, all_items = {}, []
+        for key, state in _usage_files.items():
+            path = Path(key)
+            project = state['project'] or (projects_by_session.get(path.parent.parent.name) if path.parent.name == 'subagents' else None) \
+                or projects_by_session.get(path.stem)
+            items = [item for item in state['items'].values() if item[0] >= earliest]
+            all_items.extend(items)
+            if project and not project.startswith(IGNORED_PROJECT_PREFIXES):  # still counted in the totals above
+                by_project.setdefault(project, []).extend(items)
+        router = _router_usage(claude_home / 'jev-router' / 'events.jsonl', earliest)
+    projects = {project: {'today': _scope(items, midnight), 'last5h': _scope(items, since_five)} for project, items in by_project.items()}
+    top = max(projects.items(), key=lambda kv: kv[1]['today']['total']['in'] + kv[1]['today']['total']['out'], default=None)
+    return {'todayStart': midnight, 'since5h': since_five, 'partial': partial,
+            'today': _scope(all_items, midnight), 'last5h': _scope(all_items, since_five), 'projects': projects,
+            'topProject': top[0] if top and top[1]['today']['total']['calls'] else None,
+            'router': {'today': _router_scope(router, midnight), 'last5h': _router_scope(router, since_five)},
+            'priceTable': {m: {'in': p[0], 'out': p[1], 'cacheRead': p[2]} for m, p in PRICE_ESTIMATE_PER_MTOK.items()},
+            'rateLimitAvailable': False}
+
+
+def _router_usage(path, earliest):
+    state = _router_state
+    key = str(path)
+    if state['path'] != key:
+        state.update({'path': key, 'size': 0, 'offset': 0, 'items': []})
+    def on_record(record):
+        if record.get('event') == 'route':
+            state['items'].append((event_time(record, 0), _counts(record, 'inputTokens'), _counts(record, 'outputTokens')))
+    _read_new(path, state, USAGE_READ_BUDGET, on_record)
+    state['items'] = [item for item in state['items'] if item[0] >= earliest]
+    return list(state['items'])
+
+
+def _router_scope(items, since):
+    picked = [item for item in items if item[0] >= since]
+    return {'in': sum(i[1] for i in picked), 'out': sum(i[2] for i in picked), 'calls': len(picked)}
 
 
 def process_list():
@@ -177,7 +563,7 @@ def process_list():
                'project': project}
 
 
-def snapshot(home=None, now=None, include_processes=True):
+def snapshot(home=None, now=None, include_processes=True, include_usage=True):
     home = home or Path.home()
     now = time.time() if now is None else now
     codex_home = Path(os.environ.get('CODEX_HOME', home / '.codex'))
@@ -195,15 +581,19 @@ def snapshot(home=None, now=None, include_processes=True):
                 candidates.append((updated, path))
         for updated, path in sorted(candidates, reverse=True):
             try:
-                sessions.append(parser(path, updated, now))
+                item = parser(path, updated, now)
+                if str(item.get('project') or '').startswith(IGNORED_PROJECT_PREFIXES):
+                    continue
+                sessions.append(item)
             except OSError:
                 continue
     projects_by_session = {item['id']: item['project'] for item in sessions if item['project']}
     for item in sessions:
         item['project'] = projects_by_session.get(item['parent']) or item['project']
     events = routing_events(claude_home / 'jev-router' / 'events.jsonl', projects_by_session, now)
-    return {'updated': now, 'sessions': sessions, 'events': events, 'plans': plan_summaries(),
-            'processes': list(process_list()) if include_processes else []}
+    return {'updated': now, 'sessions': sessions, 'events': events, 'plans': with_reviews(plan_summaries()),
+            'processes': list(process_list()) if include_processes else [],
+            'usage': usage_snapshot(claude_home, projects_by_session, now) if include_usage else None}
 
 
 class MonitorHandler(BaseHTTPRequestHandler):
@@ -220,7 +610,17 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if self.path == '/api/status':
-            body = json.dumps({**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None))}, ensure_ascii=False).encode()
+            body = json.dumps({**snapshot(), 'controller': bool(getattr(self.server, 'control_token', None)),
+                                    'registered': [{'name': name, 'path': path} for name, path in getattr(self.server, 'control_projects', {}).items()]}, ensure_ascii=False).encode()
+            content_type = 'application/json; charset=utf-8'
+        elif self.path.startswith('/api/project?'):
+            query = parse_qs(urlsplit(self.path).query)
+            snap = snapshot(include_processes=False, include_usage=False)
+            config = project_config(query.get('path', [''])[0], allowed_project_paths(self.server, snap['sessions']), Path.home())
+            if config is None:
+                self.send_error(404)
+                return
+            body = json.dumps(config, ensure_ascii=False).encode()
             content_type = 'application/json; charset=utf-8'
         elif self.path in ('/', '/dashboard', '/legacy'):
             # '/' keeps the controller page in --control mode: windows-bridge.ps1 pins its origin to '/'.
@@ -375,6 +775,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 raise ValueError('현재 상태에서는 이 실행기를 시작할 수 없습니다.')
             Thread(target=run_from_control, args=(plan_id, runner, tuple(projects.values())), daemon=True).start()
             return {'accepted': True}
+        if action == 'stop_process':
+            pid = int(data['pid'])
+            registered = {str(Path(path).resolve()) for path in projects.values()}
+            target = next((item for item in process_list() if item['pid'] == pid and str(Path(item['project']).resolve()) in registered), None)
+            if target is None or pid == os.getpid():
+                raise ValueError('등록된 프로젝트의 에이전트 프로세스만 중지할 수 있습니다.')
+            os.kill(pid, signal.SIGTERM)
+            return {'stopped': pid}
         raise ValueError('Unknown action.')
 
     def log_message(self, _format, *_args):

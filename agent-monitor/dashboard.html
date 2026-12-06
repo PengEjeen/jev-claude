@@ -6,7 +6,7 @@
 <style>
   :root{color-scheme:dark;--bg:#101414;--panel:#171d1c;--edge:#344441;--text:#ecf3ef;--muted:#acbbb7;--live:#8bddb5;--claude:#efae87;--codex:#a6b9ff;--route:#9ce0db;--bad:#ff9b91;--warn:#ecc783;--mono:"IBM Plex Mono","Cascadia Code",Consolas,monospace}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,"Noto Sans KR","Malgun Gothic",sans-serif}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI","Noto Sans CJK KR","Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif}
   main{max-width:1500px;margin:auto;padding:16px;display:grid;gap:14px}
   header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--edge);padding-bottom:10px}
   h1{margin:0;font-size:24px} h2{margin:0 0 8px;font-size:15px;color:var(--muted);font-weight:600}
@@ -22,20 +22,88 @@
   .stage ul{margin:6px 0 0;padding:0;list-style:none;font:12px var(--mono);color:var(--route);overflow-wrap:anywhere}
   .cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px}
   table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #293735;vertical-align:top;overflow-wrap:anywhere}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #293735;vertical-align:top;overflow-wrap:break-word}
   th{color:var(--muted);font-weight:600}
   .st-running{color:var(--live)} .st-failed{color:var(--bad)} .st-stopped,.st-unconfirmed{color:var(--warn)}
   .tag{font-family:var(--mono)} .tag.Claude{color:var(--claude)} .tag.Codex{color:var(--codex)}
   .note{margin:8px 0 0;font-size:12px} .flow{font-size:12px;color:var(--muted)} .flow .cur{color:var(--live);font-weight:700} .flow .bad{color:var(--bad);font-weight:700}
   .scroll{max-height:340px;overflow:auto}
   .empty{color:var(--muted);padding:8px 0}
+  :focus-visible{outline:3px solid var(--warn);outline-offset:2px;border-radius:4px}
+  caption{text-align:left;color:var(--muted);font-size:12px;padding:0 0 6px;caption-side:top}
+  .scroll{-webkit-overflow-scrolling:touch}
+  .banner{background:#4a1b1b;border:2px solid var(--bad);color:#fff;border-radius:10px;padding:12px 14px;font-weight:700}
+  .banner[hidden]{display:none}
+  .health{display:grid;gap:8px}
+  .bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:#243130;border:1px solid var(--edge)}
+  .bar i{display:block;height:100%}
+  .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font:12px var(--mono)}
+  .legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:baseline}
+  .src-jev{background:var(--live)} .src-fallback{background:var(--bad)} .src-shortcut{background:var(--warn)} .src-cache{background:var(--codex)} .src-other{background:#7d8a87}
+  .rowbtn{all:unset;cursor:pointer;display:inline-flex;gap:6px;align-items:baseline;color:var(--route);font:inherit;padding:2px 4px;border-radius:4px}
+  .rowbtn:hover{background:#243130}
+  .rowbtn .caret{display:inline-block;transition:transform .1s;font-size:11px}
+  .rowbtn[aria-expanded=true] .caret{transform:rotate(90deg)}
+  tr.detail td{background:#131a19;padding:8px 10px}
+  tr.detail table{font-size:12px}
+  .doing{font:12px var(--mono);color:var(--muted)}
+  .verdict{white-space:nowrap;font:700 12px var(--mono);padding:1px 6px;border-radius:4px;border:1px solid var(--edge)}
+  .verdict.APPROVE{color:var(--live);border-color:var(--live)} .verdict.REVISE{color:var(--bad);border-color:var(--bad)}
+  details.review{margin-top:4px;font-size:12px} details.review summary{cursor:pointer;color:var(--bad)}
+  details.review pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font:12px/1.5 var(--mono);color:var(--text);max-height:220px;overflow:auto}
+  .flow .branch{color:var(--bad);font-weight:700;display:block}
+  th,td{min-width:0}
+  table{min-width:520px}
+  main>*,.cols>*{min-width:0}
+  td.mono{white-space:nowrap;overflow-wrap:normal}
+  @media(prefers-reduced-motion:reduce){*{transition:none!important}}
   @media(max-width:900px){.cols{grid-template-columns:1fr}.pipeline{grid-template-columns:1fr 1fr}}
+  @media(max-width:520px){main{padding:10px}h1{font-size:20px}.kpi b{font-size:22px}.pipeline{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  nav.tabs{display:flex;gap:6px;overflow-x:auto;padding:2px 0 6px;scrollbar-width:thin}
+  nav.tabs [role=tab]{all:unset;cursor:pointer;white-space:nowrap;padding:7px 12px;border:1px solid var(--edge);border-radius:8px;background:var(--panel);color:var(--text);font-size:14px}
+  nav.tabs [role=tab][aria-selected=true]{border-color:var(--live);color:var(--live);font-weight:700}
+  nav.tabs [role=tab]:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+  button.pcard{all:unset;cursor:pointer;display:grid;gap:4px;background:#1b2322;border:1px solid var(--edge);border-radius:10px;padding:12px 14px;box-sizing:border-box}
+  button.pcard:hover{border-color:var(--route)} button.pcard:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+  button.pcard.bad{border-color:var(--bad)} button.pcard b{font-size:16px} button.pcard .path{font:11px var(--mono);color:var(--muted);overflow-wrap:anywhere}
+  button.pcard .stats{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:13px}
+  .ctl{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;font-size:13px}
+  .ctl input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:5px 8px;min-width:0;width:260px;max-width:100%}
+  .btn{font:inherit;font-size:12px;cursor:pointer;color:var(--text);background:#243130;border:1px solid var(--edge);border-radius:6px;padding:3px 9px}
+  .btn:hover{border-color:var(--route)} .btn.danger{border-color:var(--bad);color:var(--bad)} .btn:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+  .confirm{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--warn)}
+  #ctl-out{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--mono);max-height:220px;overflow:auto;margin:6px 0 0;background:#131a19;padding:8px;border-radius:6px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;font:12px var(--mono)} .chip{border:1px solid var(--edge);border-radius:12px;padding:1px 8px}
+  .scope{font:11px var(--mono);color:var(--muted)} .sub{margin:12px 0 4px;font-size:13px;color:var(--muted)}
+  .tools{font:11px var(--mono);color:var(--muted)}
+  [hidden]{display:none!important}
+  .usagebar{position:sticky;top:0;z-index:20;background:#0d1211;border-bottom:1px solid var(--edge);padding:6px 16px;box-shadow:0 2px 8px #0008}
+  .usagebar .inner{max-width:1500px;margin:auto}
+  .usagebar .line{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:13px;align-items:baseline}
+  .usagebar .line b{font-family:var(--mono);font-weight:700;color:var(--text)} .usagebar .line span{color:var(--muted)}
+  .usagebar details{margin-top:2px;font-size:12px} .usagebar summary{cursor:pointer;color:var(--route);width:max-content;max-width:100%}
+  .usagebar .more{max-height:50vh;overflow:auto;padding:6px 0;display:grid;gap:6px}
+  .usagebar .more p{margin:0;color:var(--muted)} .usagebar .more table{min-width:0;font-size:12px}
+  @media(max-width:520px){.usagebar{padding:6px 10px}.usagebar .line{font-size:12px}}
 </style>
+<div class="usagebar" id="usagebar" role="region" aria-label="토큰 사용량 (항상 표시)">
+  <div class="inner">
+    <div class="line" id="usage-line"><span>사용량 불러오는 중…</span></div>
+    <details id="usage-details"><summary>모델별 · JEV 라우터 · 안내</summary><div class="more" id="usage-more"></div></details>
+  </div>
+</div>
 <main>
   <header>
     <h1>Agent Monitor</h1>
-    <div><span id="conn" class="mono muted">연결 중…</span> · <a href="/legacy">이전 화면(채팅/제어)</a></div>
+    <div><span id="conn" class="mono muted" role="status" aria-live="polite">연결 중…</span> · <a href="/legacy">이전 화면(채팅/제어)</a></div>
   </header>
+
+  <div id="ctl" class="card ctl" aria-label="제어 상태"></div>
+  <p id="ctl-msg" class="muted note" role="status" aria-live="polite"></p>
+  <pre id="ctl-out" hidden tabindex="0"></pre>
+  <nav id="tabs" class="tabs" role="tablist" aria-label="프로젝트 선택"></nav>
+  <div id="banner" class="banner" role="alert" hidden></div>
 
   <section class="kpis" aria-label="요약">
     <div class="kpi ok"><b id="k-running">–</b><span>실행 중 에이전트</span></div>
@@ -46,31 +114,65 @@
     <div class="kpi"><b id="k-latency">–</b><span>평균 라우팅 지연(ms)</span></div>
   </section>
 
-  <section class="card">
+  <section class="card" id="overview-cards" aria-labelledby="h-cards">
+    <h2 id="h-cards">프로젝트별 요약 (프로젝트는 서로 분리되어 있습니다 — 카드를 눌러 해당 프로젝트 화면으로 이동)</h2>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section class="card pv" hidden aria-labelledby="h-proj">
+    <h2 id="h-proj">프로젝트</h2>
+    <div class="mono muted" id="proj-path"></div>
+  </section>
+
+  <section class="card pv" hidden aria-labelledby="h-usage">
+    <h2 id="h-usage">이 프로젝트의 토큰 사용량 (Claude Code 대화 기록 기준, 프로젝트별 분리)</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="프로젝트 사용량"><table><caption>오늘 / 최근 5시간 모델별 토큰 (캐시 쓰기 포함, 라우터 호출 제외)</caption><thead><tr><th scope="col">기간</th><th scope="col">모델</th><th scope="col">입력</th><th scope="col">출력</th><th scope="col">캐시 읽기</th><th scope="col">캐시 쓰기</th><th scope="col">호출</th><th scope="col">추정 비용</th></tr></thead><tbody id="usage-proj"></tbody></table></div>
+    <p class="muted note" id="usage-proj-note"></p>
+  </section>
+
+  <section class="card pv" hidden aria-labelledby="h-health">
+    <h2 id="h-health">라우팅 상태 (최근 <span id="health-n">0</span>건)</h2>
+    <div class="health">
+      <div class="bar" id="health-bar" role="img" aria-label="라우팅 출처 비율"></div>
+      <div class="legend" id="health-legend"></div>
+      <div id="health-fail" class="mono"></div>
+    </div>
+  </section>
+
+  <section class="card pv" hidden>
     <h2>파이프라인 (최근 라우팅 기준)</h2>
     <div class="pipeline" id="pipeline"></div>
     <p class="muted note">단계는 라우팅 이벤트의 에이전트 이름(planner, backend, reviewer, jev-opus 등)으로 추정한 값이며, 실제 진행 상태를 직접 기록한 것은 아닙니다.</p>
   </section>
 
-  <div class="cols">
+  <section class="card pv" hidden aria-labelledby="h-agents">
+    <h2 id="h-agents">에이전트 구성 (이 프로젝트의 .claude 설정 + 사용자 에이전트, 읽기 전용)</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="에이전트 구성 및 최근 활동"><table><caption>에이전트 구성과 최근 라우팅 활동</caption><thead><tr><th scope="col">이름</th><th scope="col">범위</th><th scope="col">모델 / 도구 / 역할</th><th scope="col">최근 실행</th><th scope="col">성공/실패</th></tr></thead><tbody id="agents"></tbody></table></div>
+    <h3 class="sub">설정 요약 (값·명령·환경변수는 표시하지 않음)</h3>
+    <div class="chips" id="cfg-summary"></div>
+    <h3 class="sub">프로젝트 스킬</h3><div class="chips" id="cfg-skills"></div>
+    <h3 class="sub">MCP 서버</h3><div class="chips" id="cfg-mcp"></div>
+  </section>
+
+  <div class="cols pv" hidden>
     <section class="card">
       <h2>에이전트 / 세션</h2>
-      <div class="scroll"><table><thead><tr><th>엔진</th><th>프로젝트</th><th>모델</th><th>상태</th><th>갱신</th></tr></thead><tbody id="sessions"></tbody></table></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="에이전트 세션 목록 (행을 눌러 최근 이벤트 보기)"><table class="wide"><caption>에이전트 세션 목록 (행을 눌러 최근 이벤트 보기)</caption><thead><tr><th scope=col>엔진</th><th scope=col>프로젝트 / 현재 작업</th><th scope=col>모델</th><th scope=col>상태</th><th scope=col>갱신</th></tr></thead><tbody id="sessions"></tbody></table></div>
     </section>
     <section class="card">
       <h2>기획 대기열 (접수 → Opus 검토 → 실행)</h2>
-      <div class="scroll"><table><thead><tr><th>ID</th><th>제목</th><th>단계</th><th>갱신</th></tr></thead><tbody id="plans"></tbody></table></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="기획 대기열"><table class="wide"><caption>기획 대기열</caption><thead><tr><th scope=col>ID</th><th scope=col>제목</th><th scope=col>단계</th><th scope=col>판정</th><th scope=col>갱신</th><th scope=col>작업</th></tr></thead><tbody id="plans"></tbody></table></div>
     </section>
   </div>
 
-  <div class="cols">
+  <div class="cols pv" hidden>
     <section class="card">
       <h2>라우팅 이벤트 (최신순)</h2>
-      <div class="scroll"><table><thead><tr><th>시각</th><th>종류</th><th>에이전트</th><th>모델</th><th>지연</th><th>결과</th></tr></thead><tbody id="events"></tbody></table></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="라우팅 이벤트 최신순"><table class="wide"><caption>라우팅 이벤트 최신순</caption><thead><tr><th scope=col>시각</th><th scope=col>종류</th><th scope=col>에이전트</th><th scope=col>모델</th><th scope=col>지연</th><th scope=col>결과</th></tr></thead><tbody id="events"></tbody></table></div>
     </section>
     <section class="card">
       <h2>실행 중인 프로세스</h2>
-      <div class="scroll"><table><thead><tr><th>PID</th><th>엔진</th><th>프로젝트</th></tr></thead><tbody id="procs"></tbody></table></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="실행 중인 프로세스"><table class="wide"><caption>실행 중인 프로세스</caption><thead><tr><th scope=col>PID</th><th scope=col>엔진</th><th scope=col>프로젝트</th><th scope=col>작업</th></tr></thead><tbody id="procs"></tbody></table></div>
     </section>
   </div>
 </main>
@@ -93,28 +195,32 @@ function cell(tr, text, cls) {
   tr.appendChild(td);
   return td;
 }
+function emptyRow(body, cols, text) {
+  const tr = document.createElement('tr');
+  cell(tr, text, 'empty').colSpan = cols;
+  body.appendChild(tr);
+}
 function fill(id, rows, cols, emptyText) {
   const body = $(id);
   body.replaceChildren();
-  if (!rows.length) {
-    const tr = document.createElement('tr');
-    cell(tr, emptyText, 'empty').colSpan = cols;
-    body.appendChild(tr);
-    return;
-  }
+  if (!rows.length) return emptyRow(body, cols, emptyText);
   for (const cells of rows) {
     const tr = document.createElement('tr');
-    for (const [text, cls] of cells) {
-      if (text && typeof text === 'object') flowCell(tr, text); else cell(tr, text, cls);
-    }
+    for (const [text, cls] of cells) cell(tr, text, cls);
     body.appendChild(tr);
   }
 }
+const isBad = e => e.failed || e.interrupted || e.failure != null || e.source === 'fallback';
+const resultText = e => e.failure != null ? '실패: ' + e.failure : e.failed ? '실패' : e.interrupted ? '중단' : e.source === 'fallback' ? '폴백' : '정상';
+const latText = e => typeof e.latencyMs === 'number' ? Math.round(e.latencyMs) + 'ms' : '–';
+
+/* ---- plans ---- */
+const reviewOpen = new Set();
 const PLAN_FLOW = ['접수', 'Opus 검토 대기', '검토 완료', '실행'];
 const planStage = p => {
   const s = String(p.status || '');
   if (s === 'review-pending') return 1;
-  if (s === 'reviewed' || (p.reviewed && s === 'queued')) return 2;
+  if (s === 'reviewed' || s === 'needs-revision' || (p.reviewed && s === 'queued')) return 2;
   if (s === 'queued') return 0;
   return ['running', 'session_ended', 'verification_ended', 'complete'].includes(s) ? 3 : -1;
 };
@@ -122,14 +228,20 @@ function flowCell(tr, p) {
   const td = document.createElement('td');
   td.className = 'flow';
   const cur = planStage(p);
+  const revise = p.status === 'needs-revision';
   PLAN_FLOW.forEach((label, i) => {
     if (i) td.append(' → ');
     const span = document.createElement('span');
     span.textContent = label;
-    if (i === cur) span.className = 'cur';
+    if (i === cur) span.className = revise ? 'bad' : 'cur';
     td.appendChild(span);
   });
-  if (cur < 0) {
+  if (revise) {
+    const b = document.createElement('span');
+    b.className = 'branch';
+    b.textContent = '↳ 수정 필요 (needs-revision) — 실행 전 재작성';
+    td.appendChild(b);
+  } else if (cur < 0) {
     const span = document.createElement('span');
     span.className = 'bad';
     span.textContent = ' · ' + (p.status || '–');
@@ -137,22 +249,539 @@ function flowCell(tr, p) {
   } else if (p.status !== 'queued' && cur === 3) {
     td.append(' (' + p.status + ')');
   }
+  if (typeof p.review === 'string' && p.review) {
+    const d = document.createElement('details');
+    d.className = 'review';
+    d.open = reviewOpen.has(p.id);
+    d.addEventListener('toggle', () => { if (d.open) reviewOpen.add(p.id); else reviewOpen.delete(p.id); });
+    const sm = document.createElement('summary');
+    sm.textContent = '검토 내용 보기';
+    const pre = document.createElement('pre');
+    pre.textContent = p.review;
+    d.append(sm, pre);
+    td.appendChild(d);
+  }
   tr.appendChild(td);
 }
+function verdictCell(tr, p) {
+  const td = document.createElement('td');
+  if (p.verdict) {
+    const v = document.createElement('span');
+    v.className = 'verdict ' + String(p.verdict).replace(/[^A-Z]/g, '');
+    v.textContent = p.verdict;
+    td.appendChild(v);
+  } else td.textContent = '–';
+  tr.appendChild(td);
+}
+function renderPlans(plans) {
+  const body = $('plans');
+  body.replaceChildren();
+  if (!plans.length) return emptyRow(body, 6, '이 프로젝트에 접수된 기획 없음');
+  for (const p of plans) {
+    const tr = document.createElement('tr');
+    cell(tr, String(p.id).slice(0, 8), 'mono');
+    cell(tr, p.title || base(p.project));
+    flowCell(tr, p);
+    verdictCell(tr, p);
+    cell(tr, fmt(p.updated));
+    planActions(cell(tr, ''), p);
+    body.appendChild(tr);
+  }
+}
+
+/* ---- sessions with drill-down ---- */
+const expanded = new Set();
+function eventRows(list, cols) {
+  const tbl = document.createElement('table');
+  const cap = document.createElement('caption');
+  cap.textContent = '이 세션의 최근 이벤트';
+  const head = document.createElement('tr');
+  for (const h of cols) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; head.appendChild(th); }
+  const thead = document.createElement('thead'); thead.appendChild(head);
+  const tb = document.createElement('tbody');
+  for (const e of list) {
+    const tr = document.createElement('tr');
+    cell(tr, fmt(e.updated), 'mono'); cell(tr, e.agent || '–'); cell(tr, e.model || '–');
+    cell(tr, e.stage || e.kind || '–'); cell(tr, latText(e));
+    cell(tr, resultText(e), isBad(e) ? 'st-failed' : 'st-running');
+    tb.appendChild(tr);
+  }
+  tbl.append(cap, thead, tb);
+  return tbl;
+}
+function renderSessions(sessions, events) {
+  const bySession = new Map();
+  for (const e of [...events].sort((a, b) => b.updated - a.updated)) {
+    if (!bySession.has(e.session)) bySession.set(e.session, []);
+    bySession.get(e.session).push(e);
+  }
+  const body = $('sessions');
+  body.replaceChildren();
+  if (!sessions.length) return emptyRow(body, 5, '최근 24시간 세션 없음');
+  const order = {running: 0, unconfirmed: 1, failed: 2};
+  const sorted = [...sessions].sort((a, b) => (order[a.status] ?? 3) - (order[b.status] ?? 3) || b.updated - a.updated);
+  sorted.forEach((s, n) => {
+    const evs = bySession.get(s.id) || [];
+    const last = evs[0];
+    const tr = document.createElement('tr');
+    cell(tr, s.engine, 'tag ' + s.engine);
+    const td = document.createElement('td');
+    const detailId = 'sess-detail-' + n;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rowbtn';
+    const isOpen = expanded.has(s.id);
+    btn.setAttribute('aria-expanded', String(isOpen));
+    btn.setAttribute('aria-controls', detailId);
+    btn.dataset.sid = s.id;
+    const caret = document.createElement('span'); caret.className = 'caret'; caret.setAttribute('aria-hidden', 'true'); caret.textContent = '▶';
+    const name = document.createElement('span'); name.textContent = base(s.project);
+    btn.append(caret, name);
+    td.appendChild(btn);
+    const doing = document.createElement('div');
+    doing.className = 'doing';
+    doing.textContent = last ? [last.agent, last.stage, resultText(last)].filter(Boolean).join(' · ') + ' (' + evs.length + '건)' : '이벤트 없음';
+    td.appendChild(doing);
+    tr.appendChild(td);
+    cell(tr, s.model || '–');
+    cell(tr, s.status, 'st-' + s.status);
+    cell(tr, fmt(s.updated));
+    body.appendChild(tr);
+    const dtr = document.createElement('tr');
+    dtr.className = 'detail';
+    dtr.id = detailId;
+    dtr.hidden = !isOpen;
+    const dtd = document.createElement('td');
+    dtd.colSpan = 5;
+    if (evs.length) dtd.appendChild(eventRows(evs.slice(0, 10), ['시각', '에이전트', '모델', '단계', '지연', '결과']));
+    else dtd.textContent = '이 세션의 라우팅 이벤트가 없습니다.';
+    dtr.appendChild(dtd);
+    body.appendChild(dtr);
+    btn.addEventListener('click', () => {
+      const now = dtr.hidden;
+      dtr.hidden = !now;
+      btn.setAttribute('aria-expanded', String(now));
+      if (now) expanded.add(s.id); else expanded.delete(s.id);
+    });
+  });
+}
+
+/* ---- provider health ---- */
+const HEALTH_N = 50;
+const SRC_LABEL = {jev: 'jev', fallback: 'fallback', shortcut: 'shortcut', cache: 'cache'};
+function renderHealth(routesDesc) {
+  const recent = routesDesc.slice(0, HEALTH_N);
+  $('health-n').textContent = recent.length;
+  const counts = {};
+  for (const e of recent) { const k = SRC_LABEL[e.source] || 'other'; counts[k] = (counts[k] || 0) + 1; }
+  const bar = $('health-bar'), legend = $('health-legend');
+  bar.replaceChildren(); legend.replaceChildren();
+  const summary = [];
+  for (const k of ['jev', 'fallback', 'shortcut', 'cache', 'other']) {
+    if (!counts[k]) continue;
+    const pct = Math.round(counts[k] * 100 / recent.length);
+    const seg = document.createElement('i'); seg.className = 'src-' + k; seg.style.width = (counts[k] * 100 / recent.length) + '%';
+    bar.appendChild(seg);
+    const item = document.createElement('span');
+    const sw = document.createElement('span'); sw.className = 'sw src-' + k; sw.setAttribute('aria-hidden', 'true');
+    item.append(sw, k + ' ' + counts[k] + ' (' + pct + '%)');
+    legend.appendChild(item);
+    summary.push(k + ' ' + pct + '%');
+  }
+  bar.setAttribute('aria-label', '라우팅 출처 비율: ' + (summary.join(', ') || '데이터 없음'));
+  if (!recent.length) legend.textContent = '라우팅 이벤트 없음';
+  const lastFail = routesDesc.find(e => e.failure != null || e.failed);
+  const f = $('health-fail');
+  f.className = 'mono ' + (lastFail ? 'st-failed' : 'muted');
+  f.textContent = lastFail ? '최근 실패 ' + fmt(lastFail.updated) + ' · ' + (lastFail.failure || '사유 없음') + ' (' + (lastFail.source || '?') + ')' : '최근 실패 없음';
+  const last3 = routesDesc.slice(0, 3);
+  const outage = last3.length === 3 && last3.every(e => e.source === 'fallback' && (e.failure != null || e.failed));
+  const banner = $('banner');
+  banner.hidden = !outage;
+  banner.textContent = outage ? 'JEV 라우터 장애 의심: 최근 3건 모두 fallback + 실패 — ' + (last3[0].failure || '사유 없음') : '';
+}
+
 const stageOf = agent => STAGES.findIndex(([, names]) => names.includes(String(agent || '').toLowerCase()));
 
+/* ---- usage (read-only, counts only) ---- */
+const nf = n => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n);
+const modelCost = (model, t, table) => {
+  const p = table && table[model];
+  if (!p) return null;
+  return (t.in * p.in + t.out * p.out + (p.cacheRead != null ? t.cacheRead * p.cacheRead : 0)) / 1e6;
+};
+function costText(c) {
+  if (!c) return '–';
+  const parts = [];
+  if (c.usd > 0 || !c.unpricedModels.length) parts.push('≈$' + c.usd.toFixed(2) + ' (추정)');
+  if (c.unpricedModels.length) parts.push('가격표 없는 모델은 토큰만: ' + c.unpricedModels.join(', '));
+  return parts.join(' · ');
+}
+function usageLine(label, v, extra) {
+  const f = document.createElement('span');
+  f.append(label + ' ');
+  for (const [k, val] of v) { const b = document.createElement('b'); b.textContent = val; f.append(k + ' ', b, ' '); }
+  if (extra) f.append(extra);
+  return f;
+}
+function renderUsage(u, pl) {
+  const line = $('usage-line'), more = $('usage-more');
+  line.replaceChildren(); more.replaceChildren();
+  if (!u) { const s = document.createElement('span'); s.textContent = '사용량 데이터 없음'; line.appendChild(s); return; }
+  const t = u.today.total, h = u.last5h.total;
+  line.append(
+    usageLine('오늘', [['입력', nf(t.in)], ['출력', nf(t.out)], ['캐시읽기', nf(t.cacheRead)]]),
+    usageLine('최근 5시간', [['출력', nf(h.out)], ['호출', String(h.calls)]]),
+    usageLine('추정 비용', [['', costText(u.today.cost)]]),
+    usageLine('최다 프로젝트', [['', u.topProject ? (pl.labels[u.topProject] || base(u.topProject)) : '–']]));
+  if (u.partial) { const s = document.createElement('span'); s.className = 'st-failed'; s.textContent = '집계 중(대용량 기록을 나눠 읽는 중)'; line.appendChild(s); }
+  const mt = document.createElement('table');
+  const cap = document.createElement('caption'); cap.textContent = '오늘 모델별 (에이전트 작업, 라우터 제외)';
+  const head = document.createElement('tr');
+  for (const h2 of ['모델', '입력', '출력', '캐시 읽기', '캐시 쓰기', '호출']) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = h2; head.appendChild(th); }
+  const tb = document.createElement('tbody');
+  for (const [m, x] of Object.entries(u.today.models).sort((a, b) => b[1].out - a[1].out)) {
+    const tr = document.createElement('tr');
+    cell(tr, m, 'mono'); cell(tr, nf(x.in)); cell(tr, nf(x.out)); cell(tr, nf(x.cacheRead)); cell(tr, nf(x.cacheWrite)); cell(tr, String(x.calls));
+    tb.appendChild(tr);
+  }
+  const thead = document.createElement('thead'); thead.appendChild(head);
+  mt.append(cap, thead, tb);
+  const r = u.router.today;
+  const p1 = document.createElement('p');
+  p1.textContent = 'JEV 라우터(분류 모델): 오늘 입력 ' + nf(r.in) + ' · 출력 ' + nf(r.out) + ' · 호출 ' + r.calls + ' (최근 5시간 ' + nf(u.router.last5h.in + u.router.last5h.out) + ' 토큰). 라우터의 분류 호출만 센 값이며 위 에이전트 사용량에 합산하지 않았습니다.';
+  const p2 = document.createElement('p');
+  p2.textContent = '비용은 추정입니다(가격표: 공개 정가, 모델별 입력·출력·캐시읽기). 캐시 쓰기 가격은 확인된 값이 없어 비용에서 제외했고(' + nf(t.cacheWrite) + ' 토큰), 가격표에 없는 모델은 토큰만 표시합니다.';
+  const p3 = document.createElement('p');
+  p3.textContent = '요금제 한도(rate limit) 잔여량은 로컬에서 알 수 없어 퍼센트를 표시하지 않습니다. Codex 세션은 사용량 데이터를 읽지 않아 포함되지 않았습니다.';
+  more.append(mt, p1, p2, p3);
+}
+function renderProjectUsage(u, path) {
+  const body = $('usage-proj');
+  body.replaceChildren();
+  const pu = u && u.projects && u.projects[path];
+  if (!pu) { emptyRow(body, 8, '오늘 이 프로젝트의 사용량 기록 없음'); $('usage-proj-note').textContent = ''; return; }
+  for (const [label, key] of [['오늘', 'today'], ['최근 5시간', 'last5h']]) {
+    const sc = pu[key];
+    const entries = Object.entries(sc.models).sort((a, b) => b[1].out - a[1].out);
+    if (!entries.length) { const tr = document.createElement('tr'); cell(tr, label); cell(tr, '기록 없음').colSpan = 7; body.appendChild(tr); continue; }
+    for (const [m, x] of entries) {
+      const tr = document.createElement('tr');
+      const c = modelCost(m, x, u.priceTable);
+      cell(tr, label); cell(tr, m, 'mono'); cell(tr, nf(x.in)); cell(tr, nf(x.out)); cell(tr, nf(x.cacheRead)); cell(tr, nf(x.cacheWrite)); cell(tr, String(x.calls));
+      cell(tr, c == null ? '토큰만' : '≈$' + c.toFixed(2));
+      body.appendChild(tr);
+    }
+  }
+  $('usage-proj-note').textContent = '프로젝트 합계 추정 비용(오늘): ' + costText(pu.today.cost) + ' · 캐시 쓰기는 비용에서 제외.';
+}
+
+/* ---- projects, control, agents ---- */
+let lastData = null, lastCfg = null, selected = '', controlKey = '', pending = '', focusKey = '';
+const cfgCache = new Map();
+const isFail = e => e.failed || e.interrupted || e.failure != null;
+const sameProject = (p, path) => p === path;
+const planInProject = (p, path) => p.cwd === path || p.project === path;
+
+function projectList(d) {
+  const reg = new Map((d.registered || []).map(r => [r.path, r.name]));
+  const paths = new Set(reg.keys());
+  for (const s of d.sessions || []) if (s.project) paths.add(s.project);
+  for (const p of d.processes || []) if (p.project) paths.add(p.project);
+  const labels = {};
+  const names = [...paths].map(path => reg.get(path) || base(path));
+  [...paths].forEach((path, i) => { labels[path] = names.filter(n => n === names[i]).length > 1 ? names[i] + ' (' + String(path).split('/').slice(-2).join('/') + ')' : names[i]; });
+  return {paths: [...paths].sort((a, b) => labels[a].localeCompare(labels[b])), labels, registered: new Set(reg.keys())};
+}
+function scoped(d, path) {
+  return {
+    sessions: (d.sessions || []).filter(s => sameProject(s.project, path)),
+    events: (d.events || []).filter(e => sameProject(e.project, path)),
+    plans: (d.plans || []).filter(p => planInProject(p, path)),
+    processes: (d.processes || []).filter(p => sameProject(p.project, path)),
+  };
+}
+const canControl = path => !!(lastData && lastData.controller && controlKey && lastData.registered && lastData.registered.some(r => r.path === path));
+
+function select(path, focusTab) {
+  selected = path || '';
+  history.replaceState(null, '', selected ? '#p=' + encodeURIComponent(selected) : location.pathname);
+  pending = '';
+  $('ctl-out').hidden = true;
+  if (selected) loadConfig(selected);
+  if (lastData) render(lastData);
+  if (focusTab) { const t = document.querySelector('[role=tab][aria-selected=true]'); if (t) t.focus(); }
+}
+let tabSig = '', ctlSig = '';
+function renderTabs(pl) {
+  const tabs = $('tabs');
+  const sig = JSON.stringify([selected, pl.paths, pl.labels]);
+  if (sig === tabSig) return;
+  tabSig = sig;
+  tabs.replaceChildren();
+  const make = (path, label) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', String(path === selected));
+    b.tabIndex = path === selected ? 0 : -1;
+    b.dataset.path = path;
+    b.textContent = label;
+    b.addEventListener('click', () => select(path, true));
+    tabs.appendChild(b);
+  };
+  make('', '전체 요약');
+  for (const path of pl.paths) make(path, pl.labels[path]);
+}
+$('tabs').addEventListener('keydown', ev => {
+  const tabs = [...document.querySelectorAll('[role=tab]')];
+  const i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  const to = {ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1}[ev.key];
+  if (to === undefined) return;
+  ev.preventDefault();
+  tabs[(to + tabs.length) % tabs.length].click();
+});
+
+async function loadConfig(path) {
+  try {
+    const r = await fetch('/api/project?path=' + encodeURIComponent(path), {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    cfgCache.set(path, {ok: true, data: await r.json()});
+  } catch (e) {
+    cfgCache.set(path, {ok: false});
+  }
+  if (selected === path && lastData) render(lastData);
+}
+function chips(id, items, empty) {
+  const box = $(id);
+  box.replaceChildren();
+  if (!items.length) { box.textContent = empty; box.classList.add('muted'); return; }
+  box.classList.remove('muted');
+  for (const text of items) { const c = document.createElement('span'); c.className = 'chip'; c.textContent = text; box.appendChild(c); }
+}
+function renderAgents(path, events) {
+  const body = $('agents');
+  body.replaceChildren();
+  const entry = cfgCache.get(path);
+  const cfg = entry && entry.ok ? entry.data : null;
+  const stats = new Map();
+  for (const e of events) {
+    const k = String(e.agent || '').toLowerCase();
+    if (!k) continue;
+    const t = stats.get(k) || {last: 0, models: new Set(), ok: 0, fail: 0};
+    if (e.updated > t.last) t.last = e.updated;
+    if (e.model) t.models.add(e.model);
+    if (isFail(e)) t.fail++; else t.ok++;
+    stats.set(k, t);
+  }
+  const seen = new Set();
+  const addRow = (a, t) => {
+    const tr = document.createElement('tr');
+    const first = document.createElement('td');
+    first.textContent = a.name;
+    if (a.description) { const d = document.createElement('div'); d.className = 'doing'; d.textContent = a.description; first.appendChild(d); }
+    tr.appendChild(first);
+    cell(tr, a.scope === 'project' ? '프로젝트' : a.scope === 'user' ? '사용자' : '구성 외 (이벤트에서 발견)', 'scope');
+    const info = document.createElement('td');
+    const m = document.createElement('div'); m.textContent = [a.model || [...(t ? t.models : [])].join(', ') || '모델 미지정', a.file].filter(Boolean).join(' · ');
+    info.appendChild(m);
+    if (a.tools && a.tools.length) { const d = document.createElement('div'); d.className = 'tools'; d.textContent = '도구: ' + a.tools.join(', '); info.appendChild(d); }
+    if (a.role) { const d = document.createElement('div'); d.className = 'doing'; d.textContent = '역할: ' + a.role; info.appendChild(d); }
+    tr.appendChild(info);
+    cell(tr, t ? fmt(t.last) : '기록 없음');
+    cell(tr, t ? t.ok + ' / ' + t.fail : '–', t && t.fail ? 'st-failed' : '');
+    body.appendChild(tr);
+  };
+  for (const a of cfg ? cfg.agents : []) {
+    const k = String(a.name).toLowerCase();
+    seen.add(k);
+    addRow(a, stats.get(k));
+  }
+  for (const [k, t] of stats) if (!seen.has(k)) addRow({name: k, scope: 'event'}, t);
+  if (!body.children.length) emptyRow(body, 5, entry ? (cfg ? '구성된 에이전트 없음' : '설정을 읽지 못했습니다') : '설정 읽는 중…');
+  const st = cfg ? cfg.settings : {files: [], hooks: {}, permissions: {}};
+  const sum = [];
+  if (st.files.length) sum.push('설정 파일: ' + st.files.join(', '));
+  for (const [ev, n] of Object.entries(st.hooks)) sum.push('hook ' + ev + ' ×' + n);
+  for (const [k, n] of Object.entries(st.permissions)) sum.push('권한 ' + k + ' ' + n + '개');
+  chips('cfg-summary', sum, cfg ? '프로젝트 설정(.claude/settings*.json) 없음' : '–');
+  chips('cfg-skills', cfg ? cfg.skills.map(k => k.name + (k.description ? ' — ' + k.description : '')) : [], '프로젝트 스킬 없음');
+  chips('cfg-mcp', cfg ? cfg.mcp.map(k => k.name + ' (' + k.type + ')') : [], '프로젝트 MCP 서버 없음');
+}
+
+function summarize(sc) {
+  const routes = sc.events.filter(e => e.kind === 'route').sort((a, b) => b.updated - a.updated);
+  const recent = routes.slice(0, HEALTH_N);
+  const last3 = routes.slice(0, 3);
+  return {
+    running: sc.sessions.filter(s => s.status === 'running').length,
+    failed: sc.events.filter(isBad).length + sc.sessions.filter(s => s.status === 'failed').length,
+    plans: sc.plans.filter(p => !/done|complete|closed|failed|session_ended/i.test(p.status || '')).length,
+    routes: routes.length,
+    fallbackPct: recent.length ? Math.round(recent.filter(e => e.source === 'fallback').length * 100 / recent.length) : null,
+    outage: last3.length === 3 && last3.every(e => e.source === 'fallback' && (e.failure != null || e.failed)),
+    last: routes[0] ? routes[0].updated : 0,
+  };
+}
+function renderCards(d, pl) {
+  const box = $('cards');
+  box.replaceChildren();
+  if (!pl.paths.length) { box.textContent = '프로젝트 없음'; return; }
+  for (const path of pl.paths) {
+    const sm = summarize(scoped(d, path));
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pcard' + (sm.outage || sm.failed ? ' bad' : '');
+    const name = document.createElement('b'); name.textContent = pl.labels[path];
+    const pth = document.createElement('span'); pth.className = 'path'; pth.textContent = path;
+    const st = document.createElement('span'); st.className = 'stats';
+    for (const t of ['실행 ' + sm.running, '실패 ' + sm.failed, '기획 ' + sm.plans, '라우팅 ' + sm.routes,
+        sm.fallbackPct == null ? 'fallback –' : 'fallback ' + sm.fallbackPct + '%']) {
+      const x = document.createElement('span'); x.textContent = t; st.appendChild(x);
+    }
+    const health = document.createElement('span');
+    health.className = sm.outage ? 'st-failed' : sm.last ? 'st-running' : 'muted';
+    health.textContent = sm.outage ? 'JEV 장애 의심' : sm.last ? '최근 라우팅 ' + fmt(sm.last) : '라우팅 기록 없음';
+    b.append(name, pth, st, health);
+    b.addEventListener('click', () => select(path, false));
+    box.appendChild(b);
+  }
+}
+
+/* control: reuses the server's authenticated POST /api/control (X-JEV-Control); read-only otherwise */
+async function control(data) {
+  const r = await fetch('/api/control', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-JEV-Control': controlKey}, body: JSON.stringify(data)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+function say(text, bad) { const m = $('ctl-msg'); m.textContent = text; m.className = 'note ' + (bad ? 'st-failed' : 'muted'); }
+async function doAction(label, data, show) {
+  pending = '';
+  say(label + ' 요청 중…');
+  try {
+    const j = await control(data);
+    if (show) { const out = $('ctl-out'); out.textContent = show(j) || '(내용 없음)'; out.hidden = false; }
+    say(label + ' 완료');
+  } catch (e) { say(label + ' 실패: ' + e.message, true); }
+  tick();
+}
+function guarded(td, key, label, confirmText, run, danger) {
+  if (pending !== key) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn' + (danger ? ' danger' : ''); b.textContent = label; b.dataset.key = key;
+    b.addEventListener('click', () => { pending = key; focusKey = key + ':ok'; render(lastData); });
+    td.appendChild(b);
+    return;
+  }
+  const w = document.createElement('span');
+  w.className = 'confirm';
+  w.append(confirmText + ' ');
+  const ok = document.createElement('button'); ok.type = 'button'; ok.className = 'btn danger'; ok.textContent = '확인'; ok.dataset.key = key + ':ok';
+  ok.addEventListener('click', run);
+  const no = document.createElement('button'); no.type = 'button'; no.className = 'btn'; no.textContent = '취소';
+  no.addEventListener('click', () => { pending = ''; focusKey = key; render(lastData); });
+  w.append(ok, no);
+  td.appendChild(w);
+}
+const RUN_OK = {queued: ['claude'], reviewed: ['claude'], session_ended: ['verify']};
+function planActions(td, p) {
+  if (!canControl(selected)) { td.textContent = '–'; return; }
+  td.textContent = '';
+  const id = String(p.id);
+  for (const runner of RUN_OK[p.status] || []) {
+    const lbl = runner === 'claude' ? '실행' : '검증';
+    guarded(td, 'run:' + id + ':' + runner, lbl, '이 기획으로 에이전트를 시작합니다.',
+      () => doAction(lbl, {action: 'run', plan: id, runner}));
+    td.append(' ');
+  }
+  const log = document.createElement('button');
+  log.type = 'button'; log.className = 'btn'; log.textContent = '로그';
+  log.addEventListener('click', async () => {
+    for (const runner of ['claude', 'verify', 'fix']) {
+      try { const j = await control({action: 'log', plan: id, runner}); if (j.text) { const o = $('ctl-out'); o.textContent = runner + ' 로그 (' + id.slice(0, 8) + ')\n' + j.text; o.hidden = false; say('로그 표시'); return; } }
+      catch (e) { say('로그 실패: ' + e.message, true); return; }
+    }
+    say('이 기획에는 아직 로그가 없습니다.');
+  });
+  td.appendChild(log);
+}
+function renderProcs(procs) {
+  const body = $('procs');
+  body.replaceChildren();
+  if (!procs.length) return emptyRow(body, 4, '이 프로젝트에서 실행 중인 프로세스 없음');
+  for (const p of procs) {
+    const tr = document.createElement('tr');
+    cell(tr, p.pid, 'mono'); cell(tr, p.engine, 'tag ' + p.engine); cell(tr, base(p.project));
+    const td = cell(tr, '');
+    if (canControl(selected)) guarded(td, 'stop:' + p.pid, '중지', 'PID ' + p.pid + ' 프로세스를 종료(SIGTERM)합니다.', () => doAction('프로세스 중지', {action: 'stop_process', pid: String(p.pid)}), true);
+    else td.textContent = '–';
+    body.appendChild(tr);
+  }
+}
+function renderControlBar(d) {
+  const bar = $('ctl');
+  const sig = [d.controller, !!controlKey].join();
+  if (sig === ctlSig) return;
+  ctlSig = sig;
+  bar.replaceChildren();
+  if (!d.controller) {
+    bar.textContent = '읽기 전용 — 실행·중지 같은 제어는 서버를 --control 모드로 시작해야 활성화됩니다.';
+    return;
+  }
+  if (controlKey) {
+    const t = document.createElement('span'); t.className = 'st-running'; t.textContent = '제어 활성 (등록된 프로젝트만)';
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; b.textContent = '제어 키 지우기';
+    b.addEventListener('click', () => { controlKey = ''; render(lastData); });
+    bar.append(t, b);
+    return;
+  }
+  const form = document.createElement('form'); form.className = 'ctl';
+  const label = document.createElement('label'); label.textContent = '로컬 제어 키 ';
+  const input = document.createElement('input'); input.type = 'password'; input.autocomplete = 'off'; input.required = true;
+  label.appendChild(input);
+  const go = document.createElement('button'); go.type = 'submit'; go.className = 'btn'; go.textContent = '연결';
+  const note = document.createElement('span'); note.className = 'muted'; note.textContent = '키는 메모리에만 보관되며 새로고침하면 지워집니다. 제어 키가 없으면 읽기 전용입니다.';
+  form.append(label, go, note);
+  form.addEventListener('submit', ev => { ev.preventDefault(); controlKey = input.value.trim(); render(lastData); });
+  bar.appendChild(form);
+}
+
 function render(d) {
-  const sessions = d.sessions || [], events = d.events || [], plans = d.plans || [], procs = d.processes || [];
+  lastData = d;
+  const pl = projectList(d);
+  if (selected && !pl.paths.includes(selected)) selected = '';
+  renderTabs(pl);
+  renderControlBar(d);
+  renderUsage(d.usage, pl);
+  const inProject = !!selected;
+  document.querySelectorAll('.pv').forEach(el => { el.hidden = !inProject; });
+  $('overview-cards').hidden = inProject;
+  const sc = inProject ? scoped(d, selected) : {sessions: d.sessions || [], events: d.events || [], plans: d.plans || [], processes: d.processes || []};
+  const {sessions, events, plans, processes: procs} = sc;
   const routes = events.filter(e => e.kind === 'route');
-  const isBad = e => e.failed || e.interrupted || e.failure != null || e.source === 'fallback';
+  const routesDesc = [...routes].sort((a, b) => b.updated - a.updated);
   const failed = events.filter(isBad).length + sessions.filter(s => s.status === 'failed').length;
   const lat = routes.map(e => e.latencyMs).filter(v => typeof v === 'number');
   $('k-running').textContent = sessions.filter(s => s.status === 'running').length;
   $('k-sessions').textContent = sessions.length;
-  $('k-plans').textContent = plans.filter(p => !/done|complete|closed|failed/i.test(p.status || '')).length;
+  $('k-plans').textContent = plans.filter(p => !/done|complete|closed|failed|session_ended/i.test(p.status || '')).length;
   $('k-routes').textContent = routes.length;
   $('k-failed').textContent = failed;
   $('k-latency').textContent = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : '–';
+
+  if (!inProject) {
+    renderCards(d, pl);
+    // overview shows health only: banner when any single project is in a JEV outage
+    const down = pl.paths.filter(path => summarize(scoped(d, path)).outage);
+    const banner = $('banner');
+    banner.hidden = !down.length;
+    banner.textContent = down.length ? 'JEV 라우터 장애 의심 프로젝트: ' + down.map(path => pl.labels[path]).join(', ') : '';
+    return;
+  }
+  $('h-proj').textContent = '프로젝트: ' + pl.labels[selected] + (pl.registered.has(selected) ? ' (등록됨 — 제어 가능 대상)' : ' (세션에서 발견 — 읽기 전용)');
+  $('proj-path').textContent = selected;
+  renderHealth(routesDesc);
 
   const buckets = STAGES.map(() => new Set());
   let latest = -1, latestTime = 0;
@@ -176,24 +805,23 @@ function render(d) {
     pipe.appendChild(el);
   });
 
-  fill('sessions', [...sessions].sort((a, b) => b.updated - a.updated).map(s => [
-    [s.engine, 'tag ' + s.engine], [base(s.project)], [s.model || '–'],
-    [s.status, 'st-' + s.status], [fmt(s.updated)],
-  ]), 5, '최근 24시간 세션 없음');
-  fill('plans', plans.map(p => [[String(p.id).slice(0, 8), 'mono'], [p.title || base(p.project)], [p, 'flow'], [fmt(p.updated)]]),
-    4, '접수된 기획 없음');
+  renderProjectUsage(d.usage, selected);
+  renderAgents(selected, events);
+  const focusSid = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.sid : null;
+  renderSessions(sessions, events);
+  renderPlans(plans);
+  if (focusSid) { const again = [...document.querySelectorAll('.rowbtn')].find(b => b.dataset.sid === focusSid); if (again) again.focus(); }
   fill('events', [...events].sort((a, b) => b.updated - a.updated).slice(0, 60).map(e => [
-    [fmt(e.updated), 'mono'], [e.kind], [e.agent || '–'], [e.model || '–'],
-    [typeof e.latencyMs === 'number' ? Math.round(e.latencyMs) + 'ms' : '–'],
-    [e.failure != null ? '실패: ' + e.failure : e.failed ? '실패' : e.interrupted ? '중단' : e.source === 'fallback' ? '폴백' : '정상',
-      isBad(e) ? 'st-failed' : 'st-running'],
-  ]), 6, '라우팅 이벤트 없음');
-  fill('procs', procs.map(p => [[p.pid, 'mono'], [p.engine, 'tag ' + p.engine], [base(p.project)]]), 3, '실행 중인 프로세스 없음');
+    [fmt(e.updated), 'mono'], [e.kind], [e.agent || '–'], [e.model || '–'], [latText(e)],
+    [resultText(e), isBad(e) ? 'st-failed' : 'st-running'],
+  ]), 6, '이 프로젝트의 라우팅 이벤트 없음');
+  renderProcs(procs);
+  if (focusKey) { const t = [...document.querySelectorAll('[data-key]')].find(b => b.dataset.key === focusKey); if (t) t.focus(); focusKey = ''; }
 }
 
 async function tick() {
   try {
-    const r = await fetch('/api/status', {cache: 'no-store'});
+    const r = await fetch(window.STATUS_URL || '/api/status', {cache: 'no-store'});
     if (!r.ok) throw new Error(r.status);
     render(await r.json());
     $('conn').textContent = '실시간 · ' + new Date().toLocaleTimeString('ko-KR', {hour12:false});
@@ -203,6 +831,13 @@ async function tick() {
     $('conn').style.color = 'var(--bad)';
   }
 }
+{
+  const h = new URLSearchParams(location.hash.slice(1));
+  selected = h.get('p') || '';
+  if (h.get('control')) { controlKey = h.get('control'); history.replaceState(null, '', selected ? '#p=' + encodeURIComponent(selected) : location.pathname); }
+  if (selected) loadConfig(selected);
+}
 tick();
 setInterval(tick, 3000);
+setInterval(() => { if (selected) loadConfig(selected); }, 20000);
 </script>

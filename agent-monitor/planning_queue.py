@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -34,6 +35,10 @@ def database(path=None):
         )''')
         if 'review' not in {row[1] for row in connection.execute('PRAGMA table_info(plans)')}:
             connection.execute('ALTER TABLE plans ADD COLUMN review TEXT')
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(plans)')}
+        for column, kind in (('verdict', 'TEXT'), ('revises', 'TEXT'), ('started', 'REAL')):
+            if column not in columns:
+                connection.execute(f'ALTER TABLE plans ADD COLUMN {column} {kind}')
         connection.execute('''CREATE TABLE IF NOT EXISTS plan_run_results (
             id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, runner TEXT NOT NULL,
             status TEXT NOT NULL, message TEXT NOT NULL, updated REAL NOT NULL
@@ -41,18 +46,21 @@ def database(path=None):
         yield connection
 
 
-def save_plan(project, cwd, title, specification, connection=None, status='queued'):
+def save_plan(project, cwd, title, specification, connection=None, status='queued', revises=None):
     title = title.strip()
     specification = specification.strip()
     if not 1 <= len(title) <= 140 or not 1 <= len(specification) <= 40000:
         raise ValueError('Title must contain 1–140 characters and specification 1–40000 characters.')
-    fingerprint = hashlib.sha256(json.dumps([cwd, title, specification]).encode()).hexdigest()
+    fingerprint_input = [cwd, title, specification] + ([revises] if revises else [])
+    fingerprint = hashlib.sha256(json.dumps(fingerprint_input).encode()).hexdigest()
     plan_id = str(uuid.uuid4())
     now = time.time()
     with (database() if connection is None else nullcontext(connection)) as connection:
-        connection.execute('''INSERT INTO plans (id, project, cwd, title, specification, fingerprint, status, created, updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(fingerprint) DO NOTHING''',
-            (plan_id, project, cwd, title, specification, fingerprint, status, now, now))
+        if revises and not connection.execute('SELECT 1 FROM plans WHERE id = ? AND cwd = ?', (revises, cwd)).fetchone():
+            raise ValueError('revises must be the ID of an earlier plan for the same project.')
+        connection.execute('''INSERT INTO plans (id, project, cwd, title, specification, fingerprint, status, created, updated, revises)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(fingerprint) DO NOTHING''',
+            (plan_id, project, cwd, title, specification, fingerprint, status, now, now, revises or None))
         row = connection.execute('SELECT id, project, status FROM plans WHERE fingerprint = ?', (fingerprint,)).fetchone()
     return dict(row)
 
@@ -64,11 +72,13 @@ def plan_summaries():
     with database(path) as connection:
         rows = [dict(row) for row in connection.execute('''
             SELECT id, project, cwd, title, status, created, updated,
-                   (review IS NOT NULL AND review != '') AS reviewed FROM plans
+                   (review IS NOT NULL AND review != '') AS reviewed, verdict, started FROM plans
             ORDER BY created DESC LIMIT 100
         ''')]
     for row in rows:
         row['reviewed'] = bool(row['reviewed'])
+        logs = [log for log in (path.with_name(f"{row['id']}-{runner}.log") for runner in RUNNER_LABELS) if log.is_file()]
+        row['log'] = str(max(logs, key=lambda log: log.stat().st_mtime)) if logs else ''
     return rows
 
 
@@ -113,7 +123,17 @@ def run_headless(command, plan, runner, prompt):
         return code, final_message(response, runner) if code == 0 else ''
 
 
-def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, skip_review=False):
+def plan_status(plan_id):
+    with database() as connection:
+        row = connection.execute('SELECT id, status, verdict, review, revises, updated FROM plans WHERE id = ?', (plan_id,)).fetchone()
+    return dict(row) if row else None
+
+
+AUTONOMOUS_NOTE = ('Constraints: implement and verify locally only. Do not merge, push, open or merge pull requests, '
+                   'or deploy anything; a human approves those steps.')
+
+
+def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, skip_review=False, autonomous=False):
     if runner not in RUNNER_LABELS:
         raise ValueError('Unknown runner.')
     with database() as connection:
@@ -130,7 +150,7 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
             raise ValueError('This plan points outside the configured projects.')
         if connection.execute("SELECT id FROM plans WHERE cwd = ? AND status = 'running'", (plan['cwd'],)).fetchone():
             raise ValueError('Another queued agent job is already running in this project.')
-        connection.execute("UPDATE plans SET status = 'running', updated = ? WHERE id = ?", (time.time(), plan_id))
+        connection.execute("UPDATE plans SET status = 'running', updated = ?, started = ? WHERE id = ?", (time.time(),) * 2 + (plan_id,))
         prior = connection.execute('''SELECT runner, message FROM plan_run_results WHERE plan_id = ? AND message != ''
             ORDER BY updated DESC LIMIT 2''', (plan_id,)).fetchall()
     prompt_parts = [
@@ -142,6 +162,8 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
         prompt_parts.extend(['', 'Previous results for this plan. Treat them as reports and verify claims against the checkout.'])
         for result in reversed(prior):
             prompt_parts.extend(['', RUNNER_LABELS[result['runner']], result['message'][:12000]])
+    if autonomous:
+        prompt_parts.extend(['', AUTONOMOUS_NOTE])
     prompt = '\n'.join(prompt_parts)
     status = 'failed'
     result_status = 'failed'
@@ -149,7 +171,7 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
     completed = False
     try:
         if runner == 'claude':
-            command = ['claude', '--session-id', plan_id]
+            command = [os.environ.get('JEV_CLAUDE_BIN', 'claude'), '--session-id', plan_id]
             prompt = 'Implement the approved plan.\n\n' + prompt
             if headless:
                 command += ['--print', '--output-format', 'json']
@@ -185,29 +207,59 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
 
 REVIEW_PROMPT = '''Review the implementation plan below as a read-only advisor. Do not edit files or run commands.
 List, concisely: (1) gaps or missing requirements, (2) risks and failure modes, (3) concrete improvements,
-(4) whether the acceptance criteria are verifiable. End with a one-line verdict: APPROVE or REVISE.
+(4) whether the acceptance criteria are verifiable.
+Your reply MUST end with a final line that is exactly `VERDICT: APPROVE` (the plan can be implemented as written)
+or exactly `VERDICT: REVISE` (the plan needs changes first). Write nothing after that line.
 
 '''
+VERDICT_PATTERN = re.compile(r'VERDICT: (APPROVE|REVISE)')
+
+
+def parse_verdict(text):
+    """Return 'APPROVE' or 'REVISE' from the final non-empty line; anything else counts as 'REVISE'."""
+    lines = [line.strip().strip('*`').strip() for line in (text or '').strip().splitlines() if line.strip()]
+    match = VERDICT_PATTERN.fullmatch(lines[-1]) if lines else None
+    return match.group(1) if match else 'REVISE'
+
+
+def do_review(plan_id):
+    """Claim a plan, run the Opus review and store the result. Returns (verdict, review text)."""
+    with database() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        plan = connection.execute('SELECT * FROM plans WHERE id = ?', (plan_id,)).fetchone()
+        if not plan or plan['status'] not in ('review-pending', 'reviewed'):
+            raise SystemExit('No plan awaiting review with that ID.')
+        connection.execute("UPDATE plans SET status = 'reviewing', updated = ?, started = ? WHERE id = ?", (time.time(),) * 2 + (plan_id,))
+    prior = plan['status']
+    stored = False
+    try:
+        prompt = REVIEW_PROMPT + plan['title'] + '\n\n' + plan['specification']
+        environment = os.environ.copy()
+        environment['PATH'] = os.pathsep.join([str(Path.home() / '.local' / 'bin'), *os.get_exec_path(environment)])
+        cwd = plan['cwd'] if Path(plan['cwd']).is_dir() else None
+        try:
+            result = subprocess.run([os.environ.get('JEV_CLAUDE_BIN', 'claude'), '-p', '--agent', 'jev-opus', '--permission-mode', 'plan'],
+                                    input=prompt, text=True, capture_output=True, cwd=cwd, env=environment, check=False, timeout=900)
+        except subprocess.TimeoutExpired:
+            raise SystemExit('Review failed: timed out after 900s.')
+        text = result.stdout.strip()
+        if result.returncode != 0 or not text:
+            raise SystemExit(f'Review failed (exit {result.returncode}): {result.stderr.strip()[:500]}')
+        verdict = parse_verdict(text)
+        with database() as connection:
+            connection.execute("UPDATE plans SET review = ?, verdict = ?, status = ?, updated = ? WHERE id = ? AND status = 'reviewing'",
+                               (text[:RESULT_LIMIT], verdict, 'reviewed' if verdict == 'APPROVE' else 'needs-revision', time.time(), plan_id))
+        stored = True
+        return verdict, text
+    finally:
+        if not stored:
+            with database() as connection:
+                connection.execute("UPDATE plans SET status = ?, updated = ? WHERE id = ? AND status = 'reviewing'",
+                                   (prior, time.time(), plan_id))
 
 
 def review_plan(plan_id):
-    with database() as connection:
-        plan = connection.execute('SELECT * FROM plans WHERE id = ?', (plan_id,)).fetchone()
-    if not plan or plan['status'] not in ('review-pending', 'reviewed'):
-        raise SystemExit('No plan awaiting review with that ID.')
-    prompt = REVIEW_PROMPT + plan['title'] + '\n\n' + plan['specification']
-    environment = os.environ.copy()
-    environment['PATH'] = os.pathsep.join([str(Path.home() / '.local' / 'bin'), *os.get_exec_path(environment)])
-    cwd = plan['cwd'] if Path(plan['cwd']).is_dir() else None
-    result = subprocess.run([os.environ.get('JEV_CLAUDE_BIN', 'claude'), '-p', '--agent', 'jev-opus', '--permission-mode', 'plan'], input=prompt,
-                            text=True, capture_output=True, cwd=cwd, env=environment, check=False, timeout=900)
-    text = result.stdout.strip()
-    if result.returncode != 0 or not text:
-        raise SystemExit(f'Review failed (exit {result.returncode}): {result.stderr.strip()[:500]}')
-    with database() as connection:
-        connection.execute("UPDATE plans SET review = ?, status = 'reviewed', updated = ? WHERE id = ? AND status IN ('review-pending', 'reviewed')",
-                           (text[:RESULT_LIMIT], time.time(), plan_id))
-    print(text)
+    print(do_review(plan_id)[1])
     return 0
 
 

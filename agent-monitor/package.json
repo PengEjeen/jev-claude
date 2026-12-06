@@ -8,8 +8,11 @@
     "start": "python3 server.py --port 8765",
     "snapshot": "python3 server.py --snapshot",
     "plan": "python3 planning_queue.py",
+    "daemon": "python3 planning_daemon.py",
+    "up": "bash start-monitor.sh up",
+    "down": "bash start-monitor.sh down",
     "tunnel": "bash start-planning-tunnel.sh",
-    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py desktop_jobs.py"
+    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py planning_daemon.py desktop_jobs.py && bash -n start-monitor.sh"
   },
   "engines": {
     "node": ">=18"
