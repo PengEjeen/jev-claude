@@ -1109,6 +1109,7 @@ def shutdown_after_launcher_exit(server, stream):
 def main():
     parser = argparse.ArgumentParser(description='Monitor local Claude and Codex activity')
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--host', default=os.environ.get('JEV_MONITOR_HOST', '127.0.0.1'), help='bind address (default loopback only)')
     parser.add_argument('--snapshot', action='store_true')
     parser.add_argument('--control', action='store_true', help='Enable local authenticated agent control')
     parser.add_argument('--control-key-stdin', action='store_true', help='Read the launcher key and stop when its input pipe closes')
@@ -1126,7 +1127,7 @@ def main():
         if not 32 <= len(control_token) <= 128 or not all(char.isascii() and (char.isalnum() or char in '-_') for char in control_token):
             parser.error('A valid launcher key is required on stdin.')
     try:
-        with MonitorServer(('0.0.0.0', args.port), MonitorHandler) as server:
+        with MonitorServer((args.host, args.port), MonitorHandler) as server:
             if args.control:
                 try:
                     server.control_projects = desktop_jobs.project_map(args.project)
@@ -1144,7 +1145,7 @@ def main():
                     Thread(target=shutdown_after_launcher_exit, args=(server, sys.stdin), daemon=True).start()
                 else:
                     print(f'Local control key: {server.control_token}', flush=True)
-            print(f'Agent monitor listening on 0.0.0.0:{server.server_port} (local: http://localhost:{server.server_port})', flush=True)
+            print(f'Agent monitor listening on {args.host}:{server.server_port} (local: http://localhost:{server.server_port})', flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass
