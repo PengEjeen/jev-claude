@@ -8,9 +8,23 @@ fi
 
 monitor_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 project_dir=$(dirname "$monitor_dir")
-python_bin=$(command -v python3)
-if ! "$python_bin" -c 'from mcp.server.fastmcp import FastMCP' 2>/dev/null; then
-    "$python_bin" -m pip install -r "$monitor_dir/requirements-planning.txt"
+# The mcp package needs Python >= 3.10 (the default python3 may be older, e.g. a conda env).
+# Prefer the optional venv, then the first interpreter on PATH that already imports mcp.
+venv_python="${XDG_DATA_HOME:-$HOME/.local/share}/jev-agent-monitor/venv/bin/python"
+python_bin=
+for candidate in "$venv_python" python3.13 python3.12 python3.11 python3.10 python3; do
+    resolved=$(command -v "$candidate" 2>/dev/null) || continue
+    if "$resolved" -c 'from mcp.server.fastmcp import FastMCP' 2>/dev/null; then python_bin=$resolved; break; fi
+done
+if [[ -z $python_bin ]]; then
+    for candidate in python3.13 python3.12 python3.11 python3.10; do
+        python_bin=$(command -v "$candidate" 2>/dev/null) && break
+    done
+    if [[ -z $python_bin ]]; then
+        printf 'Python 3.10+ is required for the mcp package. Install it, or create a venv at %s\n' "$venv_python" >&2
+        exit 1
+    fi
+    "$python_bin" -m pip install --user -r "$monitor_dir/requirements-planning.txt"
 fi
 
 if ! client=$(command -v tunnel-client); then

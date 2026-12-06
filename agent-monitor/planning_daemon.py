@@ -14,6 +14,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import desktop_jobs
 import planning_queue
 
 POLL_SECONDS = 5
@@ -188,6 +189,12 @@ class Daemon:
         for plan_id, before, after in recover_stale({plan_id for _, plan_id in self.inflight.values()}):
             log(f'recovered stale plan {plan_id}: {before} -> {after}')
         self.finish_threads()
+        try:
+            for plan_id, job_id in desktop_jobs.queue_revision_feedback(self.projects):
+                log(f'plan {plan_id}: ' + (f'revision request queued for ChatGPT (job {job_id})' if job_id
+                                           else 'revision limit reached; left needs-revision for a human'))
+        except Exception as error:   # feedback is best effort and must not stop reviews or runs
+            log(f'revision feedback error: {type(error).__name__}: {error}')
         for cwd, plan in candidates(autorun_enabled(), self.backoff()).items():
             if len(self.inflight) >= GLOBAL_CAP:
                 break

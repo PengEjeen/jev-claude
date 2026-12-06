@@ -7,8 +7,11 @@
 WSL에서 일반 사용자로 아래 명령 하나를 실행합니다. 런처가 ChatGPT 앱, Agent Monitor 서버, Windows 브리지, 대시보드 탭을 엽니다. 로컬 제어 키도 자동으로 전달합니다.
 
 ```bash
-/home/pengejeen/myport/jev-claude/agent-monitor/start-desktop-control.sh
+cd <저장소 루트>/agent-monitor        # 이 머신에서는 /home/pengejeen/jev-claude/agent-monitor
+./start-desktop-control.sh -Repo "$(git rev-parse --show-toplevel)"
 ```
+
+문서와 `start-desktop-control.ps1`의 예전 기본 경로 `/home/pengejeen/myport/jev-claude`는 이 머신에 없는 경로입니다. 런처는 항상 `-Repo`로 저장소 루트(이 머신은 `/home/pengejeen/jev-claude`)를 넘기세요. 아래 `-Inspect` 명령의 경로도 같은 저장소 루트로 바꿔 사용합니다.
 
 기본 프로젝트는 `jev-claude`이며 해당 폴더가 있으면 `p6-ai-precon`도 추가됩니다. 8765 포트에 기존 모니터가 있으면 그 터미널에서 `Ctrl+C`로 종료하거나 런처 명령에 `-Port 8766`을 추가합니다. 런처를 `Ctrl+C`로 종료하면 함께 시작한 모니터와 브리지도 종료됩니다.
 
@@ -20,7 +23,12 @@ WSL에서 일반 사용자로 아래 명령 하나를 실행합니다. 런처가
 2. 웹 입력창에서 메시지를 보냅니다. 브리지가 대상 대화를 현재 열린 대화로 확인하면 바로 전송합니다. 앱이 활성 대화를 표시하지 않아도 사이드바에 이름이 정확히 일치하는 항목이 하나 있으면, 브리지가 그 항목을 열고 입력창과 초점을 확인한 뒤 전송합니다. 다른 연결 대화가 확인되면 원래 대상은 대기합니다. `-Inspect`에는 감지한 대화 이름과 선택 근거가 표시됩니다.
 3. 메시지에 파일을 넣으려면 웹에서 **파일 첨부**로 고릅니다. 한 메시지에 최대 5개, 합계 8MB까지 선택할 수 있습니다. 브리지가 ChatGPT 입력창에 해당 파일이 표시되는지 확인한 뒤 메시지를 보냅니다.
 4. 브리지는 웹에서 작성한 메시지와 첨부 파일을 ChatGPT로 전달합니다. 연결된 대화가 앱에 열려 있으면 생성이 끝난 답변을 웹 대화에 가져옵니다. 앱이 답변을 노출하지 않으면 **답변 붙여넣기**를 사용할 수 있습니다. 기획이 확정되면 웹에서 **확정 명세 등록**을 선택합니다.
-5. ChatGPT 답변 아래 **이 답변으로 기획 등록**을 누르면 답변이 명세 편집창에 들어갑니다. 확인해 등록한 뒤 **Claude 구현**, **Codex 수정**, **Codex 검증**을 선택합니다. 실행 결과는 같은 프로젝트의 채팅에 표시되고, 연결된 ChatGPT 대화로 전송 대기열에 들어갑니다. 같은 명세로 검증을 실행하면 이전 실행 결과도 검증 컨텍스트에 포함됩니다.
+5. ChatGPT 답변 아래 **이 답변으로 기획 등록**을 누르면 답변이 명세 편집창에 들어갑니다. 확인해 등록하면 기획은 `review-pending`(Opus 검토 대기)으로 시작합니다. MCP 경로와 같은 파이프라인이므로 등록 즉시 구현이 시작되지는 않습니다.
+   - 계획 데몬(`npm run up` 또는 `npm run daemon`)이 Opus 검토를 실행합니다. `VERDICT: APPROVE`면 `reviewed`가 되고 데몬이 자동으로 구현해 `session_ended`로 끝냅니다. `JEV_AUTORUN=0`이면 `reviewed`에서 멈추며 웹의 **Claude 구현** 버튼으로 직접 시작합니다.
+   - `VERDICT: REVISE`(또는 판정 줄 없음)면 `needs-revision`에서 멈춥니다. 데몬이 Opus 검토문을 같은 프로젝트 채팅으로 자동 전송해 수정을 요청하고(기획당 한 건, 최대 3회), ChatGPT의 답변을 새 `review-pending` 기획(`revises` 연결)으로 자동 등록합니다. 이 메시지의 답변만 자동 등록되며 일반 답변은 그대로입니다. 3회 후에는 `needs-revision`에 안내 문구와 함께 남으니 사람이 직접 고치세요. `JEV_AUTOREVISE=0`이면 자동 전송·등록을 끕니다. 자동 구현이 끝나면 결과 메시지 한 건이 같은 채팅으로 전달됩니다. 자세한 내용은 [PLANNING.md](PLANNING.md)를 참고하세요.
+   - 기존 `queued` 기획(이 변경 이전에 등록한 것)은 검토 없이 그대로 **Claude 구현** 버튼으로 실행할 수 있습니다. `reviewed` 기획도 같은 버튼으로 실행합니다. **Codex 수정**·**Codex 검증**은 기존 규칙을 따릅니다.
+   - 데몬에는 이 서버와 같은 프로젝트를 등록해야 합니다(`npm run up -- --project 별칭=/절대/경로`). 데몬에 등록되지 않은 프로젝트의 기획은 `failed`로 거절됩니다. 데몬 기본 등록은 `jev-claude` 하나뿐이므로 `-Projects`로 추가한 프로젝트는 데몬에도 같은 `--project`를 줘야 합니다.
+   - 자동 구현이 끝나면(성공·실패 모두) 실행 결과가 같은 프로젝트의 채팅에 표시되고 연결된 ChatGPT 대화로 전송 대기열에 들어갑니다. 같은 명세로 검증을 실행하면 이전 실행 결과도 검증 컨텍스트에 포함됩니다.
 6. 오른쪽의 **프로젝트 흐름**에서 ChatGPT 연결, JEV 라우팅 및 Claude·Codex 실행 상태를 봅니다. 같은 영역의 **실행 그래프**에서 프로젝트의 에이전트 관계와 로그를 펼칩니다. 좁은 화면에서는 상단의 **실행 상태**로 채팅과 상태를 전환하고, **전체 실행**에서는 모든 프로젝트의 그래프를 봅니다.
 
 ## 앱 입력창을 찾지 못할 때
@@ -30,7 +38,7 @@ WSL에서 일반 사용자로 아래 명령 하나를 실행합니다. 런처가
 이 상태가 계속되면 대상 대화를 열어둔 상태에서 메시지 아래 **열어 둔 대화에 이 메시지 보내기**를 누릅니다. 확인한 메시지 한 건만 처리됩니다. Windows가 다른 연결 대화를 활성으로 보고하면 이 전송은 진행되지 않습니다.
 
 ```bash
-powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$(wslpath -w /home/pengejeen/myport/jev-claude/agent-monitor/windows-bridge.ps1)" -Inspect
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$(wslpath -w "$(git rev-parse --show-toplevel)/agent-monitor/windows-bridge.ps1")" -Inspect
 ```
 
 표시된 식별자를 사용해 **런처 명령**에 `-ComposerId '입력창-ID' -SendId '전송-버튼-ID'`를 붙여 다시 시작합니다.

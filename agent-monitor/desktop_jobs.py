@@ -1,5 +1,6 @@
 import base64
 import binascii
+import os
 import re
 import time
 import uuid
@@ -41,6 +42,12 @@ def table(connection):
     )''')
     connection.execute('''CREATE TABLE IF NOT EXISTS desktop_manual_delivery (
         slot INTEGER PRIMARY KEY CHECK (slot = 1), job_id TEXT NOT NULL, expires REAL NOT NULL
+    )''')
+    # Marks automatic messages: kind 'revise' = Opus feedback job for plan_id (its reply becomes a revision),
+    # kind 'capped' = revision limit note already written. One row per (plan, kind) keeps everything idempotent.
+    connection.execute('''CREATE TABLE IF NOT EXISTS desktop_feedback (
+        plan_id TEXT NOT NULL, kind TEXT NOT NULL, job_id TEXT, created REAL NOT NULL,
+        PRIMARY KEY (plan_id, kind)
     )''')
     connection.execute('''CREATE TABLE IF NOT EXISTS desktop_attachments (
         job_id TEXT NOT NULL, name TEXT NOT NULL, content BLOB NOT NULL,
@@ -301,6 +308,7 @@ def save_reply(job, reply, idempotent=False):
         raise ValueError('답변은 1~40000자로 입력하세요.')
     with database() as connection:
         table(connection)
+        connection.execute('BEGIN IMMEDIATE')
         result = connection.execute('''UPDATE desktop_turns SET reply = ? WHERE job_id = ?
             AND reply IS NULL AND EXISTS(SELECT 1 FROM desktop_jobs WHERE id = ? AND status IN ('sent', 'registered'))''',
             (reply, job, job))
@@ -308,6 +316,94 @@ def save_reply(job, reply, idempotent=False):
             'SELECT 1 FROM desktop_turns WHERE job_id = ? AND reply IS NOT NULL', (job,)
         ).fetchone()):
             raise ValueError('답변을 등록할 수 없는 메시지입니다.')
+        register_revision(connection, job, reply)
+
+
+MAX_REVISION_ROUNDS = 3
+FEEDBACK_REVIEW_LIMIT = 8000
+
+
+def autorevise_enabled():
+    return os.environ.get('JEV_AUTOREVISE', '1') != '0'
+
+
+def revision_depth(connection, plan_id):
+    """Number of earlier plans this plan revises (0 for an original plan)."""
+    depth = 0
+    while depth <= 50:
+        row = connection.execute('SELECT revises FROM plans WHERE id = ?', (plan_id,)).fetchone()
+        if not row or not row['revises']:
+            break
+        plan_id = row['revises']
+        depth += 1
+    return depth
+
+
+def feedback_prompt(plan, depth):
+    review = (plan['review'] or '').strip()
+    if len(review) > FEEDBACK_REVIEW_LIMIT:
+        review = review[:FEEDBACK_REVIEW_LIMIT].rstrip() + '\n[검토문이 길어 일부만 전달합니다.]'
+    return (f"[Opus 검토 결과 · 수정 필요 ({depth + 1}/{MAX_REVISION_ROUNDS}회차)]\n{plan['title']}\n\n"
+            f"{review}\n\n"
+            '위 검토를 반영해 명세를 수정해 주세요. 설명이나 인사말 없이 수정된 명세 전체만 답변하세요. '
+            '(이 답변은 자동으로 다시 검토 대기열에 등록됩니다.)')
+
+
+def queue_revision_feedback(projects):
+    """For desktop-path plans that Opus sent back (needs-revision), queue ONE feedback message into the plan's own
+    project chat. Idempotent across restarts. Stops after MAX_REVISION_ROUNDS and leaves a note for the human.
+    Returns the list of (plan_id, job_id or None) acted on."""
+    if not autorevise_enabled():
+        return []
+    acted = []
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        candidates = connection.execute('''SELECT p.*, turn.session_id FROM plans p
+            JOIN desktop_jobs origin ON origin.plan_id = p.id AND origin.project = p.project
+            JOIN desktop_turns turn ON turn.job_id = origin.id
+            JOIN desktop_project_sessions binding ON binding.session_id = turn.session_id AND binding.project = p.project
+            WHERE p.status = 'needs-revision' AND p.verdict = 'REVISE'
+              AND NOT EXISTS (SELECT 1 FROM desktop_feedback f WHERE f.plan_id = p.id)
+            GROUP BY p.id ORDER BY p.created''').fetchall()
+        for plan in candidates:
+            if projects.get(plan['project']) != plan['cwd']:
+                continue
+            depth = revision_depth(connection, plan['id'])
+            now = time.time()
+            if depth >= MAX_REVISION_ROUNDS:
+                note = (f"\n\n[자동 수정 한도 도달] 자동 수정 {MAX_REVISION_ROUNDS}회를 모두 사용했습니다. "
+                        '사람이 검토 내용을 확인해 명세를 직접 고쳐 다시 등록하세요.')
+                connection.execute('INSERT INTO desktop_feedback VALUES (?, ?, NULL, ?)', (plan['id'], 'capped', now))
+                connection.execute('UPDATE plans SET review = ?, updated = ? WHERE id = ?',
+                                   ((plan['review'] or '') + note, now, plan['id']))
+                acted.append((plan['id'], None))
+                continue
+            job = str(uuid.uuid4())
+            connection.execute('INSERT INTO desktop_feedback VALUES (?, ?, ?, ?)', (plan['id'], 'revise', job, now))
+            connection.execute('INSERT INTO desktop_jobs VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
+                               (job, plan['project'], plan['title'], feedback_prompt(plan, depth), 'waiting', now))
+            connection.execute('INSERT INTO desktop_turns (job_id, session_id) VALUES (?, ?)', (job, plan['session_id']))
+            acted.append((plan['id'], job))
+    return acted
+
+
+def register_revision(connection, job, reply):
+    """If job is an automatic Opus feedback message, turn ChatGPT's reply into a review-pending revision plan."""
+    if not autorevise_enabled():
+        return None
+    row = connection.execute('''SELECT f.plan_id AS old, j.plan_id AS new FROM desktop_feedback f
+        JOIN desktop_jobs j ON j.id = f.job_id WHERE f.job_id = ? AND f.kind = 'revise' ''', (job,)).fetchone()
+    if not row or row['new']:
+        return None
+    old = connection.execute('SELECT project, cwd, title FROM plans WHERE id = ?', (row['old'],)).fetchone()
+    if not old:
+        return None
+    plan = save_plan(old['project'], old['cwd'], old['title'], reply, connection=connection,
+                     status='review-pending', revises=row['old'])
+    connection.execute("UPDATE desktop_jobs SET status = 'registered', plan_id = ?, updated = ? WHERE id = ?",
+                       (plan['id'], time.time(), job))
+    return plan['id']
 
 
 def register_spec(job, specification, projects):
@@ -326,7 +422,8 @@ def register_spec(job, specification, projects):
             raise ValueError('등록된 프로젝트를 확인하세요.')
         if row['result_id'] and not row['reply']:
             raise ValueError('이 실행 결과에 대한 ChatGPT 답변을 받은 뒤 기획에 등록하세요.')
-        plan = save_plan(row['project'], projects[row['project']], row['title'], specification, connection=connection)
+        plan = save_plan(row['project'], projects[row['project']], row['title'], specification,
+                         connection=connection, status='review-pending')
         connection.execute('''UPDATE desktop_jobs SET status = 'registered', plan_id = ?, updated = ?
             WHERE id = ? AND status = 'sent' ''', (plan['id'], time.time(), job))
         return plan['id']

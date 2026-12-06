@@ -1,6 +1,6 @@
 param(
     [ValidatePattern('^[A-Za-z0-9._-]+$')][string]$Distribution = 'Ubuntu-22.04',
-    [ValidatePattern('^/[^"\r\n]+$')][string]$Repo = '/home/pengejeen/myport/jev-claude',
+    [ValidatePattern('^/[^"\r\n]+$')][string]$Repo = '/home/pengejeen/jev-claude',
     [ValidateRange(1,65535)][int]$Port = 8765,
     [string]$ComposerId = '',
     [string]$SendId = '',

@@ -19,7 +19,7 @@ NEXT_STEPS = {
 
 
 def submit_guidance(plan):
-    return {**plan, 'next': 'Poll plan_status(plan_id) about every 30 seconds until the status changes. '
+    return {**plan, 'plan_id': plan['id'], 'next': 'Poll plan_status(plan_id) about every 30 seconds until the status changes. '
             'On needs-revision, revise the specification using the review and resubmit with revises=<this plan_id>. '
             'Resubmitting an unchanged specification just returns the existing plan, so change it.'}
 

@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Url = 'http://127.0.0.1:8765',
-    [string]$Inbox = '\\wsl.localhost\Ubuntu-22.04\home\pengejeen\myport\jev-claude\agent-monitor\inbox',
+    [string]$Inbox = '\\wsl.localhost\Ubuntu-22.04\home\pengejeen\jev-claude\agent-monitor\inbox',
     [string]$ComposerId = '',
     [string]$SendId = '',
     [Security.SecureString]$ControlKey,

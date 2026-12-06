@@ -4,7 +4,7 @@
   "private": true,
   "description": "Local dashboard for Claude/Codex agent activity, JEV routing events and the ChatGPT planning queue. Python server, no Node runtime dependencies.",
   "scripts": {
-    "setup": "python3 -m pip install -r requirements-planning.txt",
+    "setup": "PY=$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3); \"$PY\" -m pip install --user -r requirements-planning.txt",
     "start": "python3 server.py --port 8765",
     "snapshot": "python3 server.py --snapshot",
     "plan": "python3 planning_queue.py",
@@ -12,7 +12,8 @@
     "up": "bash start-monitor.sh up",
     "down": "bash start-monitor.sh down",
     "tunnel": "bash start-planning-tunnel.sh",
-    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py planning_daemon.py desktop_jobs.py && bash -n start-monitor.sh"
+    "check": "python3 -m py_compile server.py planning_queue.py planning_mcp.py planning_daemon.py desktop_jobs.py tests/support.py tests/test_planning.py tests/test_revision_loop.py && bash -n start-monitor.sh && bash -n start-planning-tunnel.sh",
+    "test": "python3 -m unittest discover -s tests"
   },
   "engines": {
     "node": ">=18"

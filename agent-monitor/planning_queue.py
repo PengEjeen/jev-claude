@@ -102,11 +102,42 @@ def final_message(path, runner):
         return ''
 
 
+def permission_denials(path):
+    try:
+        with path.open(encoding='utf-8') as stream:
+            payload = json.loads(stream.read(2 * 1024 * 1024))
+        denied = payload.get('permission_denials') if isinstance(payload, dict) else None
+        return denied if isinstance(denied, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+# Headless runs cannot answer permission prompts. Allow file edits and local verification only; never push or merge.
+HEADLESS_ALLOWED = ['Bash(python3:*)', 'Bash(python:*)', 'Bash(pytest:*)', 'Bash(npm test:*)', 'Bash(npm run:*)',
+                    'Bash(node:*)', 'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(ls:*)', 'Bash(cat:*)',
+                    'Bash(head:*)', 'Bash(wc:*)', 'Bash(od:*)', 'Bash(echo:*)', 'Bash(grep:*)', 'Bash(pwd:*)']
+HEADLESS_DENIED = ['Bash(git push:*)', 'Bash(git merge:*)', 'Bash(git reset:*)', 'Bash(gh pr:*)', 'Bash(gh release:*)',
+                   'Bash(rm:*)', 'Bash(curl:*)', 'Bash(wget:*)']
+
+
+def tree_state(cwd):
+    """Fingerprint of the checkout (HEAD, status, diff) to tell whether a run changed anything; None if not a git repo."""
+    try:
+        parts = [subprocess.run(['git', *args], cwd=cwd, capture_output=True, timeout=60, check=False)
+                 for args in (['rev-parse', 'HEAD'], ['status', '--porcelain'], ['diff', 'HEAD'])]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if parts[0].returncode != 0:
+        return None
+    return hashlib.sha256(b'\0'.join(part.stdout for part in parts)).hexdigest()
+
+
 def run_headless(command, plan, runner, prompt):
     state = state_file()
     log = state.with_name(f"{plan['id']}-{runner}.log")
     environment = os.environ.copy()
     environment['PATH'] = os.pathsep.join([str(Path.home() / '.local' / 'bin'), *os.get_exec_path(environment)])
+    before = tree_state(plan['cwd']) if runner == 'claude' else None
     with tempfile.TemporaryDirectory(prefix='agent-result-', dir=state.parent) as directory:
         response = Path(directory) / 'result'
         with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as output:
@@ -120,7 +151,18 @@ def run_headless(command, plan, runner, prompt):
                 environment['JEV_CODEX_RESULT_FILE'] = str(response)
                 code = subprocess.run(command, cwd=plan['cwd'], input=prompt, text=True, stdout=output,
                                       stderr=subprocess.STDOUT, env=environment, check=False).returncode
-        return code, final_message(response, runner) if code == 0 else ''
+        message = final_message(response, runner) if code == 0 else ''
+        denied = permission_denials(response) if runner == 'claude' and code == 0 else []
+        if denied:
+            names = ', '.join(sorted({str(item.get('tool_name', '?')) for item in denied if isinstance(item, dict)}))
+            note = f'{len(denied)} tool call(s) were denied by permissions ({names}).'
+            if before is not None and tree_state(plan['cwd']) == before:
+                # Claude exits 0 even when every write was refused; a run that changed nothing is not a success.
+                message = f'Run blocked: {note} The checkout was not changed.\n\n' + message
+                code = 1
+            else:
+                message += f'\n\n[Note: {note}]'
+        return code, message
 
 
 def plan_status(plan_id):
@@ -174,7 +216,8 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
             command = [os.environ.get('JEV_CLAUDE_BIN', 'claude'), '--session-id', plan_id]
             prompt = 'Implement the approved plan.\n\n' + prompt
             if headless:
-                command += ['--print', '--output-format', 'json']
+                command += ['--print', '--output-format', 'json', '--permission-mode', 'acceptEdits',
+                            '--allowedTools', ','.join(HEADLESS_ALLOWED), '--disallowedTools', ','.join(HEADLESS_DENIED)]
             else:
                 command += ['--', prompt]
         else:
