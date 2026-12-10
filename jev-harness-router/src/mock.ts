@@ -55,7 +55,11 @@ export function mockFetch<C extends CatalogSpec = DefaultCatalogSpec>(
     const answers: Record<string, unknown> = {};
     for (const [id, question] of Object.entries(body.questions)) {
       if (question.type === "noul") {
-        if (id.startsWith("tool::")) {
+        if (id === Q.prohibited) {
+          answers[id] = { type: "noul", noul: 0.05 };
+        } else if (id === Q.execution) {
+          answers[id] = { type: "noul", noul: selected.size ? 0.9 : 0.1 };
+        } else if (id.startsWith("tool::")) {
           const tool = id.slice("tool::".length);
           answers[id] = { type: "noul", noul: selected.has(tool) ? 0.92 : 0.06 };
         } else if (id === gateId("prose_suffices")) {
@@ -88,6 +92,7 @@ export function mockFetch<C extends CatalogSpec = DefaultCatalogSpec>(
         if (first) winner = first;
       }
       if (id === Q.intent) winner = selected.has("Edit") || selected.has("Write") ? "modify" : "explain";
+      if (id === Q.mutability) winner = selected.has("Edit") || selected.has("Write") ? "LOCAL_WRITE" : "UNCERTAIN";
       answers[id] = {
         type: "choice",
         choice: winner,

@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,9 @@ from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 RUNNER_LABELS = {'claude': 'Claude 구현', 'fix': 'Codex 수정', 'verify': 'Codex 검증'}
+# codex-task.sh verify exit codes for a run that finished but did not pass: (result status, headline).
+UNPASSED_VERIFICATION = {3: ('verification_failed', 'Verification failed: Codex reported VERDICT: FAIL.'),
+                         4: ('verification_no_verdict', 'Verification incomplete: Codex gave no verdict.')}
 RESULT_LIMIT = 40000
 BUSY_SECONDS = 30            # every connection waits this long for a competing writer instead of failing at once
 TICK_SECONDS = 20            # a running job touches plans.updated this often, so "stale" really means "owner is dead"
@@ -338,13 +342,23 @@ def tail(path, limit=1500):
         return ''
 
 
+def run_timeout():
+    return env_number('JEV_RUN_TIMEOUT', 2 * 60 * 60)
+
+
+def codex_environment(environment):
+    """The wrapper has its own, shorter default limit; give it the monitor's budget instead."""
+    environment['JEV_CODEX_TIMEOUT'] = str(math.ceil(run_timeout()))
+    return environment
+
+
 def run_headless(command, plan, runner, prompt):
     state = state_file()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     log = state.with_name(f"{plan['id']}-{runner}.log")
     environment = runner_environment()
     before = tree_state(plan['cwd']) if runner == 'claude' else None
-    timeout = env_number('JEV_RUN_TIMEOUT', 2 * 60 * 60)
+    timeout = run_timeout()
     cap = int(env_number('JEV_MAX_OUTPUT_MB', 32) * 1024 * 1024)
     on_start, on_tick = record_runner(plan['id'], plan['owner_ref'])
     with tempfile.TemporaryDirectory(prefix='agent-result-', dir=str(state.parent)) as directory:
@@ -353,6 +367,7 @@ def run_headless(command, plan, runner, prompt):
             outcome = supervise(command, plan['cwd'], environment, prompt, response, errors, timeout, cap, on_start, on_tick)
         else:
             environment['JEV_CODEX_RESULT_FILE'] = str(response)
+            codex_environment(environment)
             outcome = supervise(command, plan['cwd'], environment, prompt, errors, None, timeout, cap, on_start, on_tick)
             if not response.exists():
                 response.write_bytes(b'')
@@ -367,12 +382,15 @@ def run_headless(command, plan, runner, prompt):
                     output.write(data)
                     room -= len(data)
         detail = tail(errors)
-        if outcome.reason == 'timeout':
+        if outcome.reason == 'timeout' or (runner != 'claude' and code == 124):
             return 124, f'Run stopped: exceeded the {int(timeout)}s time limit.\n{detail}'.strip()
         if outcome.reason == 'too-large':
             return 125, f'Run stopped: output exceeded {cap // (1024 * 1024)} MB.\n{detail[-500:]}'.strip()
         if outcome.reason == 'aborted':
             return 130, 'Run stopped: the daemon was shut down while this job was running.'
+        if runner == 'verify' and code in UNPASSED_VERIFICATION:
+            findings = final_message(response, runner) or detail
+            return code, f'{UNPASSED_VERIFICATION[code][1]}\n\n{findings}'.strip()
         message = final_message(response, runner) if code == 0 else ''
         if code != 0:
             message = f'Run failed (exit {code}).\n{detail}'.strip()
@@ -452,7 +470,8 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
             raise ValueError('Another queued agent job is already running in this project.')
         connection.execute("UPDATE plans SET status = 'running', updated = ?, started = ?, owner = ?, runner_ref = NULL WHERE id = ?",
                            (time.time(), time.time(), owner, plan_id))
-        bump_attempt(connection, plan_id, 'run')
+        if runner != 'verify':   # the daemon gives up on a plan after too many run attempts; checking it is not one
+            bump_attempt(connection, plan_id, 'run')
         prior = connection.execute("""SELECT runner, message FROM plan_run_results WHERE plan_id = ? AND message != ''
             ORDER BY updated DESC LIMIT 2""", (plan_id,)).fetchall()
     plan = dict(plan, owner_ref=owner)
@@ -490,9 +509,14 @@ def run_plan(plan_id, runner='claude', headless=False, allowed_projects=None, sk
         if headless:
             code, message = run_headless(command, plan, runner, prompt)
         else:
-            code = subprocess.run(command, cwd=plan['cwd'], check=False).returncode
-        status = ('verification_ended' if runner == 'verify' else 'session_ended') if code == 0 else ('stopped' if code == 130 else 'failed')
-        result_status = status
+            environment = None if runner == 'claude' else codex_environment(os.environ.copy())
+            code = subprocess.run(command, cwd=plan['cwd'], env=environment, check=False).returncode
+        if runner == 'verify' and code in UNPASSED_VERIFICATION:
+            # The run worked; the work did not pass. The plan goes back so it can be fixed and verified again.
+            status, result_status = plan['status'], UNPASSED_VERIFICATION[code][0]
+        else:
+            status = ('verification_ended' if runner == 'verify' else 'session_ended') if code == 0 else ('stopped' if code == 130 else 'failed')
+            result_status = status
         completed = True
         return code
     except OSError as error:

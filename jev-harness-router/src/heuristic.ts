@@ -72,10 +72,14 @@ export function shortcutRoute<C extends CatalogSpec = DefaultCatalogSpec>(
     effort: effortAt(0),
     tools: [],
     skill: null,
+    ...UNJUDGED,
     why,
     diagnostics: emptyDiagnostics(),
   };
 }
+
+/** Keywords cannot tell what a turn will change, so nothing here ever restricts it. */
+const UNJUDGED = { mutability: "UNCERTAIN", execution: false, prohibited: false } as const;
 
 /** Takes the card, not its hints, so a card that declares none is still assignable. */
 const matches = (card: { readonly hints?: readonly RegExp[] }, text: string): boolean =>
@@ -127,6 +131,7 @@ export function heuristicRoute<C extends CatalogSpec = DefaultCatalogSpec>(
     effort,
     tools,
     skill,
+    ...UNJUDGED,
     why: ["keyword heuristic"],
     diagnostics: emptyDiagnostics(),
   };

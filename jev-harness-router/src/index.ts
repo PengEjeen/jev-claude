@@ -18,6 +18,9 @@ export type { PromptOptions } from "./prompt.ts";
 export {
   DEFAULT_THRESHOLDS,
   decide,
+  decideMutability,
+  PROHIBITED_BAR,
+  MUTABILITY_CONFIDENCE,
   gateScore,
   margin,
   scoreQuantile,
@@ -37,6 +40,8 @@ export {
   DIFFICULTY_LEVELS,
   SCOPE_LEVELS,
   INTENT_CRITERIA,
+  INTENT_QUESTIONS,
+  MUTABILITY_CRITERIA,
   Q,
 } from "./questions.ts";
 export type {
@@ -61,7 +66,7 @@ export {
   FALLBACK_DEADLINE_MS,
   DEFAULT_MODEL,
 } from "./jev.ts";
-export type { JevOptions, JevOutcome, JevFailure } from "./jev.ts";
+export type { JevOptions, JevOutcome, JevFailure, Provider, ProviderFailure } from "./jev.ts";
 
 export * from "./catalog/index.ts";
 
@@ -82,9 +87,11 @@ export type { AgentSdkOptions, AgentSdkQueryOptions, AgentSdkEffort, RoutedTurn 
 export type {
   RouteDecision,
   DecisionSource,
+  Mutability,
+  MutabilityAnswer,
   Telemetry,
   TurnInput,
   TurnState,
   SessionFacts,
 } from "./types.ts";
-export { USD_PER_INPUT_TOKEN } from "./types.ts";
+export { MUTABILITIES, USD_PER_INPUT_TOKEN } from "./types.ts";

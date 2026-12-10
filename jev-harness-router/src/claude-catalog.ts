@@ -3,8 +3,12 @@ import {
   DEFAULT_CATALOG,
   type ToolCard,
 } from "./catalog/index.ts";
-import { discoverClaudeCapabilities, observedPluginTools, pluginToolCards, shortlist } from "./claude-plugins.ts";
+import {
+  discoverClaudeCapabilities, observedPluginTools, pluginToolCards, rankCapabilities, shortlist, strongMatch,
+  PLUGIN_AGENT, PLUGIN_MCP, type CapabilityCard,
+} from "./claude-plugins.ts";
 import { isQaCapability } from "./claude-intent.ts";
+import { koScores } from "./ko-keywords.ts";
 
 const CODEX_TOOLS = {
   CodexVerify: {
@@ -17,29 +21,42 @@ const CODEX_TOOLS = {
   },
 } as const satisfies Record<string, ToolCard>;
 
-export function createClaudeCatalog(cwd: string, includeCodex = false, message = "", transcriptPath?: string, disableQa = false) {
+export function createClaudeCatalog(...args: Parameters<typeof createClaudeCandidates>) {
+  return createClaudeCandidates(...args).catalog;
+}
+
+/** The catalog, plus what in it actually matched the message. The rest only fills the list. */
+export function createClaudeCandidates(cwd: string, includeCodex = false, message = "", transcriptPath?: string, disableQa = false) {
   const discovered = discoverClaudeCapabilities(cwd);
   if (disableQa) {
     for (const capabilities of [discovered.skills, discovered.agents, discovered.servers]) {
       for (const id of capabilities.keys()) if (isQaCapability(id)) capabilities.delete(id);
     }
   }
+  const observed = observedPluginTools(transcriptPath, discovered.servers);
   const tools: Record<string, ToolCard> = {
     ...DEFAULT_CATALOG.spec.tools,
     ...(includeCodex ? CODEX_TOOLS : {}),
     ...pluginToolCards(discovered.agents, discovered.servers, message),
-    ...Object.fromEntries(shortlist(observedPluginTools(transcriptPath, discovered.servers), message, 8)),
+    ...Object.fromEntries(shortlist(observed, message, 8)),
   };
   if (disableQa) for (const id of Object.keys(tools)) if (isQaCapability(id)) delete tools[id];
-  return defineCatalog({
+  const matching = (cards: Map<string, CapabilityCard>, prefix = "") =>
+    rankCapabilities(cards, message).filter(item => item.score > 0).map(item => prefix + item.id);
+  const matched = new Set([
+    ...matching(discovered.skills), ...matching(discovered.agents, PLUGIN_AGENT),
+    ...matching(discovered.servers, PLUGIN_MCP), ...matching(observed),
+    ...koScores(message).keys(),
+  ]);
+  const catalog = defineCatalog({
     ...DEFAULT_CATALOG.spec,
-    models: DEFAULT_CATALOG.spec.models.map(model => model.tier === "fast" ? {
-      ...model,
-      id: "claude-haiku-5-5",
-      label: "Haiku 5.5",
-      price: { input: 0.10, output: 0.50 },
-    } : model),
+    models: DEFAULT_CATALOG.spec.models.map(model =>
+      model.tier === "fast" ? { ...model, id: "claude-haiku-5-5", label: "Haiku 5.5", price: { input: 0.10, output: 0.50 } } :
+      model.tier === "balanced" ? { ...model, id: "claude-sonnet-5-5", label: "Sonnet 5.5" } :
+      model.tier === "deep" ? { ...model, id: "claude-opus-5-5", label: "Opus 5.5" } :
+      model),
     tools,
     skills: Object.fromEntries(shortlist(discovered.skills, message, 64)),
   });
+  return { catalog, matched, strongSkill: strongMatch(discovered.skills, message) };
 }

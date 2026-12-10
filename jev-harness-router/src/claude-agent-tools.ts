@@ -19,3 +19,17 @@ export function agentTools(cwd: string, agent: string): ReadonlySet<string> {
   }
   return new Set();
 }
+
+/** Tools that cannot change anything. An allowlist, so an unfamiliar tool counts as a writer. */
+const READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Glob", "Grep", "Skill", "WebFetch", "WebSearch"]);
+
+/**
+ * The first of `candidates` whose definition lists read tools only. A definition without a
+ * `tools` line inherits every tool, and reads as an empty set here, so it never qualifies.
+ */
+export function readOnlyAgent(cwd: string, candidates: readonly string[]): string | undefined {
+  return candidates.find(agent => {
+    const tools = [...agentTools(cwd, agent)];
+    return tools.length > 0 && tools.every(tool => READ_TOOLS.has(tool));
+  });
+}

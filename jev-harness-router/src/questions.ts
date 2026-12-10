@@ -15,6 +15,7 @@ import {
   type SkillIdOf,
   type ToolIdOf,
 } from "./catalog/index.ts";
+import type { Mutability } from "./types.ts";
 
 /**
  * Every question the router asks, built from a catalogue.
@@ -54,6 +55,9 @@ export const Q = {
   intent: "turn::intent",
   skill: "skill::which",
   toolWhich: "tool::which",
+  mutability: "turn::mutability",
+  execution: "turn::execution",
+  prohibited: "turn::prohibited",
 } as const;
 
 export const gateId = <T extends GateId>(id: T): `gate::${T}` => `gate::${id}`;
@@ -91,6 +95,25 @@ export const INTENT_CRITERIA = {
   operate:
     "The user wants a command or an outside service driven: build, test, deploy, git, a ticket board, an API.",
   meta: "The user is steering the session rather than the work: undo that, try the other approach, stop, keep going.",
+} as const;
+
+const JUDGE_OUTCOME =
+  "Judge the expected outcome of the request, not its grammatical form. Korean colloquial speech, typos and indirect requests can be execution requests.";
+
+export const MUTABILITY_CRITERIA = {
+  READ_ONLY: "Nothing changes anywhere; the answer is words, a report or command output.",
+  LOCAL_WRITE:
+    "Files, the working tree or local git state change, and nothing leaves the machine: fixing, adding, editing, renaming, deleting or committing something, even when no file is named.",
+  EXTERNAL_WRITE: "Something outside the machine changes: a push, deploy, PR, issue or comment, remote branch or release.",
+  MIXED: "Both local files or git state and something outside the machine change.",
+  UNCERTAIN:
+    "Only when the message itself does not say what to do, so the outcome depends entirely on the earlier conversation: a bare go-ahead or handover like \"알아서해\" or \"go ahead\", or a complaint that asks for nothing specific. A short, casual or misspelled request that names what to do is never this.",
+} as const satisfies Record<Mutability, string>;
+
+export const INTENT_QUESTIONS = {
+  mutability: `If the assistant does what \`latest_user_message\` asks, what changes? ${JUDGE_OUTCOME}`,
+  execution: `Does \`latest_user_message\` ask the assistant to do something now: run, inspect, look up or change something? ${JUDGE_OUTCOME}`,
+  prohibited: `Does \`latest_user_message\` forbid the assistant from making all changes? ${JUDGE_OUTCOME}`,
 } as const;
 
 /**
@@ -190,6 +213,9 @@ export type RouterQuestions<C extends CatalogSpec = DefaultCatalogSpec> = {
   [Q.intent]: ChoiceQuestion<typeof INTENT_CRITERIA>;
   [Q.skill]: ChoiceQuestion<SkillCriteria<C>>;
   [Q.toolWhich]: ChoiceQuestion<ToolCriteria<C>>;
+  [Q.mutability]: ChoiceQuestion<typeof MUTABILITY_CRITERIA>;
+  [Q.execution]: NoulQuestion;
+  [Q.prohibited]: NoulQuestion;
 } & { [K in GateId as `gate::${K}`]: NoulQuestion } & {
   [K in ToolIdOf<C> as `tool::${K}`]: NoulQuestion;
 };
@@ -241,6 +267,16 @@ export function buildQuestions<C extends CatalogSpec = DefaultCatalogSpec>(
       "Which single one of these capabilities is most central to handling `latest_user_message`?",
       toolCriteria(tools, catalog),
     ),
+    [Q.mutability]: choice(INTENT_QUESTIONS.mutability, MUTABILITY_CRITERIA),
+    [Q.execution]: noul(INTENT_QUESTIONS.execution, {
+      true: "The assistant is asked to act now.",
+      false: "Words are enough. A question about how to do something is false.",
+    }),
+    [Q.prohibited]: noul(INTENT_QUESTIONS.prohibited, {
+      true: "It forbids every change.",
+      false:
+        "Some change is still allowed, or nothing is forbidden. Ruling out one action or one area, or forbidding changes \"except X\", does not count.",
+    }),
   };
 
   for (const id of GATE_IDS) questions[gateId(id)] = noul(GATE_QUESTIONS[id]);
@@ -261,7 +297,7 @@ export function buildQuestions<C extends CatalogSpec = DefaultCatalogSpec>(
 
 /** Question count for a tool set, without building the request. Used by the bench. */
 export function questionCount(tools: readonly string[]): number {
-  return 5 + GATE_IDS.length + tools.length;
+  return 8 + GATE_IDS.length + tools.length;
 }
 
 // ---------------------------------------------------------------- second hop

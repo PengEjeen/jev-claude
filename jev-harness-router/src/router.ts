@@ -129,28 +129,23 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
       // for it; it does not stop the request, and whatever eventually lands goes into
       // the cache so a re-sent turn gets it for free.
       first = await this.jev.ask(state, questions, signal, (late) => {
-        this.cache.set(key, decide(late.answers, tools, thresholds, catalog));
+        try {
+          this.cache.set(key, decide(late.answers, tools, thresholds, catalog));
+        } catch {
+          // Nobody is waiting for this one. An incomplete answer is simply not cached.
+        }
       });
     } catch (error) {
-      const failure = error instanceof JevError ? error.failure : "network";
-      const reason = error instanceof Error ? error.message : String(error);
-      const fallback = heuristicRoute(input, catalog);
-      return {
-        ...finish(
-          { ...fallback, why: [`jev ${failure}: ${reason}`, ...fallback.why] },
-          "fallback",
-          since(),
-          Math.min(since(), this.deadlineMs),
-          1,
-          0,
-          0,
-          null,
-        ),
-        failure,
-      };
+      return this.fallback(input, error, since());
     }
 
-    let result = decide(first.answers, tools, thresholds, catalog);
+    let result: PolicyResult<C>;
+    try {
+      result = decide(first.answers, tools, thresholds, catalog);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return this.fallback(input, new JevError("protocol", reason), since());
+    }
     let hops = 1;
     let jevMs = first.jevMs;
     let inputTokens = first.inputTokens;
@@ -199,6 +194,30 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
       first.model,
       first.requestId,
     );
+  }
+
+  /** The heuristic's route, labelled with why Jev's was not used. */
+  private fallback(input: TurnInput, error: unknown, elapsedMs: number): RouteDecision<C> {
+    const failure = error instanceof JevError ? error.failure : "network";
+    const reason = error instanceof Error ? error.message : String(error);
+    const fallback = heuristicRoute(input, this.catalog);
+    return {
+      ...finish<C>(
+        { ...fallback, why: [`jev ${failure}: ${reason}`, ...fallback.why] },
+        "fallback",
+        elapsedMs,
+        Math.min(elapsedMs, this.deadlineMs),
+        1,
+        0,
+        0,
+        null,
+      ),
+      failure,
+      providerFailures:
+        error instanceof JevError
+          ? error.providers.map(({ provider, failure, status }) => ({ provider, failure, status }))
+          : [],
+    };
   }
 }
 
@@ -275,6 +294,10 @@ function finish<C extends CatalogSpec>(
     effort: result.effort,
     tools: result.tools,
     skill: result.skill,
+    mutability: result.mutability,
+    execution: result.execution,
+    prohibited: result.prohibited,
+    mutabilityAnswer: result.mutabilityAnswer,
     source,
     why: result.why,
     telemetry,

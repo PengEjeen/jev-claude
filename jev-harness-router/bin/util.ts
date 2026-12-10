@@ -10,6 +10,16 @@ export function loadEnv(path = ".env"): void {
   process.loadEnvFile(path);
 }
 
+/**
+ * Ends a one-shot hook once its output is out.
+ *
+ * The router leaves a request that missed the deadline running, which is right for a
+ * long-lived harness and wrong here: it holds the process open past the hook timeout.
+ */
+export function exitAfterFlush(): void {
+  process.stdout.write("", () => process.stderr.write("", () => process.exit()));
+}
+
 export function requireKey(): void {
   if (isMock()) {
     console.error("MOCK=1 — answers come from the local heuristic, not from Jev. Numbers below are not measurements.\n");

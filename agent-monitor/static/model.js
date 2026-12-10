@@ -21,7 +21,7 @@ export function laneOf(plan) {
     case 'running': return 'running';
     case 'session_ended': case 'verification_ended': case 'complete': case 'done': return 'done';
     case 'needs-revision': return 'needs-revision';
-    case 'failed': case 'stopped': return 'failed';
+    case 'failed': case 'stopped': case 'verification_failed': case 'verification_no_verdict': return 'failed';
     default: return 'other';
   }
 }

@@ -44,6 +44,17 @@ export interface TurnState {
   readonly unavailable_tools: readonly string[];
 }
 
+/** What a turn is expected to change. `UNCERTAIN` never restricts anything. */
+export const MUTABILITIES = ["READ_ONLY", "LOCAL_WRITE", "EXTERNAL_WRITE", "MIXED", "UNCERTAIN"] as const;
+export type Mutability = (typeof MUTABILITIES)[number];
+
+/** The classifier's mutability answer as it came, before any threshold was applied. */
+export interface MutabilityAnswer {
+  readonly choice: string;
+  readonly confidence: number;
+  readonly probabilities: Readonly<Record<string, number>>;
+}
+
 /** Where a decision came from. Every route carries one; the bench slices on it. */
 export type DecisionSource =
   /** A deterministic rule answered it. No model call was made. */
@@ -65,12 +76,25 @@ export interface RouteDecision<C extends CatalogSpec = DefaultCatalogSpec> {
   readonly effort: Effort;
   readonly tools: readonly ToolIdOf<C>[];
   readonly skill: SkillIdOf<C> | null;
+  readonly mutability: Mutability;
+  /** The turn asks for something to be done now: run, inspect, look up or change. */
+  readonly execution: boolean;
+  /** The message forbids all changes. */
+  readonly prohibited: boolean;
+  /** Absent when no classifier answered. For measurement: decisions use `mutability`. */
+  readonly mutabilityAnswer?: MutabilityAnswer | undefined;
   readonly source: DecisionSource;
   /** Short, human-readable notes on why this route came out the way it did. */
   readonly why: readonly string[];
   readonly telemetry: Telemetry;
-  /** Set on fallback routes: the `JevError.failure` class (deadline|aborted|api|network). */
+  /** Set on fallback routes: the `JevError.failure` class (deadline|aborted|api|network|config|protocol). */
   readonly failure?: string | null;
+  /** Set on fallback routes. Labels and status codes only, so it is safe to log. */
+  readonly providerFailures?: readonly {
+    readonly provider: string;
+    readonly failure: string;
+    readonly status: number | undefined;
+  }[];
 }
 
 export interface Telemetry {

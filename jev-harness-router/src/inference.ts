@@ -12,6 +12,11 @@ function text(value: unknown): string {
     : JSON.stringify(value);
 }
 
+/** Marks an error so the caller does not report it as a network problem. */
+function fault(failure: "config" | "protocol", message: string): Error {
+  return Object.assign(new Error(message), { failure });
+}
+
 export async function inferenceSystemOne<Q extends Questions>(
   state: unknown,
   questions: Q,
@@ -23,7 +28,7 @@ export async function inferenceSystemOne<Q extends Questions>(
   const key = process.env.INFERENCE_API_KEY;
 
   if (!key) {
-    throw new Error("INFERENCE_API_KEY is not set");
+    throw fault("config", "INFERENCE_API_KEY is not set");
   }
 
   const choices = [];
@@ -69,7 +74,7 @@ export async function inferenceSystemOne<Q extends Questions>(
         break;
 
       default:
-        throw new Error(`Unsupported question: ${id}`);
+        throw fault("config", `Unsupported question: ${id}`);
     }
   }
 
@@ -99,7 +104,7 @@ export async function inferenceSystemOne<Q extends Questions>(
     }
   );
 
-  const body = await response.json() as {
+  type Body = {
     detail?: string;
     title?: string;
     data?: {
@@ -116,20 +121,33 @@ export async function inferenceSystemOne<Q extends Questions>(
     };
   };
 
+  const raw = await response.text();
+  let body: Body | null = null;
+  try {
+    body = JSON.parse(raw) as Body | null;
+  } catch {
+    // An error page is often HTML; the status below still says what happened.
+  }
+
   if (!response.ok) {
     throw Object.assign(
-      new Error(`Inference.sh HTTP ${response.status}: ${body.detail ?? body.title ?? "Request failed"}`),
+      new Error(`Inference.sh HTTP ${response.status}: ${body?.detail ?? body?.title ?? "Request failed"}`),
       { status: response.status },
     );
+  }
+
+  if (!body) {
+    throw fault("protocol", "Inference.sh response is not a JSON object");
   }
 
   const task = body.data;
 
   if (task?.status !== 10 || !task.output) {
-    throw new Error(
+    throw fault(
+      "protocol",
       `Inference.sh task not completed: ${
         task?.status_text ?? "unknown"
-      }`
+      }`,
     );
   }
 
@@ -145,7 +163,7 @@ export async function inferenceSystemOne<Q extends Questions>(
     const answer = group?.[id];
 
     if (!answer) {
-      throw new Error(`Missing Inference.sh answer: ${id}`);
+      throw fault("protocol", `Missing Inference.sh answer: ${id}`);
     }
 
     answers[id] = {

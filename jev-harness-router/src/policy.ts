@@ -22,6 +22,7 @@ import {
   type RerankAnswers,
   type RouterAnswers,
 } from "./questions.ts";
+import { MUTABILITIES, type Mutability, type MutabilityAnswer } from "./types.ts";
 
 /**
  * Everything the router decides once Jev has answered.
@@ -144,6 +145,10 @@ export interface PolicyResult<C extends CatalogSpec = DefaultCatalogSpec> {
   readonly effort: Effort;
   readonly tools: readonly ToolIdOf<C>[];
   readonly skill: SkillIdOf<C> | null;
+  readonly mutability: Mutability;
+  readonly execution: boolean;
+  readonly prohibited: boolean;
+  readonly mutabilityAnswer?: MutabilityAnswer | undefined;
   readonly why: readonly string[];
   readonly diagnostics: Diagnostics;
 }
@@ -267,6 +272,39 @@ export function gateScore<C extends CatalogSpec = DefaultCatalogSpec>(
   return { score: sum / GATE_IDS.length, values };
 }
 
+// ---------------------------------------------------------------- mutability
+
+/** A "yes, all changes are forbidden" this likely settles it. */
+export const PROHIBITED_BAR = 0.7;
+/**
+ * Below this a `READ_ONLY` choice is not trusted. It is the only choice with a bar because
+ * it is the only one that restricts anything: a doubtful write choice routes exactly like
+ * `UNCERTAIN`, and demanding 0.6 of it threw away mostly correct answers (3-bucket
+ * accuracy on the dev half of `fixtures/intent-eval.jsonl`: 82% with that bar, 92% without).
+ *
+ * 0.75 because one unclear fixture (ko-014) comes back read-only at anywhere from 0.59 to
+ * 0.70 between identical runs. The margin over that costs about 2 points of accuracy.
+ */
+export const MUTABILITY_CONFIDENCE = 0.75;
+
+/**
+ * What the turn may change. A ban wins; an unsure read-only or a missing answer is
+ * `UNCERTAIN`, which restricts nothing. Whether something has to be run says nothing about
+ * what it changes, so the execution answer takes no part.
+ *
+ * The ban is checked first on purpose: a likely "change nothing" wins even over an
+ * `UNCERTAIN` or unsure choice, because doubt about the task does not lift a prohibition.
+ */
+export function decideMutability(
+  answer: { readonly choice: string; readonly confidence: number } | undefined,
+  prohibited: number | undefined,
+): Mutability {
+  if ((prohibited ?? 0) >= PROHIBITED_BAR) return "READ_ONLY";
+  const choice = MUTABILITIES.find((value) => value === answer?.choice) ?? "UNCERTAIN";
+  if (choice === "READ_ONLY" && !(answer!.confidence >= MUTABILITY_CONFIDENCE)) return "UNCERTAIN";
+  return choice;
+}
+
 // ---------------------------------------------------------------- the decision
 
 export function decide<C extends CatalogSpec = DefaultCatalogSpec>(
@@ -340,8 +378,6 @@ export function decide<C extends CatalogSpec = DefaultCatalogSpec>(
     }
   }
 
-  if (tools.length === 0) why.push("no tool cleared its bar");
-
   // ---- skill -----------------------------------------------------------------
   const gate = gateScore(answers);
   const skillAnswer = choiceAt(a, Q.skill);
@@ -369,12 +405,38 @@ export function decide<C extends CatalogSpec = DefaultCatalogSpec>(
     skillAnswer.choice !== NO_SKILL &&
     skillMargin < thresholds.rerankMargin;
 
+  // Read leniently: without these the route still stands, as UNCERTAIN.
+  const mutabilityAnswer = a[Q.mutability];
+  const executionAnswer = a[Q.execution];
+  const prohibitedAnswer = a[Q.prohibited];
+  const prohibition = prohibitedAnswer?.type === "noul" ? prohibitedAnswer.noul : 0;
+  const mutability = decideMutability(mutabilityAnswer?.type === "choice" ? mutabilityAnswer : undefined, prohibition);
+  const execution = executionAnswer?.type === "noul" && executionAnswer.noul >= 0.5;
+  why.push(`mutability ${mutability}${execution ? ", asks for execution" : ""}`);
+
+  // A read-only route must not carry a way to write: a harness may hand these straight to
+  // the model, as the SDK adapter does. Something to run still gets its execute tools.
+  const permitted = mutability !== "READ_ONLY" ? tools : tools.filter((id) => {
+    const { risk } = catalog.toolCard(id);
+    return risk === "read" || (risk === "execute" && execution);
+  });
+  if (permitted.length < tools.length) {
+    why.push(`read-only: dropped ${tools.filter((id) => !permitted.includes(id)).join(", ")}`);
+  }
+  if (permitted.length === 0) why.push("no tool cleared its bar");
+
   return {
     tier,
     model: catalog.modelFor(tier).id,
     effort,
-    tools,
+    tools: permitted,
     skill,
+    mutability,
+    execution,
+    prohibited: prohibition >= PROHIBITED_BAR,
+    mutabilityAnswer: mutabilityAnswer?.type === "choice"
+      ? { choice: mutabilityAnswer.choice, confidence: mutabilityAnswer.confidence, probabilities: mutabilityAnswer.probabilities }
+      : undefined,
     why,
     diagnostics: {
       difficulty: difficulty.score,

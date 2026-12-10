@@ -1,10 +1,20 @@
-import { loadEnv } from "./util.ts";
+import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { record } from "../src/claude-telemetry.ts";
-import { agentTools } from "../src/claude-agent-tools.ts";
+import { agentTools, readOnlyAgent } from "../src/claude-agent-tools.ts";
+import { hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 
 loadEnv();
+
+function reply(output: Record<string, unknown>) {
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...output } }));
+}
+
+function deny(reason: string) {
+  console.error(`[JEV FORK] denied: ${reason}`);
+  reply({ permissionDecision: "deny", permissionDecisionReason: reason });
+}
 
 async function main() {
   const chunks: Buffer[] = [];
@@ -32,37 +42,54 @@ async function main() {
 
   const task = String(tool.prompt ?? "").trim();
 
-  if (!task || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER)) return;
-
-  // Preserve resumed or explicitly model-pinned calls.
-  if (tool.resume || tool.model) return;
+  if (!task) return;
 
   const sessionId = input.session_id ?? "unknown";
-  if (!claimFork(sessionId, input.tool_use_id)) return;
   const cwd = input.cwd ?? process.cwd();
+  const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
 
-  const { route, agent, candidateTools, candidateSkill, readOnly, disableQa, statusQuery } = await routeClaudeTask(
+  // A ban on changes is enforced by the worker's tool list, not by asking it nicely.
+  const banned = hardBan(task) || hardBan(latestClaudeUserMessage(transcript, sessionId) ?? "");
+  const restricted = banned ? readOnlyAgent(cwd,
+    previousAgent === "jev-haiku" ? ["jev-haiku", "jev-opus"] : ["jev-opus", "jev-haiku"]) : undefined;
+  if (banned && !restricted) {
+    deny("Changes are forbidden and neither jev-opus nor jev-haiku is defined with read-only tools.");
+    return;
+  }
+
+  // Preserve routed, resumed and explicitly model-pinned calls, apart from what a ban requires.
+  if (tool.resume || tool.model || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER)) {
+    if (!restricted || restricted === previousAgent) return;
+    if (tool.resume) deny(`Changes are forbidden and a resumed ${previousAgent} keeps its write tools. Start a new ${restricted} agent.`);
+    else reply({ updatedInput: { ...tool, subagent_type: restricted } });
+    return;
+  }
+
+  if (!claimFork(sessionId, input.tool_use_id)) return;
+
+  const { route, agent, candidateTools, candidateSkill, skillDropReason, readOnly, disableQa, statusQuery } = await routeClaudeTask(
     task,
     cwd,
     sessionId,
     "fork",
-    typeof input.transcript_path === "string" ? input.transcript_path : undefined,
+    transcript,
   );
 
-  // Do not rewrite execution based on failed inference.
-  if (route.source === "fallback") return;
+  // Do not rewrite execution based on failed inference. A ban does not depend on it.
+  if (route.source === "fallback" && !restricted) return;
 
   // Preserve explicit advisor and implementation roles.
   // Never expand the permissions of a read-only worker.
-  const selectedAgent =
+  const selectedAgent = restricted ?? (
     statusQuery ? "jev-haiku" :
     previousAgent === "jev-opus" ? previousAgent :
     previousAgent === "jev-sonnet" ? previousAgent :
     agent === "jev-sonnet" ? previousAgent :
-    agent;
+    agent);
   const allowed = agentTools(cwd, selectedAgent);
-  const skill = allowed.has("Skill") && (selectedAgent === "jev-sonnet" ||
-    !/(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(candidateSkill ?? "")) ? candidateSkill : null;
+  const canWrite = selectedAgent === "jev-sonnet" && !readOnly;
+  const writeSkill = /(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(candidateSkill ?? "");
+  const skill = allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
   const tools = candidateTools.filter(tool => allowed.has(tool));
   if (skill && !tools.includes("Skill")) tools.push("Skill");
 
@@ -73,6 +100,12 @@ async function main() {
     recommendedAgent: agent,
     selectedAgent,
     source: route.source,
+    candidateSkill,
+    skill,
+    skillDropReason:
+      skill ? null :
+      !candidateSkill ? skillDropReason :
+      !allowed.has("Skill") ? "agent-lacks-skill-tool" : "write-skill-on-read-only-worker",
   });
 
   const updatedInput = {
@@ -84,7 +117,7 @@ async function main() {
       ROUTING_MARKER,
       `Recommended tools: ${tools.join(", ") || "none"}`,
       `Recommended skill: ${skill ?? "none"}`,
-      ...(readOnly ? ["Answer the question with read-only tools. Do not make changes or delegate."] : []),
+      ...(readOnly ? ["This task is read-only: do not modify files, make other changes or delegate."] : []),
       ...(disableQa ? ["Skip QA as requested by the user."] : []),
       `Reasoning effort: ${route.effort}`,
       "Respect your assigned role and permissions.",
@@ -96,14 +129,9 @@ async function main() {
     `[JEV FORK] ${previousAgent} -> ${selectedAgent}`
   );
 
-  console.log(JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      updatedInput,
-    },
-  }));
+  reply({ updatedInput });
 }
 
 main().catch(error => {
   console.error("[JEV FORK] Failed:", String(error));
-});
+}).finally(exitAfterFlush);

@@ -191,6 +191,7 @@ def share_plan_results(projects):
             status = {
                 'session_ended': '작업 완료', 'verification_ended': '검증 완료',
                 'failed': '실행 실패', 'stopped': '실행 중단',
+                'verification_failed': '검증 실패', 'verification_no_verdict': '검증 판정 없음',
             }[result['status']]
             body = result['message'] or '실행기에서 공유할 최종 답변이 반환되지 않았습니다.'
             prompt = f"[{label} 결과 · {status}]\n{result['title']}\n\n{body}"

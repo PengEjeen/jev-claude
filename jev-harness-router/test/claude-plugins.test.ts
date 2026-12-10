@@ -132,7 +132,7 @@ describe("installed Claude plugin capabilities", () => {
       const selected = new Set(["tool::Agent:ecc:typescript-reviewer", "tool::MCP:ecc:chrome-devtools", "tool::CodexVerify", `tool::${runtimeTool}`]);
       return Response.json({ data: { status: 10, output: {
         choices: Object.fromEntries(input.choices.map(({ id, options }) => {
-          const choice = id === "skill::which" ? "ecc:review" : options[0]!.name;
+          const choice = id === "skill::which" ? "ecc:review" : id === "turn::mutability" ? "LOCAL_WRITE" : options[0]!.name;
           return [id, { choice, confidence: 1, probabilities: { [choice]: 1 } }];
         })),
         scores: Object.fromEntries(input.scores.map(({ id }) => [id, { score: 2, confidence: 1, probabilities: { 2: 1 } }])),

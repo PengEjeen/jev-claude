@@ -173,7 +173,9 @@ export function fakeJev(options: FakeJevOptions = {}): Fetch {
         };
       } else {
         const labels = Object.keys(question.criteria);
-        const winner = labels.includes("none") ? "none" : (labels[0] as string);
+        // Unless a test says otherwise, nothing is restricted: mutability comes back unsure.
+        const neutral = ["none", "UNCERTAIN"].find((label) => labels.includes(label));
+        const winner = neutral ?? (labels[0] as string);
         out[id] = {
           type: "choice",
           choice: winner,

@@ -208,7 +208,7 @@ td[data-tone='bad'] { color: var(--bad); } td[data-tone='warn'] { color: var(--w
 .message.user { align-self: flex-end; background: color-mix(in srgb, var(--info) 14%, var(--surface)); }
 .message.answer { align-self: flex-start; }
 .mhead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.state { font-size: 12.5px; color: var(--muted); } .state[data-status='failed'] { color: var(--bad); font-weight: 650; } .state[data-status='uncertain'] { color: var(--warn); font-weight: 650; } .state[data-status='running'] { color: var(--ok); }
+.state { font-size: 12.5px; color: var(--muted); } .state[data-status='failed'], .state[data-status='verification_failed'] { color: var(--bad); font-weight: 650; } .state[data-status='verification_no_verdict'] { color: var(--warn); font-weight: 650; } .state[data-status='uncertain'] { color: var(--warn); font-weight: 650; } .state[data-status='running'] { color: var(--ok); }
 .mbody p, .answer-body p { white-space: pre-wrap; margin-top: 3px; } .answer-body h4 { margin-top: 8px; }
 .answer-body pre { white-space: pre; overflow: auto; border: 1px solid var(--line); padding: 10px; border-radius: 8px; background: var(--bg); }
 .files li { font-size: 12.5px; }

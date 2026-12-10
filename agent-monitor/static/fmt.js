@@ -32,6 +32,7 @@ export function baseName(path) {
 export const STATUS = {
   running: '실행 중', queued: '접수(검토 전)', 'review-pending': '검토 대기', reviewing: '검토 중',
   reviewed: '검토 완료', 'needs-revision': '수정 필요', session_ended: '구현 종료', verification_ended: '검증 종료',
+  verification_failed: '검증 실패', verification_no_verdict: '검증 판정 없음',
   complete: '완료', done: '완료', failed: '실패', stopped: '중단', unknown: '상태 미확인', unconfirmed: '종료 미확인',
   waiting: '전송 대기', sending: '전송 중', sent: '앱으로 전송', uncertain: '전송 확인 필요', registered: 'JEV 접수',
 };

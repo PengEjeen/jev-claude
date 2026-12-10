@@ -107,9 +107,15 @@ installed and signed in, JEV can recommend Codex for independent verification, b
 reproduction, and focused repairs. Claude launches the task from the target checkout
 using `bin/codex-task.sh`, passing the requirements, relevant changes, and known test
 commands on stdin. The `verify` mode uses a read-only sandbox. The `fix` mode uses a
-workspace-write sandbox. Claude can also request an independent Codex check after
-implementation. Set `JEV_CODEX_DISABLED=1` in the Claude Code environment to disable
-this integration.
+workspace-write sandbox. After Claude changes code, the prompt hook adds a QA gate: the
+work is done only when `codex-task.sh verify` passes, with at most two fix-and-rerun
+rounds. Turning QA off ("no qa") removes the gate. Set `JEV_CODEX_DISABLED=1` in the
+Claude Code environment to disable this integration.
+
+`verify` exits 0 when Codex's reply ends with `VERDICT: PASS`, 3 on `VERDICT: FAIL` and
+4 when there is no verdict. Both modes exit 124 after `JEV_CODEX_TIMEOUT` seconds
+(default 900). Stopping Codex also stops the processes it started; this needs Linux and
+`python3`, and `bin/codex-tree.py` describes the limits.
 
 Run `bash ../install.sh status` to check the installed agent definitions from this
 directory. Run `bash ../install.sh sync-agents` to refresh the managed definitions
@@ -516,6 +522,7 @@ npm run eval                             # accuracy vs the baseline, plus sweeps
 npm run eval -- --fixtures <path>        # against your own labelled turns
 npm run eval -- --replay <dump>          # re-sweep offline, zero API calls
 npm run eval -- --strings                # A/B plain string skill criteria
+npm run eval:intent                      # does a prompt need writes? fails on any wrong read-only
 npm run bench                            # percentiles, batching ablation, deadline curve
 npm run savings                          # price the routed model mix vs always-top-tier
 npm run example:agent-sdk -- "<turn>"     # route, then run it on the Claude Agent SDK (read-only)

@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { APIError, APIUserAbortError, TypeSafeClient, noul } from "@typesafe-ai/sdk";
+import { APIConnectionError, APIUserAbortError, TypeSafeClient, TypeSafeError, noul } from "@typesafe-ai/sdk";
 import type { Fetch, JsonValue, Questions, SystemOneResult } from "@typesafe-ai/sdk";
 import type { TurnState } from "./types.ts";
 import { inferenceSystemOne } from "./inference.ts";
@@ -82,13 +82,24 @@ export interface JevOutcome<Q extends Questions> {
 }
 
 /** Why a call did not produce answers. The router maps each of these onto the fallback. */
-export type JevFailure = "deadline" | "aborted" | "api" | "network";
+export type JevFailure = "deadline" | "aborted" | "api" | "network" | "config" | "protocol";
+
+export type Provider = "typesafe" | "inference";
+
+export interface ProviderFailure {
+  readonly provider: Provider;
+  readonly failure: JevFailure;
+  readonly message: string;
+  readonly status: number | undefined;
+}
 
 export class JevError extends Error {
   constructor(
     readonly failure: JevFailure,
     message: string,
     readonly status?: number,
+    /** What each provider in the chain reported, when there was more than one to report. */
+    readonly providers: readonly ProviderFailure[] = [],
   ) {
     super(message);
     this.name = "JevError";
@@ -188,25 +199,20 @@ export class Jev {
      * The caller's own signal still aborts, because that is a real cancellation rather
      * than a timeout.
      */
-    // Providers are tried in JEV_PROVIDER order (e.g. "typesafe,inference"). A real
-    // cancellation stops the chain; any other failure moves on to the next provider.
-    const attempt = async () => {
-      let last: unknown;
-      for (const provider of order) {
-        try {
-          return provider === "inference"
-            ? await inferenceSystemOne(payload, questions, signal)
-            : await this.getClient()
-                .systemOne({ state: payload, questions }, signal ? { signal } : {})
-                .withResponse();
-        } catch (error) {
-          if (error instanceof APIUserAbortError || signal?.aborted) throw error;
-          last = error;
-        }
+    const call = async (provider: Provider) => {
+      const reply =
+        provider === "inference"
+          ? await inferenceSystemOne(payload, questions, signal)
+          : await this.getClient()
+              .systemOne({ state: payload, questions }, signal ? { signal } : {})
+              .withResponse();
+      if (!reply.data?.answers || !reply.data.usage) {
+        throw new JevError("protocol", `${provider} response has no answers or usage`);
       }
-      throw last;
+      return reply;
     };
-    const inflight = attempt();
+    const chain: Chain = { started: new Set(), failures: [] };
+    const inflight = firstAnswer(order, call, this.deadlineMs / order.length, chain, signal);
 
     try {
       const { data, requestId } = await Promise.race([
@@ -222,7 +228,8 @@ export class Jev {
         requestId,
       };
     } catch (error) {
-      const failure = classify(error);
+      let failure = signal?.aborted ? new JevError("aborted", "Jev call was cancelled") : classify(error);
+      if (failure.failure === "deadline" && order.length > 1) failure = chainDeadline(order, chain);
       if (failure.failure === "deadline" && onLate) {
         inflight.then(
           ({ data, requestId }) =>
@@ -241,7 +248,7 @@ export class Jev {
         // unhandled rejection.
         inflight.catch(() => {});
       }
-      throw failure;
+      throw new JevError(failure.failure, failure.message, failure.status, providerReport(order, chain, failure.failure));
     }
   }
 }
@@ -255,26 +262,103 @@ function deadlineRejection(ms: number): Promise<never> {
   });
 }
 
+interface Chain {
+  readonly started: Set<Provider>;
+  readonly failures: ProviderFailure[];
+}
+
+/**
+ * Tries providers in order. A failure moves on at once. Silence moves on after `shareMs`,
+ * without aborting the slow request, so whichever answers first wins. A real cancellation
+ * stops the chain.
+ */
+function firstAnswer<T>(
+  order: readonly Provider[],
+  call: (provider: Provider) => Promise<T>,
+  shareMs: number,
+  chain: Chain,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let next = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (finish: () => void) => {
+      settled = true;
+      clearTimeout(timer);
+      finish();
+    };
+    const start = () => {
+      clearTimeout(timer);
+      if (settled || signal?.aborted) return;
+      const provider = order[next++] as Provider;
+      chain.started.add(provider);
+      if (next < order.length) {
+        timer = setTimeout(start, shareMs);
+        timer.unref?.();
+      }
+      call(provider).then(
+        (value) => settle(() => resolve(value)),
+        (error: unknown) => {
+          if (error instanceof APIUserAbortError || signal?.aborted) return settle(() => reject(error));
+          const { failure, message, status } = classify(error);
+          chain.failures.push({ provider, failure, message, status });
+          if (next < order.length && provider === order[next - 1]) start();
+          else if (chain.failures.length === order.length) {
+            settle(() => reject(order.length === 1 ? error : chainFailure(order, chain.failures)));
+          }
+        },
+      );
+    };
+    start();
+  });
+}
+
+/** One entry per provider that was tried. One that never answered shares the call's outcome. */
+function providerReport(order: readonly Provider[], { started, failures }: Chain, outcome: JevFailure): ProviderFailure[] {
+  return order
+    .filter((provider) => started.has(provider))
+    .map((provider) =>
+      failures.find((f) => f.provider === provider) ?? { provider, failure: outcome, message: "no answer", status: undefined });
+}
+
+const describeFailure = (f: ProviderFailure): string => `${f.provider} ${f.failure}: ${f.message}`;
+
+/** Every provider failed. The last one in the chain decides the class, as it always has. */
+function chainFailure(order: readonly Provider[], failures: readonly ProviderFailure[]): JevError {
+  const sorted = [...failures].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));
+  const last = sorted.at(-1) as ProviderFailure;
+  return new JevError(last.failure, sorted.map(describeFailure).join("; "), last.status, sorted);
+}
+
+function chainDeadline(order: readonly Provider[], { started, failures }: Chain): JevError {
+  const report = order.map((provider) => {
+    const failed = failures.find((f) => f.provider === provider);
+    if (failed) return describeFailure(failed);
+    return `${provider}: ${started.has(provider) ? "no answer" : "not tried"}`;
+  });
+  return new JevError("deadline", `Jev missed the router deadline (${report.join("; ")})`, undefined, [...failures]);
+}
+
 /** JEV_PROVIDER is a comma list, tried in order. Tests (custom fetch) always use TypeSafe. */
-export function providerOrder(customFetch = false): Array<"typesafe" | "inference"> {
+export function providerOrder(customFetch = false): Provider[] {
   if (customFetch) return ["typesafe"];
   const names = (process.env.JEV_PROVIDER ?? "typesafe")
     .split(",")
     .map(name => name.trim())
-    .filter((name): name is "typesafe" | "inference" => name === "typesafe" || name === "inference");
+    .filter((name): name is Provider => name === "typesafe" || name === "inference");
   return names.length ? [...new Set(names)] : ["typesafe"];
 }
 
 function classify(error: unknown): JevError {
   if (error instanceof JevError) return error;
-  const status = error instanceof Error ? (error as Error & { status?: unknown }).status : undefined;
-  if (error instanceof Error && typeof status === "number") {
-    return new JevError("api", error.message, status);
-  }
+  if (!(error instanceof Error)) return new JevError("network", String(error));
   if (error instanceof APIUserAbortError) return new JevError("aborted", error.message);
-  if (error instanceof APIError) {
-    return new JevError("api", `TypeSafe ${error.status}: ${error.message}`, error.status);
-  }
-  if (error instanceof Error) return new JevError("network", error.message);
-  return new JevError("network", String(error));
+  const { status, failure } = error as Error & { status?: unknown; failure?: unknown };
+  if (typeof status === "number") return new JevError("api", error.message, status);
+  if (failure === "config" || failure === "protocol") return new JevError(failure, error.message);
+  // The SDK throws its bare base class for a client or question it refuses to send.
+  const refused = error instanceof TypeSafeError && !(error instanceof APIConnectionError);
+  if (error instanceof MissingKeyError || refused) return new JevError("config", error.message);
+  return new JevError("network", error.message);
 }

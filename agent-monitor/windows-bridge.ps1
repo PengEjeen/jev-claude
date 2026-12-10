@@ -223,6 +223,14 @@ function Get-ChatCandidates($window) {
     if ($window.Current.Name -cmatch '^(?:ChatGPT\s+[-–|]\s+)?(JEV-[a-f0-9]{12})(?:\s+[-–|]\s+ChatGPT)?$') {
         [PSCustomObject]@{ Label = $Matches[1]; Evidence = 'window title'; Element = $null; Action = $null; Priority = 0 }
     }
+    # The app keeps its window title at 'ChatGPT' and puts the open conversation's name on the web document.
+    # Only a window with a single visible document counts: a second one could carry another chat's name
+    # while the composer belongs to the first.
+    $documents = @(Elements $window ([System.Windows.Automation.ControlType]::Document) | Where-Object { -not $_.Current.IsOffscreen })
+    if ($documents.Count -eq 1 -and
+        ([string]$documents[0].Current.Name).Trim() -cmatch '^(?:ChatGPT\s+[-–|]\s+)?(JEV-[a-f0-9]{12})(?:\s+[-–|]\s+ChatGPT)?$') {
+        [PSCustomObject]@{ Label = $Matches[1]; Evidence = 'document title'; Element = $null; Action = $null; Priority = 0 }
+    }
     foreach ($kind in @([System.Windows.Automation.ControlType]::ListItem, [System.Windows.Automation.ControlType]::TabItem,
         [System.Windows.Automation.ControlType]::TreeItem, [System.Windows.Automation.ControlType]::Button,
         [System.Windows.Automation.ControlType]::Hyperlink)) {

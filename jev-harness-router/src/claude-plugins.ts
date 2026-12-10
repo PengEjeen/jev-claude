@@ -2,8 +2,11 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, re
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SkillCard, ToolCard } from "./catalog/index.ts";
+import { koScores } from "./ko-keywords.ts";
 
 type JsonObject = Record<string, unknown>;
+/** `command` marks a slash command, which ranks behind a SKILL.md skill that matches as well. */
+export type CapabilityCard = SkillCard & { readonly command?: boolean };
 export const PLUGIN_AGENT = "Agent:";
 export const PLUGIN_MCP = "MCP:";
 const COMPONENT_NAME = /^[a-zA-Z0-9_-]+$/;
@@ -76,7 +79,7 @@ function markdownFiles(path: string, plugin: string, kind: "skills" | "commands"
   });
 }
 
-function registerFiles(path: string, root: string, kind: "skills" | "commands" | "agents", namespace: string, target: Map<string, SkillCard>) {
+function registerFiles(path: string, root: string, kind: "skills" | "commands" | "agents", namespace: string, target: Map<string, CapabilityCard>) {
   for (const file of markdownFiles(path, root, kind)) {
     const metadata = frontMatter(file);
     if (!metadata?.description) continue;
@@ -85,7 +88,8 @@ function registerFiles(path: string, root: string, kind: "skills" | "commands" |
       ? relative(path, file.slice(0, -3)).split(sep).join(":")
       : (kind === "skills" && namespace ? fallback : metadata.name || fallback);
     if (!name.split(":").every(part => COMPONENT_NAME.test(part)) || name === "none") continue;
-    target.set(namespace ? `${namespace}:${name}` : name, { description: metadata.description });
+    target.set(namespace ? `${namespace}:${name}` : name,
+      { description: metadata.description, ...(kind === "commands" ? { command: true } : {}) });
   }
 }
 
@@ -122,7 +126,7 @@ function pluginInstall(entriesFromRegistry: unknown, cwd: string) {
 
 export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfigDir()) {
   const ancestors = ancestorsOf(cwd);
-  const skills = new Map<string, SkillCard>();
+  const skills = new Map<string, CapabilityCard>();
   const agents = new Map<string, SkillCard>();
   const servers = new Map<string, SkillCard>();
   const enabled: JsonObject = {};
@@ -164,27 +168,70 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
 
 const TERMS: readonly [RegExp, string][] = [
   [/리뷰|코드\s*검토/, "code review reviewer"], [/계획|기획|설계/, "plan architecture planner"],
-  [/테스트|검증/, "test testing validation"], [/브라우저|크롬|스크린샷/, "browser chrome devtools screenshot"],
-  [/빌드|컴파일/, "build compilation"], [/문서/, "docs documentation"], [/버그|디버깅/, "bug debug"],
+  [/테스트|검증/, "test tests testing tdd validation"], [/브라우저|크롬|스크린샷/, "browser chrome devtools screenshot"],
+  [/빌드|컴파일/, "build compilation"], [/문서/, "docs documentation"], [/버그|디버깅/, "bug bugs debug debugging defect"],
   [/데이터베이스|쿼리/, "database query sql"], [/프론트|웹\s*화면/, "frontend ui web"],
-  [/보안|취약점/, "security review"], [/배포|인프라/, "deployment infrastructure"],
+  [/보안|취약점/, "security vulnerability review"], [/배포|인프라/, "deployment infrastructure"],
+  [/구현/, "implement implementation implementing feature features"], [/수정|고쳐|고치/, "fix fixing repair defect"],
+  [/리팩터|리팩토/, "refactor refactoring cleanup"], [/성능/, "performance optimization benchmark"],
+  [/커밋/, "commit git"], [/(?<![a-z])pr(?![a-z])|풀\s*리퀘/i, "pr pull request"],
+  [/마이그레이션/, "migration migrations migrate"],
+];
+// Looser associations that only order the shortlist, where the router still chooses. They stay out
+// of strongMatch, which applies a skill with nobody checking it.
+const RANKING_TERMS: readonly [RegExp, string][] = [
+  [/머지|푸시|푸쉬|리베이스|체크아웃|브랜치|태그|릴리스/, "git merge push"],
+  [/(?<![a-z])(?:push|merge|rebase)(?![a-z])/i, "git"], [/커밋/, "git"],
+  [/깃헙|깃허브|(?<![a-z])pr(?![a-z])|풀\s*리퀘|이슈/i, "github"], [/코멘트|댓글/, "github comment issues"],
+  [/검사|점검|확인해/, "verification verify"], [/에러|오류|안\s*돼|안\s*되|깨지|터지/, "fix error defect"],
+  [/화면|버튼|색깔|색상|디자인|레이아웃|모바일|css/i, "frontend design ui"],
+  [/버전|(?<![a-z])version(?![a-z])/i, "version"],
 ];
 const STOP_WORDS = new Set(["the", "for", "and", "this", "with", "use", "that", "from", "when", "your", "using", "plugin", "tool", "agent", "skill"]);
+/** A match this high, including a word from the name, is trusted without the router's judgment. */
+const STRONG_SCORE = 10;
 
 function words(value: string): string[] {
-  return (value.toLowerCase().match(/\p{L}[\p{L}\p{N}+#]*/gu) ?? []).filter(word => word.length > 2 && !STOP_WORDS.has(word));
+  // Hangul is split off first so "TDD로" still yields "tdd". Two syllables are a whole word.
+  const spaced = value.toLowerCase().replace(/\p{Script=Hangul}+/gu, " $& ");
+  return (spaced.match(/\p{L}[\p{L}\p{N}+#]*/gu) ?? []).filter(word =>
+    (word.length > 2 || word === "pr" || /^\p{Script=Hangul}{2}$/u.test(word)) && !STOP_WORDS.has(word));
 }
 
-export function shortlist<T extends SkillCard>(cards: Map<string, T>, message: string, limit: number): [string, T][] {
-  const query = new Set(words(`${message} ${TERMS.filter(([pattern]) => pattern.test(message)).map(([, text]) => text).join(" ")}`));
+export function rankCapabilities<T extends CapabilityCard>(cards: Map<string, T>, message: string, terms = TERMS) {
+  const query = new Set(words(`${message} ${terms.filter(([pattern]) => pattern.test(message)).map(([, text]) => text).join(" ")}`));
   const raw = message.toLowerCase();
   return [...cards].map(([id, card]) => {
     const idWords = new Set(words(id.replace(/^[^:]+:/, "")));
     const description = new Set(words(card.description));
-    let score = id.includes(":") && raw.includes(id.toLowerCase()) ? 100 : 0;
-    for (const word of query) score += idWords.has(word) ? 5 : description.has(word) ? 1 : 0;
-    return { id, card, score };
-  }).sort((a,b) => b.score-a.score).slice(0, limit).map(({id, card}) => [id, card]);
+    const named = id.includes(":") && raw.includes(id.toLowerCase());
+    let score = named ? 100 : 0;
+    let nameHit = named;
+    for (const word of query) {
+      if (idWords.has(word)) { score += 5; nameHit = true; }
+      else if (description.has(word)) score += 1;
+    }
+    return { id, card, score, nameHit };
+  }).sort((a, b) => b.score - a.score || Number(a.card.command ?? false) - Number(b.card.command ?? false));
+}
+
+/** The top match when it is clearly right: strong, and not tied with another. */
+export function strongMatch(cards: Map<string, CapabilityCard>, message: string): string | null {
+  const [top, next] = rankCapabilities(cards, message);
+  return top && top.nameHit && top.score >= STRONG_SCORE && top.score > (next?.score ?? 0) ? top.id : null;
+}
+
+export function shortlist<T extends CapabilityCard>(cards: Map<string, T>, message: string, limit: number): [string, T][] {
+  const korean = koScores(message);
+  const ranked = rankCapabilities(cards, message, [...TERMS, ...RANKING_TERMS])
+    .map(item => ({ ...item, score: item.score + (korean.get(item.id) ?? 0) }))
+    .sort((a, b) => b.score - a.score || Number(a.card.command ?? false) - Number(b.card.command ?? false));
+  // Commands get at most half the places while there are skills to fill the rest.
+  let commands = 0;
+  const preferred = ranked.filter(({ card }) => !card.command || ++commands <= Math.ceil(limit / 2));
+  const chosen = new Set(preferred.slice(0, limit));
+  for (const item of ranked) if (chosen.size < limit) chosen.add(item);
+  return ranked.filter(item => chosen.has(item)).map(({ id, card }) => [id, card]);
 }
 
 export function pluginToolCards(agents: Map<string, SkillCard>, servers: Map<string, SkillCard>, message: string) {

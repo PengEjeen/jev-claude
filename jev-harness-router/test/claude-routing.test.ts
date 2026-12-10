@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { record } from "../src/claude-telemetry.ts";
@@ -18,7 +21,7 @@ function stubInference(selectedTools: readonly string[]) {
     };
     return Response.json({ data: { status: 10, output: {
       choices: Object.fromEntries(input.choices.map(({ id, options }) => {
-        const choice = options[0]!.name;
+        const choice = id === "turn::mutability" ? "LOCAL_WRITE" : options[0]!.name;
         return [id, { choice, confidence: 1, probabilities: { [choice]: 1 } }];
       })),
       scores: Object.fromEntries(input.scores.map(({ id }) => [
@@ -39,22 +42,6 @@ afterEach(() => {
 });
 
 describe("Claude Code runner selection", () => {
-  it.each([
-    "아니 tool 분배랑 아까 문제점들 고쳐졌냐고",
-    "언제까지 할거래",
-    "지금 작업 진행 상황",
-    "아직 잘 돌아가고 있어",
-  ])("routes operational status questions without inference: %s", async (message) => {
-    const infer = stubInference(["tool::WebSearch", "tool::CodexVerify"]);
-    const decision = await routeClaudeTask(message, process.cwd(), "test", "prompt");
-    expect(decision.statusQuery).toBe(true);
-    expect(decision.agent).toBe("jev-haiku");
-    expect(decision.route.model).toBe("claude-haiku-5-5");
-    expect(decision.route.effort).toBe("medium");
-    expect(decision.codexMode).toBeNull();
-    expect(infer).not.toHaveBeenCalled();
-  });
-
   it("keeps an explicit repair request on the normal route even when it mentions status", async () => {
     const infer = stubInference([]);
     const decision = await routeClaudeTask("지금 작업 상태 확인하고 파서 버그 고쳐줘", process.cwd(), "test", "prompt");
@@ -62,17 +49,6 @@ describe("Claude Code runner selection", () => {
     expect(decision.readOnly).toBe(false);
     expect(infer).toHaveBeenCalled();
   });
-  it("keeps a plain question on Haiku without an inference call or external tools", async () => {
-    const infer = stubInference(["tool::WebSearch", "tool::CodexVerify"]);
-    const decision = await routeClaudeTask("질문입니다. 이 파일의 목적이 뭐야?", process.cwd(), "test", "prompt");
-    expect(decision.agent).toBe("jev-haiku");
-    expect(decision.route.effort).toBe("medium");
-    expect(decision.route.source).toBe("shortcut");
-    expect(decision.route.tools).not.toContain("WebSearch");
-    expect(decision.codexMode).toBeNull();
-    expect(infer).not.toHaveBeenCalled();
-  });
-
   it("does not advertise tools unavailable to the selected agent", async () => {
     stubInference(["tool::Edit", "tool::TodoWrite", "tool::WebSearch"]);
     const decision = await routeClaudeTask("Read the parser code", process.cwd(), "test", "fork");
@@ -106,6 +82,25 @@ describe("Claude Code runner selection", () => {
     expect(infer.mock.calls[0]?.[1].body).not.toContain("tool::Codex");
   });
 
+  it("keeps a delegated implementation writable when the latest chat message is a status question", async () => {
+    stubInference([]);
+    const root = mkdtempSync(join(tmpdir(), "jev-route-"));
+    try {
+      const transcript = join(root, "session.jsonl");
+      writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "test", message: { content: "지금 작업 진행 상황" } }));
+      const decision = await routeClaudeTask('Implement the parser fix. The log said "no qa".', process.cwd(), "test", "fork", transcript);
+      expect(decision).toMatchObject({ readOnly: false, statusQuery: false, disableQa: false });
+      expect(decision.route.source).toBe("jev");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not pick Codex verification when the user turns QA off", async () => {
+    stubInference(["tool::CodexVerify"]);
+    const decision = await routeClaudeTask("no qa, check the regression in the parser", process.cwd(), "test", "prompt");
+    expect(decision.disableQa).toBe(true);
+    expect(decision.codexMode).toBeNull();
+  });
+
   it("keeps routing failures on Claude", async () => {
     stubInference([]).mockRejectedValueOnce(new Error("backend unavailable"));
 
@@ -126,6 +121,37 @@ describe("Claude Code runner selection", () => {
     stubInference([]);
     await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "fork");
     expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ source: "jev", failure: null });
+  });
+
+  it.each([
+    ["an error body", () => Response.json({ detail: "Credential was synthetic-short-value" }, { status: 402 }), "inference api HTTP 402"],
+    ["a task status", () => Response.json({ data: { status: 3, status_text: "Credential was synthetic-short-value" } }), "inference protocol"],
+    ["a transport error", () => { throw new Error("Credential was synthetic-short-value"); }, "inference network"],
+  ])("records only the provider, class and status, never text from %s", async (_name, reply, reason) => {
+    vi.mocked(record).mockClear();
+    stubInference([]).mockImplementationOnce(async () => reply());
+    await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "prompt");
+
+    expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ source: "fallback", reason });
+    expect(JSON.stringify(vi.mocked(record).mock.calls)).not.toContain("synthetic-short-value");
+  });
+
+  it("records every provider in the chain", async () => {
+    vi.mocked(record).mockClear();
+    stubInference([]).mockImplementation(async (url: string) =>
+      new Response("synthetic-short-value", { status: url.includes("inference.sh") ? 402 : 401 }));
+    vi.stubEnv("JEV_PROVIDER", "typesafe,inference");
+    vi.stubEnv("TYPESAFE_API_KEY", "test-key");
+    await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "prompt");
+
+    expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ reason: "typesafe api HTTP 401; inference api HTTP 402" });
+    expect(JSON.stringify(vi.mocked(record).mock.calls)).not.toContain("synthetic-short-value");
+  });
+
+  it("records no reason when routing worked", async () => {
+    stubInference([]);
+    await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "fork");
+    expect(vi.mocked(record).mock.calls.at(-1)?.[1]).toMatchObject({ source: "jev", reason: null });
   });
 
   it("surfaces plugin candidates on fallback routes", async () => {

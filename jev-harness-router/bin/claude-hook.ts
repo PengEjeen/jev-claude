@@ -1,4 +1,4 @@
-import { loadEnv } from "./util.ts";
+import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { fileURLToPath } from "node:url";
 
@@ -68,11 +68,16 @@ async function main() {
       "Pass the user's requirements, relevant files or diff scope, and any known test commands. Use only workspace data authorized for this task.",
       "Wait for Codex's result before running other workers on the same files. Verify changes and report the checks that actually ran.",
       "If Codex is unavailable or fails, inspect any partial work and continue in Claude within the user's permissions. Honor user restrictions on delegation and writes.",
-    ] : !readOnly && !djangoReview && process.env.JEV_CODEX_DISABLED !== "1" ? [
-      `After substantial Claude implementation, use ${codexCommand} verify via Bash for independent verification when it fits the task and the user permits it.`,
-      "Run from the target checkout and pass the original requirements, diff scope and known test commands on stdin using a quoted heredoc.",
+    ] : !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1" ? [
+      `QA GATE: after any code change, run ${codexCommand} verify via Bash from the target checkout, passing the original requirements, diff scope and test commands on stdin using a quoted heredoc.`,
+      'The task is done only when Codex ends with "VERDICT: PASS". On "VERDICT: FAIL", fix the findings and rerun it, at most twice; then report the findings still open.',
+      "If Codex cannot run or returns no verdict, say so. Do not claim that QA passed.",
+      "User restrictions take precedence over this gate.",
     ] : []),
-    ...(readOnly ? ["Answer directly using the conversation and local read-only tools when needed."] : [
+    ...(readOnly ? [
+      "This turn is read-only: do not modify files.",
+      "Answer directly using the conversation and local read-only tools when needed.",
+    ] : [
       "For work assigned to Claude, execute small tasks directly and delegate independent subtasks to the JEV agents when useful.",
       ...(pluginAgent ? [`If delegating this task in Claude, prefer the installed subagent ${pluginAgent} when available and permitted.`] : []),
       "Use jev-haiku for read-only exploration.",
@@ -107,4 +112,4 @@ async function main() {
 
 main().catch(error => {
   console.error("[JEV] Hook failed:", String(error));
-});
+}).finally(exitAfterFlush);
