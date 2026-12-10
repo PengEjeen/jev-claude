@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOG_DIR } from "../src/claude-telemetry.ts";
+import { logDir } from "../src/claude-telemetry.ts";
 
-const file = join(LOG_DIR, "events.jsonl");
+const file = join(logDir(), "events.jsonl");
 
 if (!existsSync(file)) {
   console.log("No routing events yet.");

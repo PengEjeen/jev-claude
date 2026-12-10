@@ -127,6 +127,22 @@ describe("S1: fallback routes", () => {
   });
 });
 
+describe("fallback status questions", () => {
+  it.each(["fork", "prompt"])("neither applies nor suggests a skill, although the words match (%s)", async (stage) => {
+    offline();
+    const decision = await routeClaudeTask("로그인 기능 테스트 작성하고 구현하는 거 다 끝났어?", project, "test", stage);
+    expect(decision.route.source).toBe("fallback");
+    expect(decision.route.skill).toBeNull();
+    expect(decision.fallbackPlugins?.skills).toEqual([]);
+  });
+
+  it("still suggests the skill for a request with the same words", async () => {
+    offline();
+    const decision = await routeClaudeTask(PROMPT, project, "test", "prompt");
+    expect(decision.fallbackPlugins?.skills).toContain(SKILL);
+  });
+});
+
 describe("S2: read-only turns", () => {
   const transcript = (content: string) => {
     const path = join(root, "session.jsonl");
@@ -216,6 +232,22 @@ describe("ranking-only terms", () => {
   });
 });
 
+describe("S5: the confidence a pick needs", () => {
+  /** Picks SKILL with the given confidence, as when look-alike options split the probability. */
+  const unsure = (confidence: number) => async (url: unknown, request: { body: string }) => {
+    const body = await (await stubRouter(SKILL)(url, request)).json() as { data: { output: { choices: Record<string, unknown> } } };
+    body.data.output.choices["skill::which"] = { choice: SKILL, confidence, probabilities: { [SKILL]: confidence, none: 1 - confidence } };
+    return Response.json(body);
+  };
+
+  it.each([[0.5, SKILL], [0.4, null]])("applies a pick at confidence %s as %s", async (confidence, skill) => {
+    useRouter(unsure(confidence));
+    const decision = await routeClaudeTask(PROMPT, project, "test", "prompt");
+    expect(decision.route.source).toBe("jev");
+    expect(decision.route.skill).toBe(skill);
+  });
+});
+
 describe("S4: skill telemetry", () => {
   it("records the candidate, the final skill and no drop reason", async () => {
     useRouter(stubRouter(SKILL));
@@ -246,7 +278,7 @@ describe("S4: skill telemetry", () => {
     runHook("bin/claude-fork.ts", {
       tool_input: { subagent_type: "jev-sonnet", prompt: PROMPT }, cwd: project, session_id: "test",
     });
-    const events = readFileSync(join(root, ".claude/jev-router/events.jsonl"), "utf8")
+    const events = readFileSync(join(config, "jev-router/events.jsonl"), "utf8")
       .trim().split("\n").map(line => JSON.parse(line));
     for (const event of ["route", "fork"]) {
       expect(events.find(row => row.event === event)).toMatchObject({ candidateSkill: SKILL, skill: SKILL, skillDropReason: null });

@@ -44,7 +44,7 @@ function hookContext(prompt: string): string {
   const output = execFileSync(join(root, "node_modules/.bin/tsx"), ["--import", pathToFileURL(offline).href, "bin/claude-hook.ts"], {
     cwd: root,
     input: JSON.stringify({ prompt, cwd: temp, session_id: "test" }),
-    env: { ...process.env, HOME: temp, JEV_PROVIDER: "typesafe", TYPESAFE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0" },
+    env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: temp, JEV_PROVIDER: "typesafe", TYPESAFE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0" },
     stdio: ["pipe", "pipe", "ignore"],
   }).toString();
   return JSON.parse(output).hookSpecificOutput.additionalContext;
@@ -79,7 +79,7 @@ done
     chmodSync(fake, 0o755);
     return spawnSync("bash", [join(root, "bin/codex-task.sh"), mode], {
       input: "check the diff",
-      env: { ...process.env, ...extra, JEV_CODEX_DISABLED: "0", FAKE_REPLY: reply, PATH: temp + delimiter + process.env.PATH },
+      env: { ...process.env, ...extra, CLAUDE_CONFIG_DIR: temp, JEV_CODEX_DISABLED: "0", FAKE_REPLY: reply, PATH: temp + delimiter + process.env.PATH },
     }).status;
   }
 

@@ -1,5 +1,6 @@
 import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
+import { checkoutOf, qaFailStreak } from "../src/claude-telemetry.ts";
 import { fileURLToPath } from "node:url";
 
 loadEnv();
@@ -22,13 +23,17 @@ async function main() {
 
   if (!prompt || prompt.startsWith("/")) return;
 
+  const cwd = input.cwd ?? process.cwd();
+
   const { route, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins, candidateSkill, readOnly, disableQa, djangoReview } = await routeClaudeTask(
     prompt,
-    input.cwd ?? process.cwd(),
+    cwd,
     input.session_id ?? "unknown",
     "prompt",
     typeof input.transcript_path === "string" ? input.transcript_path : undefined,
   );
+
+  const failStreak = readOnly ? 0 : qaFailStreak(checkoutOf(cwd), Date.now());
 
   const selfRouting = route.source === "fallback" && !readOnly && !codexMode;
   const catalogCommand = `'${fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url)).replaceAll("'", "'\\''")}' '${fileURLToPath(new URL("./catalog.ts", import.meta.url)).replaceAll("'", "'\\''")}'`;
@@ -73,6 +78,11 @@ async function main() {
       'The task is done only when Codex ends with "VERDICT: PASS". On "VERDICT: FAIL", fix the findings and rerun it, at most twice; then report the findings still open.',
       "If Codex cannot run or returns no verdict, say so. Do not claim that QA passed.",
       "User restrictions take precedence over this gate.",
+    ] : []),
+    ...(failStreak >= 3 ? [
+      `Codex QA here has failed ${failStreak} times in a row: stop retrying and report the open findings to the user.`,
+    ] : failStreak ? [
+      "The last Codex QA here failed. Send the fix to jev-sonnet (it will run on opus).",
     ] : []),
     ...(readOnly ? [
       "This turn is read-only: do not modify files.",

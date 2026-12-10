@@ -1,6 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The hooks escalate on repeated QA failures, so every verify run leaves its verdict in the
+# router's event log. Only the checkout and the verdict: never the task text.
+verdict_log=unverified
+temp_result=
+record_verdict() {
+    # In a subshell with errors ignored: logging must never change the exit code.
+    (
+        umask 077
+        directory=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jev-router
+        checkout=$(git rev-parse --show-toplevel || printf '%s' "$PWD")
+        mkdir -p -- "$directory"
+        python3 -I -c 'import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+print(json.dumps({"event": "qa_verdict", "checkout": sys.argv[1], "verdict": sys.argv[2],
+                  "timestamp": now.replace("+00:00", "Z")}))' "$checkout" "$verdict_log" >> "$directory/events.jsonl"
+    ) 2>/dev/null || true
+}
+on_exit() {
+    if [[ -n $temp_result ]]; then rm -f -- "$temp_result"; fi
+    record_verdict
+}
+if [[ "${1:-}" == verify ]]; then
+    trap on_exit EXIT
+fi
+
 if [[ "${JEV_CODEX_DISABLED:-0}" == 1 ]]; then
     printf '%s\n' 'JEV Codex routing is disabled.' >&2
     exit 1
@@ -40,7 +65,7 @@ fi
 result_file=${JEV_CODEX_RESULT_FILE:-}
 if [[ $1 == verify && -z $result_file ]]; then
     result_file=$(mktemp)
-    trap 'rm -f -- "$result_file"' EXIT
+    temp_result=$result_file
 fi
 result_args=()
 if [[ -n $result_file ]]; then
@@ -72,8 +97,8 @@ fi
 
 verdict=$(awk 'NF { sub(/[[:space:]]+$/, ""); line = $0 } END { print line }' "$result_file")
 case "$verdict" in
-    'VERDICT: PASS') exit 0 ;;
-    'VERDICT: FAIL') exit 3 ;;
+    'VERDICT: PASS') verdict_log=PASS; exit 0 ;;
+    'VERDICT: FAIL') verdict_log=FAIL; exit 3 ;;
     *)
         printf '%s\n' 'Codex did not end its reply with a verdict.' >&2
         exit 4

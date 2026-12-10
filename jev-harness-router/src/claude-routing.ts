@@ -1,10 +1,15 @@
 import { createRouter } from "./router.ts";
+import { DEFAULT_THRESHOLDS } from "./policy.ts";
 import type { RouteDecision } from "./types.ts";
 import { createClaudeCandidates } from "./claude-catalog.ts";
 import { record } from "./claude-telemetry.ts";
 import { PLUGIN_AGENT, PLUGIN_MCP } from "./claude-plugins.ts";
 import { agentTools } from "./claude-agent-tools.ts";
 import { claudeForkIntent, claudeIntent, hardBan, latestClaudeUserMessage, routerShortcut, userText } from "./claude-intent.ts";
+
+// Installed plugins bring many near-identical skills, which split the classifier's confidence
+// among them, so the 0.6 bar tuned on the example catalogue drops many right picks here.
+const SKILL_CONFIDENCE = 0.45;
 
 /** Built from our own labels and the status code only: anything a provider says may echo a credential. */
 function telemetryReason(route: Pick<RouteDecision, "failure" | "providerFailures">): string | null {
@@ -41,12 +46,14 @@ export async function routeClaudeTask(
       process.env.HARNESS_ROUTER_DEADLINE_MS || 7000
     ),
     rerank: false,
+    thresholds: { ...DEFAULT_THRESHOLDS, skillConfidence: SKILL_CONFIDENCE },
   });
 
-  // Without the router's judgment, only an unmistakable keyword match names a skill.
+  // Without the router's judgment, only an unmistakable keyword match names a skill. A status
+  // question uses the words of the work it asks about but needs no skill for it.
   const judge = async () => {
     const own = await router.route({ message: relevance });
-    return own.source === "fallback" ? { ...own, skill: own.skill ?? strongSkill } : own;
+    return own.source === "fallback" && !intent.statusQuery ? { ...own, skill: own.skill ?? strongSkill } : own;
   };
   // A bare QA toggle asks for nothing, so there is nothing to restrict.
   const toggle = skip === "qa-toggle";
@@ -92,7 +99,7 @@ export async function routeClaudeTask(
   const mcpServers = offered.filter(tool => tool.startsWith(PLUGIN_MCP)).map(tool => tool.slice(PLUGIN_MCP.length));
   const suggested = catalog.toolIds.filter(tool => matched.has(tool));
   const fallbackPlugins = route.source === "fallback" && !djangoSkill ? {
-    skills: allowed.has("Skill") ? catalog.skillIds.filter(skill => skill.includes(":") && matched.has(skill)).slice(0, 5) : [],
+    skills: allowed.has("Skill") && !intent.statusQuery ? catalog.skillIds.filter(skill => skill.includes(":") && matched.has(skill)).slice(0, 5) : [],
     agents: suggested.filter(tool => tool.startsWith(PLUGIN_AGENT)).slice(0, 4).map(tool => tool.slice(PLUGIN_AGENT.length)),
     mcpServers: suggested.filter(tool => tool.startsWith(PLUGIN_MCP)).slice(0, 4).map(tool => tool.slice(PLUGIN_MCP.length)),
     tools: suggested.filter(tool => tool.startsWith("mcp__plugin_")).slice(0, 4),

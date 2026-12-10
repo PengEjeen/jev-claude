@@ -1,11 +1,14 @@
 import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
-import { record } from "../src/claude-telemetry.ts";
+import { checkoutOf, qaFailStreak, record } from "../src/claude-telemetry.ts";
 import { agentTools, readOnlyAgent } from "../src/claude-agent-tools.ts";
-import { hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
+import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 
 loadEnv();
+
+/** After this many failed QA runs in a row, a stronger model is no longer the answer. */
+const STOP_AFTER = 3;
 
 function reply(output: Record<string, unknown>) {
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...output } }));
@@ -49,7 +52,8 @@ async function main() {
   const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
 
   // A ban on changes is enforced by the worker's tool list, not by asking it nicely.
-  const banned = hardBan(task) || hardBan(latestClaudeUserMessage(transcript, sessionId) ?? "");
+  const latestUser = latestClaudeUserMessage(transcript, sessionId);
+  const banned = hardBan(task) || hardBan(latestUser ?? "");
   const restricted = banned ? readOnlyAgent(cwd,
     previousAgent === "jev-haiku" ? ["jev-haiku", "jev-opus"] : ["jev-opus", "jev-haiku"]) : undefined;
   if (banned && !restricted) {
@@ -57,11 +61,46 @@ async function main() {
     return;
   }
 
+  const failStreak = qaFailStreak(checkoutOf(cwd), Date.now());
+
+  // For the paths that have no classifier verdict to go by. A routing block appended by an
+  // earlier hook is not part of the task, and its read-only note already counts as a ban.
+  const readsOnly = () => claudeForkIntent(task.split(ROUTING_MARKER)[0]!.trim(), cwd, latestUser).readOnly;
+
+  // What recent QA failures mean for a call that is about to write code.
+  const escalation = (selectedAgent: string, readOnly: boolean) => {
+    const applies = failStreak > 0 && selectedAgent === "jev-sonnet" && !readOnly && !banned;
+    const escalated = applies && failStreak < STOP_AFTER && !tool.model;
+    return {
+      escalated,
+      model: escalated ? { model: "opus" } : {},
+      context: applies && failStreak >= STOP_AFTER ? {
+        additionalContext: `[JEV] Codex QA has failed ${failStreak} times in a row in this checkout. Do not escalate or retry again: stop and report the open findings to the user.`,
+      } : {},
+    };
+  };
+
   // Preserve routed, resumed and explicitly model-pinned calls, apart from what a ban requires.
   if (tool.resume || tool.model || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER)) {
-    if (!restricted || restricted === previousAgent) return;
-    if (tool.resume) deny(`Changes are forbidden and a resumed ${previousAgent} keeps its write tools. Start a new ${restricted} agent.`);
-    else reply({ updatedInput: { ...tool, subagent_type: restricted } });
+    if (restricted && restricted !== previousAgent) {
+      if (tool.resume) deny(`Changes are forbidden and a resumed ${previousAgent} keeps its write tools. Start a new ${restricted} agent.`);
+      else reply({ updatedInput: { ...tool, subagent_type: restricted } });
+      return;
+    }
+    // A resumed agent is left entirely alone.
+    if (tool.resume || !failStreak || !claimFork(sessionId, input.tool_use_id)) return;
+    const { escalated, model, context } = escalation(previousAgent, readsOnly());
+    record("fork", {
+      sessionId,
+      toolUseId: input.tool_use_id,
+      previousAgent,
+      selectedAgent: previousAgent,
+      source: "preserved",
+      escalated,
+      qaFailStreak: failStreak,
+    });
+    const output = { ...(escalated ? { updatedInput: { ...tool, ...model } } : {}), ...context };
+    if (Object.keys(output).length) reply(output);
     return;
   }
 
@@ -75,8 +114,23 @@ async function main() {
     transcript,
   );
 
-  // Do not rewrite execution based on failed inference. A ban does not depend on it.
-  if (route.source === "fallback" && !restricted) return;
+  // Do not rewrite execution based on failed inference. A ban does not depend on it, and
+  // neither does escalation, which changes the model and nothing else.
+  if (route.source === "fallback" && !restricted) {
+    const { escalated, model, context } = escalation(previousAgent, readOnly || readsOnly());
+    record("fork", {
+      sessionId,
+      toolUseId: input.tool_use_id,
+      previousAgent,
+      selectedAgent: previousAgent,
+      source: route.source,
+      escalated,
+      qaFailStreak: failStreak,
+    });
+    const output = { ...(escalated ? { updatedInput: { ...tool, ...model } } : {}), ...context };
+    if (Object.keys(output).length) reply(output);
+    return;
+  }
 
   // Preserve explicit advisor and implementation roles.
   // Never expand the permissions of a read-only worker.
@@ -92,6 +146,7 @@ async function main() {
   const skill = allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
   const tools = candidateTools.filter(tool => allowed.has(tool));
   if (skill && !tools.includes("Skill")) tools.push("Skill");
+  const { escalated, model, context } = escalation(selectedAgent, readOnly);
 
   record("fork", {
     sessionId,
@@ -100,6 +155,8 @@ async function main() {
     recommendedAgent: agent,
     selectedAgent,
     source: route.source,
+    escalated,
+    qaFailStreak: failStreak,
     candidateSkill,
     skill,
     skillDropReason:
@@ -110,6 +167,7 @@ async function main() {
 
   const updatedInput = {
     ...tool,
+    ...model,
     subagent_type: selectedAgent,
     prompt: [
       task,
@@ -126,10 +184,10 @@ async function main() {
   };
 
   console.error(
-    `[JEV FORK] ${previousAgent} -> ${selectedAgent}`
+    `[JEV FORK] ${previousAgent} -> ${selectedAgent}${escalated ? " (opus after failed QA)" : ""}`
   );
 
-  reply({ updatedInput });
+  reply({ updatedInput, ...context });
 }
 
 main().catch(error => {

@@ -33,8 +33,17 @@ describe("read-only shortcut", () => {
     ["Please review the logs, but don't modify any files.", "question"],
     ["뭐해 계속 작업시켜 계속", "act"],
     ["뭐 하고 있어 남은 작업 마저 시켜", "act"],
+    ["Can you give me a status update on the parser tests?", "question"],
+    ["Could you please send me a quick progress update", "question"],
+    ["Can you update the status page?", "act"],
+    ["Can you give me a status update on the parser tests and then fix them?", "act"],
   ])("%s -> %s", (message, expected) => {
     expect(readOnly(message)).toBe(expected === "question");
+  });
+
+  it("treats a polite request for a status update as a status question", () => {
+    expect(claudeIntent("Can you give me a status update on the parser tests?", tmpdir()).statusQuery).toBe(true);
+    expect(claudeIntent("Can you update the status page?", tmpdir()).statusQuery).toBe(false);
   });
 });
 

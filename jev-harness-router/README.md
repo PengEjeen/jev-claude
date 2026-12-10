@@ -117,6 +117,12 @@ Claude Code environment to disable this integration.
 (default 900). Stopping Codex also stops the processes it started; this needs Linux and
 `python3`, and `bin/codex-tree.py` describes the limits.
 
+Each `verify` run appends its verdict and checkout path, never the task text, to
+`jev-router/events.jsonl` in Claude Code's configuration directory. After one or two
+failures in a checkout within 30 minutes, with no pass since, a `jev-sonnet` call that may
+write runs on Opus unless the caller named a model. After three, the hooks tell the lead
+to stop and report the open findings.
+
 Run `bash ../install.sh status` to check the installed agent definitions from this
 directory. Run `bash ../install.sh sync-agents` to refresh the managed definitions
 in Claude Code's configuration directory, then start a new Claude Code session.

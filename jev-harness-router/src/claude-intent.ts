@@ -52,8 +52,13 @@ const unquoted = (text: string) => text.replace(quoted, " ");
 const completionQuestion = /(?:고쳐졌|수정됐|해결됐|반영됐|완료됐|끝났|됐|되는지)(?:냐(?:고)?|어(?:요)?|나(?:요)?|는지|습니까|는데\s*어때)|(?:아직|벌써)\s*끝(?:났|났어|났냐)|\b(?:has\b.+\bbeen fixed|is\b.+\b(?:fixed|done|finished)|are (?:we|you) done)\b/i;
 const statusRequest = /(?:지금|현재|아까|방금)\s*(?:작업\s*)?(?:진행\s*)?상태|(?:진행\s*상황|진행률|남은\s*작업|상태\s*좀|상태\s*(?:어때|확인|보여|알려|보고))|(?:지금|아직)\s*(?:잘\s*)?(?:돌아가|실행\s*중)|언제\s*까지.{0,25}(?:할\s*거|걸려|끝|완료)|\b(?:status update|progress update|current status|how far along|eta)\b/i;
 
+// "Can you give me a status update on X?" asks to be told something. The whole sentence must be
+// that ask: "and then fix them" makes it a request, and "update the status page" never matches.
+const politeStatusRequest = /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?(?:give|send|share|provide|post)(?:\s+(?:me|us))?(?:\s+with)?\s+(?:(?:a|an|the|some)\s+)?(?:(?:quick|brief|short)\s+)?(?:status|progress)\s+update\b(?:\s+(?:on|about|for|regarding)\b(?:(?!\b(?:and|then|also|but)\b)[^,;:])*)?[.?!]*$/i;
+
 function isQuestion(sentence: string): boolean {
   const text = sentence.replace(explainRequest, match => /[a-z]/i.test(match) ? "" : "알려").replace(filler, "").trim();
+  if (politeStatusRequest.test(text)) return true;
   if (requestForm.test(text)) return false;
   const status = completionQuestion.test(text) || statusRequest.test(text);
   if (/\p{Script=Hangul}/u.test(text)) return status || koreanQuestion.test(text);

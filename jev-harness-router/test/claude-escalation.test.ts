@@ -1,0 +1,340 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ROUTING_MARKER } from "../src/claude-fork-claim.ts";
+import { checkoutOf, qaFailStreak, record } from "../src/claude-telemetry.ts";
+
+const repo = fileURLToPath(new URL("..", import.meta.url));
+const temp = realpathSync(mkdtempSync(join(tmpdir(), "jev-escalate-")));
+afterAll(() => rmSync(temp, { recursive: true, force: true }));
+
+let runs = 0;
+let config: string;
+let project: string;
+
+beforeEach(() => {
+  config = join(temp, `config-${++runs}`);
+  project = join(temp, `project-${runs}`);
+  mkdirSync(join(config, "agents"), { recursive: true });
+  mkdirSync(project, { recursive: true });
+  for (const name of ["jev-haiku", "jev-opus", "jev-sonnet"]) {
+    const tools = name === "jev-sonnet" ? "Read, Glob, Grep, Edit, Write, Bash, Skill" : "Read, Glob, Grep, Skill";
+    writeFileSync(join(config, "agents", `${name}.md`), `---\nname: ${name}\ntools: ${tools}\n---\n`);
+  }
+  vi.stubEnv("CLAUDE_CONFIG_DIR", config);
+});
+afterEach(() => vi.unstubAllEnvs());
+
+const NOW = Date.parse("2026-01-01T12:00:00.000Z");
+const MINUTE = 60_000;
+
+function verdict(value: string, minutesAgo = 1, checkout = project, now = NOW) {
+  return JSON.stringify({ event: "qa_verdict", checkout, verdict: value, timestamp: new Date(now - minutesAgo * MINUTE).toISOString() });
+}
+
+function writeEvents(lines: string[]) {
+  mkdirSync(join(config, "jev-router"), { recursive: true });
+  writeFileSync(join(config, "jev-router", "events.jsonl"), lines.map(line => line + "\n").join(""));
+}
+
+const events = () => readFileSync(join(config, "jev-router", "events.jsonl"), "utf8")
+  .trim().split("\n").map(line => JSON.parse(line));
+
+describe("telemetry location", () => {
+  it("follows CLAUDE_CONFIG_DIR", () => {
+    record("probe", { value: 1 });
+    expect(events()).toMatchObject([{ event: "probe", value: 1 }]);
+  });
+});
+
+describe("qaFailStreak", () => {
+  const streak = () => qaFailStreak(project, NOW);
+
+  it("is zero without a log", () => {
+    expect(streak()).toBe(0);
+  });
+
+  it("counts failures since the latest pass", () => {
+    writeEvents([verdict("FAIL", 9), verdict("FAIL", 8), verdict("PASS", 7), verdict("FAIL", 6), verdict("FAIL", 5)]);
+    expect(streak()).toBe(2);
+  });
+
+  it("ignores unverified runs, other checkouts, other events and bad lines", () => {
+    writeEvents([
+      verdict("FAIL", 6),
+      verdict("unverified", 5),
+      verdict("PASS", 4, "/elsewhere"),
+      verdict("FAIL", 3, "/elsewhere"),
+      "not json",
+      "null",
+      "[1]",
+      JSON.stringify({ event: "route", checkout: project, verdict: "PASS", timestamp: new Date(NOW).toISOString() }),
+      JSON.stringify({ event: "qa_verdict", checkout: project, verdict: "FAIL", timestamp: "yesterday" }),
+      verdict("FAIL", 2),
+    ]);
+    expect(streak()).toBe(2);
+  });
+
+  it("forgets failures older than 30 minutes", () => {
+    writeEvents([verdict("FAIL", 31), verdict("FAIL", 29)]);
+    expect(streak()).toBe(1);
+  });
+
+  it("keeps recent failures that many routing events have pushed far back", () => {
+    const filler = (minutesAgo: number) => JSON.stringify({
+      timestamp: new Date(NOW - minutesAgo * MINUTE).toISOString(), event: "route", padding: "x".repeat(1000),
+    });
+    writeEvents([
+      verdict("FAIL", 40),
+      ...Array.from({ length: 50 }, () => filler(35)),
+      verdict("FAIL", 20),
+      ...Array.from({ length: 300 }, () => filler(10)),
+      verdict("FAIL", 2),
+    ]);
+    expect(streak()).toBe(2);
+  });
+
+  it("stops at a pass that many routing events have pushed far back", () => {
+    const filler = JSON.stringify({ timestamp: new Date(NOW - 5 * MINUTE).toISOString(), event: "route", padding: "x".repeat(1000) });
+    writeEvents([verdict("FAIL", 9), verdict("PASS", 8), ...Array.from({ length: 300 }, () => filler), verdict("FAIL", 1)]);
+    expect(streak()).toBe(1);
+  });
+
+  it.each<[unknown]>([
+    [{ toString: null }],
+    [{ valueOf: null, toString: null }],
+    [123],
+    [["2026-01-01T12:00:00.000Z"]],
+    [null],
+  ])("never throws on a timestamp of %j", (timestamp) => {
+    writeEvents([
+      verdict("FAIL", 2),
+      JSON.stringify({ event: "qa_verdict", checkout: project, verdict: "FAIL", timestamp }),
+      JSON.stringify({ event: "route", timestamp }),
+      JSON.stringify({ event: "qa_verdict", checkout: { toString: null }, verdict: { toString: null }, timestamp }),
+      verdict("FAIL", 1),
+    ]);
+    expect(() => streak()).not.toThrow();
+    expect(streak()).toBe(2);
+  });
+});
+
+describe("checkoutOf", () => {
+  it("is the git toplevel inside a repository and the directory itself outside", () => {
+    expect(checkoutOf(project)).toBe(project);
+    execFileSync("git", ["init", "-q", project]);
+    mkdirSync(join(project, "a/b"), { recursive: true });
+    expect(checkoutOf(join(project, "a/b"))).toBe(project);
+  });
+});
+
+describe("codex-task.sh records the verdict", () => {
+  function run(reply: string, { mode = "verify", cwd = project, env = {} as Record<string, string> } = {}) {
+    const bin = join(temp, "fake-bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "codex"), `#!/usr/bin/env bash
+cat >/dev/null
+sleep "\${FAKE_SLEEP:-0}"
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == --output-last-message ]]; then printf '%s\\n' "$FAKE_REPLY" > "$2"; fi
+  shift
+done
+exit "\${FAKE_STATUS:-0}"
+`);
+    chmodSync(join(bin, "codex"), 0o755);
+    return spawnSync("bash", [join(repo, "bin/codex-task.sh"), mode], {
+      cwd,
+      input: "secret task text",
+      env: { ...process.env, CLAUDE_CONFIG_DIR: config, JEV_CODEX_DISABLED: "0", FAKE_REPLY: reply, PATH: bin + delimiter + process.env.PATH, ...env },
+    }).status;
+  }
+
+  it.each([
+    ["VERDICT: PASS", {}, 0, "PASS"],
+    ["VERDICT: FAIL", {}, 3, "FAIL"],
+    ["No idea.", {}, 4, "unverified"],
+    ["VERDICT: PASS", { FAKE_SLEEP: "5", JEV_CODEX_TIMEOUT: "1" }, 124, "unverified"],
+    ["VERDICT: FAIL", { FAKE_STATUS: "3" }, 1, "unverified"],
+  ] as const)("logs %j with %j", (reply, env, status, logged) => {
+    expect(run(reply, { env: { ...env } })).toBe(status);
+    const rows = events();
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0]).sort()).toEqual(["checkout", "event", "timestamp", "verdict"]);
+    expect(rows[0]).toMatchObject({ event: "qa_verdict", checkout: project, verdict: logged });
+    expect(Number.isNaN(Date.parse(rows[0].timestamp))).toBe(false);
+  });
+
+  it("logs the git toplevel, which the hooks then match", () => {
+    execFileSync("git", ["init", "-q", project]);
+    const nested = join(project, "src");
+    mkdirSync(nested);
+    expect(run("VERDICT: FAIL", { cwd: nested })).toBe(3);
+    expect(events()[0].checkout).toBe(project);
+    expect(qaFailStreak(checkoutOf(nested), Date.now())).toBe(1);
+  });
+
+  it("stays valid JSON for a path with quotes and backslashes", () => {
+    const odd = join(temp, `it's "quoted" \\ ${runs}`);
+    mkdirSync(odd);
+    expect(run("VERDICT: FAIL", { cwd: odd })).toBe(3);
+    expect(events()[0].checkout).toBe(odd);
+  });
+
+  it.each([
+    ["VERDICT: PASS", 0],
+    ["VERDICT: FAIL", 3],
+    ["No idea.", 4],
+  ])("keeps the exit code when logging fails: %j", (reply, status) => {
+    const file = join(temp, "not-a-directory");
+    writeFileSync(file, "");
+    expect(run(reply, { env: { CLAUDE_CONFIG_DIR: file } })).toBe(status);
+  });
+
+  it("keeps the exit code when neither CLAUDE_CONFIG_DIR nor HOME is set", () => {
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: "", HOME: undefined, JEV_CODEX_DISABLED: "1" };
+    expect(spawnSync("bash", [join(repo, "bin/codex-task.sh"), "verify"], { cwd: project, env }).status).toBe(1);
+  });
+
+  it("logs nothing in fix mode", () => {
+    expect(run("Fixed.", { mode: "fix" })).toBe(0);
+    expect(existsSync(join(config, "jev-router", "events.jsonl"))).toBe(false);
+  });
+});
+
+/** A router that cannot be reached, so the hooks take their fallback path. */
+const offline = join(temp, "offline.mjs");
+writeFileSync(offline, 'globalThis.fetch = async () => { throw new TypeError("fetch failed"); };\n');
+
+/** A router that answers like Inference.sh and opens every gate. */
+const online = join(temp, "online.mjs");
+writeFileSync(online, `globalThis.fetch = async (_url, request) => {
+  const { input } = JSON.parse(request.body);
+  const entries = (list, answer) => Object.fromEntries(list.map(item => [item.id, answer(item)]));
+  return Response.json({ data: { status: 10, output: {
+    choices: entries(input.choices, ({ options }) => {
+      const choice = options.at(-1).name;
+      return { choice, confidence: 1, probabilities: { [choice]: 1 } };
+    }),
+    scores: entries(input.scores, () => ({ score: 1, confidence: 1, probabilities: { 1: 1 } })),
+    nouls: entries(input.nouls, ({ id }) => ({ noul: id.startsWith("gate::") && id !== "gate::prose_suffices" ? 0.99 : 0 })),
+  } } });
+};
+`);
+
+function hook(script: string, input: object, preload: string) {
+  const result = spawnSync(join(repo, "node_modules/.bin/tsx"), ["--import", pathToFileURL(preload).href, script], {
+    cwd: repo,
+    input: JSON.stringify({ cwd: project, session_id: "test", ...input }),
+    env: { ...process.env, HOME: config, CLAUDE_CONFIG_DIR: config, MOCK: "0", JEV_PROVIDER: "inference", INFERENCE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0" },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  expect(result.status).toBe(0);
+  return result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput : null;
+}
+
+const sonnet = { subagent_type: "jev-sonnet", description: "fix parser", prompt: "Fix the failing parser test" };
+const marked = { ...sonnet, prompt: `${sonnet.prompt}\n${ROUTING_MARKER}` };
+const failures = (count: number) => writeEvents(Array.from({ length: count }, () => verdict("FAIL", 1, project, Date.now())));
+const fork = (toolInput: object, preload = offline) => hook("bin/claude-fork.ts", { tool_input: toolInput }, preload);
+const forkEvent = () => events().find(row => row.event === "fork");
+
+describe("fork hook escalation", () => {
+  it.each([1, 2])("moves jev-sonnet to opus on the routed path after %i failure(s)", (count) => {
+    failures(count);
+    const output = fork(sonnet, online);
+    expect(output.updatedInput).toMatchObject({ subagent_type: "jev-sonnet", description: "fix parser", model: "opus" });
+    expect(output.updatedInput.prompt).toContain(ROUTING_MARKER);
+    expect(forkEvent()).toMatchObject({ source: "jev", escalated: true, qaFailStreak: count });
+  }, 15_000);
+
+  it("escalates when routing fell back, changing nothing but the model", () => {
+    failures(1);
+    expect(fork(sonnet).updatedInput).toEqual({ ...sonnet, model: "opus" });
+    expect(forkEvent()).toMatchObject({ source: "fallback", escalated: true, qaFailStreak: 1 });
+  }, 15_000);
+
+  it("escalates a task that already carries the routing marker", () => {
+    failures(2);
+    expect(fork(marked).updatedInput).toEqual({ ...marked, model: "opus" });
+    expect(forkEvent()).toMatchObject({ escalated: true, qaFailStreak: 2 });
+  }, 15_000);
+
+  it("leaves the call alone without a failure", () => {
+    expect(fork(sonnet)).toBeNull();
+    expect(fork(marked)).toBeNull();
+    const output = fork(sonnet, online);
+    expect(output.updatedInput.model).toBeUndefined();
+    expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 0 });
+  }, 15_000);
+
+  it("keeps a model the caller chose", () => {
+    failures(1);
+    expect(fork({ ...sonnet, model: "haiku" }, online)).toBeNull();
+    expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 1 });
+  }, 15_000);
+
+  it("does not touch a resumed agent", () => {
+    failures(1);
+    expect(fork({ ...sonnet, resume: "abc" })).toBeNull();
+  }, 15_000);
+
+  it.each(["jev-haiku", "jev-opus"])("does not escalate %s", (agent) => {
+    failures(1);
+    expect(fork({ ...sonnet, subagent_type: agent }, online).updatedInput.model).toBeUndefined();
+  }, 15_000);
+
+  it.each([
+    ["banned", "Investigate the build. Do not edit any files."],
+    ["read-only", "What does the retry option do?"],
+  ])("does not escalate a %s task", (_name, prompt) => {
+    failures(1);
+    for (const input of [{ ...sonnet, prompt }, { ...sonnet, prompt: `${prompt}\n${ROUTING_MARKER}` }]) {
+      expect(fork(input)?.updatedInput?.model).toBeUndefined();
+    }
+  }, 15_000);
+
+  it("does not escalate a task that was routed as read-only", () => {
+    failures(1);
+    const prompt = `${marked.prompt}\nThis task is read-only: do not modify files, make other changes or delegate.`;
+    const output = fork({ ...sonnet, prompt });
+    expect(output.updatedInput.subagent_type).toBe("jev-opus");
+    expect(output.updatedInput.model).toBeUndefined();
+  }, 15_000);
+
+  it.each([
+    ["routed", sonnet, online],
+    ["fallback", sonnet, offline],
+    ["marker", marked, offline],
+  ])("stops escalating after three failures and tells the lead: %s", (_name, input, preload) => {
+    failures(3);
+    const output = fork(input, preload);
+    expect(output.updatedInput?.model).toBeUndefined();
+    expect(output.additionalContext).toMatch(/stop/i);
+    expect(output.additionalContext).toMatch(/open findings/i);
+    expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 3 });
+  }, 15_000);
+});
+
+describe("prompt hook after a failed QA run", () => {
+  const context = (prompt = "Implement a retry in the HTTP client"): string =>
+    hook("bin/claude-hook.ts", { prompt }, offline).additionalContext;
+
+  it("sends the fix to jev-sonnet on opus", () => {
+    failures(1);
+    expect(context()).toMatch(/last Codex QA .*failed.*jev-sonnet.*opus/i);
+  }, 15_000);
+
+  it("says to stop after three failures", () => {
+    failures(3);
+    expect(context()).toMatch(/Codex QA .*failed 3 times.*stop.*open findings/i);
+    expect(context()).not.toContain("run on opus");
+  }, 15_000);
+
+  it("says nothing without a failure", () => {
+    expect(context()).not.toMatch(/last Codex QA/i);
+  }, 15_000);
+});
