@@ -50,6 +50,9 @@ async function main() {
   const sessionId = input.session_id ?? "unknown";
   const cwd = input.cwd ?? process.cwd();
   const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
+  // Auto mode rejects a call whose input a hook changed after its review, so here the hook
+  // never returns updatedInput: it adds context, or denies and says what to send instead.
+  const auto = input.permission_mode === "auto";
 
   // A ban on changes is enforced by the worker's tool list, not by asking it nicely.
   const latestUser = latestClaudeUserMessage(transcript, sessionId);
@@ -58,6 +61,12 @@ async function main() {
     previousAgent === "jev-haiku" ? ["jev-haiku", "jev-opus"] : ["jev-opus", "jev-haiku"]) : undefined;
   if (banned && !restricted) {
     deny("Changes are forbidden and neither jev-opus nor jev-haiku is defined with read-only tools.");
+    return;
+  }
+
+  // A resume gets its own refusal below. The retry this asks for passes: it names `restricted`.
+  if (auto && restricted && restricted !== previousAgent && !tool.resume) {
+    deny(`Changes are forbidden and ${previousAgent} is not the read-only worker for this call. Repeat it with subagent_type: "${restricted}".`);
     return;
   }
 
@@ -73,11 +82,32 @@ async function main() {
     const escalated = applies && failStreak < STOP_AFTER && !tool.model;
     return {
       escalated,
-      model: escalated ? { model: "opus" } : {},
       context: applies && failStreak >= STOP_AFTER ? {
         additionalContext: `[JEV] Codex QA has failed ${failStreak} times in a row in this checkout. Do not escalate or retry again: stop and report the open findings to the user.`,
       } : {},
     };
+  };
+
+  // Asks for each task once per failure streak: a caller that repeats it without a model
+  // is let through unescalated rather than denied forever.
+  const asksForOpus = (escalated: boolean) =>
+    auto && escalated && claimFork(sessionId, `opus\0${failStreak}\0${task}`);
+
+  const escalationFields = (escalated: boolean, asked: boolean) => ({
+    escalated: escalated && !auto,
+    ...(auto ? { escalationRequested: asked } : {}),
+    qaFailStreak: failStreak,
+  });
+
+  const denyForOpus = () => deny(
+    `Codex QA has failed ${failStreak} time(s) in a row in this checkout, so this fix should run on a stronger model. Repeat the same Agent call with model: "opus" added.`
+  );
+
+  // The outcome for a call whose only possible change is the model.
+  const finish = (escalated: boolean, asked: boolean, context: Record<string, unknown>) => {
+    if (asked) return denyForOpus();
+    const output = { ...(escalated && !auto ? { updatedInput: { ...tool, model: "opus" } } : {}), ...context };
+    if (Object.keys(output).length) reply(output);
   };
 
   // Preserve routed, resumed and explicitly model-pinned calls, apart from what a ban requires.
@@ -89,18 +119,17 @@ async function main() {
     }
     // A resumed agent is left entirely alone.
     if (tool.resume || !failStreak || !claimFork(sessionId, input.tool_use_id)) return;
-    const { escalated, model, context } = escalation(previousAgent, readsOnly());
+    const { escalated, context } = escalation(previousAgent, readsOnly());
+    const asked = asksForOpus(escalated);
     record("fork", {
       sessionId,
       toolUseId: input.tool_use_id,
       previousAgent,
       selectedAgent: previousAgent,
       source: "preserved",
-      escalated,
-      qaFailStreak: failStreak,
+      ...escalationFields(escalated, asked),
     });
-    const output = { ...(escalated ? { updatedInput: { ...tool, ...model } } : {}), ...context };
-    if (Object.keys(output).length) reply(output);
+    finish(escalated, asked, context);
     return;
   }
 
@@ -117,24 +146,24 @@ async function main() {
   // Do not rewrite execution based on failed inference. A ban does not depend on it, and
   // neither does escalation, which changes the model and nothing else.
   if (route.source === "fallback" && !restricted) {
-    const { escalated, model, context } = escalation(previousAgent, readOnly || readsOnly());
+    const { escalated, context } = escalation(previousAgent, readOnly || readsOnly());
+    const asked = asksForOpus(escalated);
     record("fork", {
       sessionId,
       toolUseId: input.tool_use_id,
       previousAgent,
       selectedAgent: previousAgent,
       source: route.source,
-      escalated,
-      qaFailStreak: failStreak,
+      ...escalationFields(escalated, asked),
     });
-    const output = { ...(escalated ? { updatedInput: { ...tool, ...model } } : {}), ...context };
-    if (Object.keys(output).length) reply(output);
+    finish(escalated, asked, context);
     return;
   }
 
   // Preserve explicit advisor and implementation roles.
   // Never expand the permissions of a read-only worker.
-  const selectedAgent = restricted ?? (
+  // In auto mode the caller's agent is what runs; under a ban it is already `restricted`.
+  const selectedAgent = auto ? previousAgent : restricted ?? (
     statusQuery ? "jev-haiku" :
     previousAgent === "jev-opus" ? previousAgent :
     previousAgent === "jev-sonnet" ? previousAgent :
@@ -146,7 +175,8 @@ async function main() {
   const skill = allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
   const tools = candidateTools.filter(tool => allowed.has(tool));
   if (skill && !tools.includes("Skill")) tools.push("Skill");
-  const { escalated, model, context } = escalation(selectedAgent, readOnly);
+  const { escalated, context } = escalation(selectedAgent, readOnly);
+  const asked = asksForOpus(escalated);
 
   record("fork", {
     sessionId,
@@ -155,8 +185,7 @@ async function main() {
     recommendedAgent: agent,
     selectedAgent,
     source: route.source,
-    escalated,
-    qaFailStreak: failStreak,
+    ...escalationFields(escalated, asked),
     candidateSkill,
     skill,
     skillDropReason:
@@ -165,9 +194,25 @@ async function main() {
       !allowed.has("Skill") ? "agent-lacks-skill-tool" : "write-skill-on-read-only-worker",
   });
 
+  const notes = [
+    ...(readOnly ? ["This task is read-only: do not modify files, make other changes or delegate."] : []),
+    ...(disableQa ? ["Skip QA as requested by the user."] : []),
+  ];
+
+  if (auto) {
+    if (asked) return denyForOpus();
+    // This reaches the lead, not the worker, so it carries only what the lead can act on.
+    const additionalContext = [
+      ...(notes.length ? ["[JEV] Auto mode: the delegated prompt was left as written, without these routing notes.", ...notes] : []),
+      ...(context.additionalContext ? [context.additionalContext] : []),
+    ].join("\n");
+    if (additionalContext) reply({ additionalContext });
+    return;
+  }
+
   const updatedInput = {
     ...tool,
-    ...model,
+    ...(escalated ? { model: "opus" } : {}),
     subagent_type: selectedAgent,
     prompt: [
       task,
@@ -175,8 +220,7 @@ async function main() {
       ROUTING_MARKER,
       `Recommended tools: ${tools.join(", ") || "none"}`,
       `Recommended skill: ${skill ?? "none"}`,
-      ...(readOnly ? ["This task is read-only: do not modify files, make other changes or delegate."] : []),
-      ...(disableQa ? ["Skip QA as requested by the user."] : []),
+      ...notes,
       `Reasoning effort: ${route.effort}`,
       "Respect your assigned role and permissions.",
       "Use available relevant skills only.",

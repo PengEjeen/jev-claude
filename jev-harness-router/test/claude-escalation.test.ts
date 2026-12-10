@@ -78,6 +78,16 @@ describe("qaFailStreak", () => {
     expect(streak()).toBe(2);
   });
 
+  it.each<[unknown]>([[{}], [{ toString: null }], [123], [null], ["yesterday"], [undefined]])(
+    "does not let a pass without a valid timestamp reset the streak: %j", (timestamp) => {
+      writeEvents([
+        verdict("FAIL", 3),
+        JSON.stringify({ event: "qa_verdict", checkout: project, verdict: "PASS", timestamp }),
+        verdict("FAIL", 2),
+      ]);
+      expect(streak()).toBe(2);
+    });
+
   it("forgets failures older than 30 minutes", () => {
     writeEvents([verdict("FAIL", 31), verdict("FAIL", 29)]);
     expect(streak()).toBe(1);

@@ -152,5 +152,7 @@ export async function routeClaudeTask(
 
   return { route: { ...route, model, effort, skill, tools, mutability }, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,
     candidateTools: offered, candidateSkill, skillDropReason, ...intent, readOnly,
-    statusQuery: intent.statusQuery && readOnly };
+    // The classifier's mutability decides whether its turn is a status question. A fallback route
+    // is never read-only, yet it already treats a status question as one (no skill), so say so.
+    statusQuery: intent.statusQuery && (readOnly || route.source === "fallback") };
 }

@@ -167,6 +167,67 @@ function Read-Composer($composer) {
     throw 'The composer does not expose its draft through Windows accessibility.'
 }
 
+function Get-ComposerReadings($composer) {
+    # A rich-text composer can report paragraph breaks differently through its two patterns.
+    $pattern = $null
+    if ($composer.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        [string]$pattern.Current.Value
+    }
+    $pattern = $null
+    if ($composer.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+        [string]$pattern.DocumentRange.GetText(-1)
+    }
+}
+
+function ConvertTo-DraftLines([string]$text) {
+    # Ignores how breaks and spacing are represented (CRLF, paragraph separators, blank lines between
+    # paragraphs, non-breaking spaces), but keeps every line's words and where the lines are divided.
+    $lines = $text -split '\r\n|[\r\n\v\u0085  ]' |
+        ForEach-Object { ($_ -replace '[ \t ]+', ' ').Trim() } |
+        Where-Object { $_.Length }
+    return (@($lines) -join "`n")
+}
+
+function Test-DraftMatches([string]$draft, [string]$message) {
+    # Ordinal, because -ceq ignores some invisible characters.
+    return [string]::Equals((ConvertTo-DraftLines $draft), (ConvertTo-DraftLines $message), [StringComparison]::Ordinal)
+}
+
+function Test-InsertedDraft([string]$draft, [string]$message) {
+    # True when the draft is our paste apart from spacing and line breaks. Anything else, even one
+    # punctuation mark, may be the user's typing and must be left alone.
+    $pattern = '\s'
+    $expected = $message -replace $pattern, ''
+    return ($expected.Length -gt 0 -and [string]::Equals(($draft -replace $pattern, ''), $expected, [StringComparison]::Ordinal))
+}
+
+function Wait-ComposerDraft($composer, [string]$message) {
+    for ($attempt = 0; $attempt -lt 6; $attempt++) {
+        foreach ($draft in @(Get-ComposerReadings $composer)) {
+            if (Test-DraftMatches $draft $message) { return $true }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Send-ComposerKeys([string]$keys) {
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
+}
+
+# Only call after this job pasted $message into a composer that was empty.
+function Clear-InsertedDraft($window, $composer, [string]$message) {
+    try {
+        if (-not (Test-ComposerFocus $window $composer) -or
+            -not (Test-InsertedDraft (Read-Composer $composer) $message)) { return $false }
+        Send-ComposerKeys '^a'
+        if (-not (Test-ComposerFocus $window $composer)) { return $false }
+        Send-ComposerKeys '{BACKSPACE}'
+        Start-Sleep -Milliseconds 300
+        return (-not (Read-Composer $composer).Trim())
+    } catch { return $false }
+}
+
 function Test-ComposerContains($composer, $element) {
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     for ($level = 0; $null -ne $element -and $level -lt 8; $level++) {
@@ -508,6 +569,8 @@ function Send-PlanningJob($job) {
             try {
                 [System.Windows.Forms.Clipboard]::SetText($message)
                 if (-not (Test-ComposerFocus $window $composer)) { throw 'The ChatGPT composer lost focus before paste.' }
+                # Checked again here: attaching files takes seconds, and a failed paste may only clear our own text.
+                if ((Read-Composer $composer).Trim()) { throw 'The ChatGPT composer already contains a draft.' }
                 [System.Windows.Forms.SendKeys]::SendWait('^v')
                 Start-Sleep -Milliseconds 300
             } finally {
@@ -528,8 +591,10 @@ function Send-PlanningJob($job) {
 function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirmedByUser, $files, $previousTurns) {
     $fileCount = @($files).Count
     $names = @($files | ForEach-Object { $_.name })
-    $draft = (Read-Composer $composer) -replace "`r`n", "`n"
-    if ($draft.Trim() -cne (($message -replace "`r`n", "`n").Trim())) { throw 'The draft did not match the queued text. Check the ChatGPT window.' }
+    if (-not (Wait-ComposerDraft $composer $message)) {
+        if (Clear-InsertedDraft $window $composer $message) { throw 'The draft did not match the queued text, so the inserted draft was cleared.' }
+        throw 'The draft did not match the queued text. Check the ChatGPT window.'
+    }
     $active = Get-ActiveChat $window
     if (($active -and $active -cne $job.chat) -or (-not $active -and -not ($opened -or $confirmedByUser)) -or
         -not (Test-ComposerFocus $window $composer)) {

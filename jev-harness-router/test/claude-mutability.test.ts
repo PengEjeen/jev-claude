@@ -131,6 +131,15 @@ describe("the classifier decides whether a turn needs writes", () => {
       expect(decision.readOnly).toBe(false);
     });
 
+  it.each(["prompt", "fork"])("keeps a status question a status question on a %s fallback, without a skill", async (stage) => {
+    offline();
+    const decision = await route("Can you give me a status update on the parser tests?", stage);
+    expect(decision.route.source).toBe("fallback");
+    expect(decision).toMatchObject({ statusQuery: true, readOnly: false, candidateSkill: null });
+    expect(decision.route.skill).toBeNull();
+    expect(decision.fallbackPlugins?.skills ?? []).toEqual([]);
+  });
+
   it("offers Codex to the classifier even for a question", async () => {
     const infer = classifier({ mutability: "READ_ONLY", execution: 0.9, tools: ["CodexVerify"] });
     const decision = await route("Is the parser regression still there?? check it");

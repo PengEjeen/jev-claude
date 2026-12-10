@@ -101,10 +101,12 @@ export function qaFailStreak(checkout: string, now: number): number {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const { event, checkout: rowCheckout, verdict, timestamp } = row as Record<string, unknown>;
       const time = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+      // A row that cannot be placed in time is corrupt: it neither ends the scan nor counts.
+      if (Number.isNaN(time)) continue;
       if (now - time > STREAK_WINDOW) break;
       if (event !== "qa_verdict" || rowCheckout !== checkout) continue;
       if (verdict === "PASS") break;
-      if (verdict === "FAIL" && now - time <= STREAK_WINDOW) streak++;
+      if (verdict === "FAIL") streak++;
     }
   } catch {
     // An unreadable log, like a missing one, must not stop the hooks.
