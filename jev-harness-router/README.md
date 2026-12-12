@@ -127,6 +127,12 @@ Run `bash ../install.sh status` to check the installed agent definitions from th
 directory. Run `bash ../install.sh sync-agents` to refresh the managed definitions
 in Claude Code's configuration directory, then start a new Claude Code session.
 
+`../install.sh` also installs the Superpowers plugin for the user (set
+`JEV_SUPERPOWERS=0` to skip) and copies `rules/superpowers.md`, which maps Superpowers
+work to the JEV agents and keeps the Codex QA gate, to `rules/` in Claude Code's
+configuration directory. `sync-agents` refreshes that rule too. `uninstall` removes the
+rule if unchanged and leaves the plugin installed.
+
 ---
 
 ## Configuration

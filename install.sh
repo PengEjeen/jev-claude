@@ -53,6 +53,25 @@ case "$ACTION" in
 
         echo "[JEV] Running tests..."
         npm test
+
+        # Optional: set JEV_SUPERPOWERS=0 to skip. A failure does not stop the install.
+        if [[ "${JEV_SUPERPOWERS:-1}" != "0" ]]; then
+            plugin="superpowers@claude-plugins-official"
+            if ! command -v claude >/dev/null; then
+                echo "[JEV] Claude CLI not found; skipped $plugin"
+            elif claude plugin list --json 2>/dev/null | python3 -c '
+import json, sys
+sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p in json.load(sys.stdin)))
+' "$plugin" 2>/dev/null; then
+                echo "[JEV] Already installed: $plugin"
+            elif claude plugin install "$plugin" --scope user ||
+                { claude plugin marketplace add anthropics/claude-plugins-official &&
+                    claude plugin install "$plugin" --scope user; }; then
+                echo "[JEV] Installed: $plugin"
+            else
+                echo "[JEV] Could not install $plugin; install it from /plugin"
+            fi
+        fi
         ;;
 
     sync-agents|uninstall|status)
@@ -91,6 +110,9 @@ manifest_path = state_dir / "install.json"
 
 local_settings = root / ".claude/settings.local.json"
 
+rule_source = root / "rules/superpowers.md"
+rule_path = home / "rules/superpowers.md"
+
 agents = [
     "jev-haiku",
     "jev-sonnet",
@@ -122,6 +144,10 @@ def load_json(path):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+def render_rule():
+    codex_task = shlex.quote(str(root / "bin/codex-task.sh"))
+    return rule_source.read_bytes().replace(b"{{CODEX_TASK}}", codex_task.encode())
+
 def save_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
@@ -147,6 +173,7 @@ settings = {} if action == "sync-agents" else load_json(settings_path)
 manifest = load_json(manifest_path)
 owned = manifest.get("agents", {})
 original_owned = dict(owned)
+owned_rule = manifest.get("rule")
 
 managed_roots = {str(root)}
 
@@ -213,6 +240,9 @@ if action == "status":
         status = "MISSING" if not installed.is_file() else "OK" if digest(installed) == digest(source) else "OUTDATED OR CUSTOMIZED"
         print(f"{name}: {status}")
 
+    status = "MISSING" if not rule_path.is_file() else "OK" if rule_path.read_bytes() == render_rule() else "OUTDATED OR CUSTOMIZED"
+    print(f"superpowers rule: {status}")
+
     sys.exit(0)
 
 if action == "uninstall":
@@ -233,7 +263,15 @@ if action == "uninstall":
             else:
                 print(f"Preserved modified agent: {name}")
 
-    manifest_path.unlink(missing_ok=True)
+    if owned_rule and rule_path.is_file():
+        if digest(rule_path) == owned_rule:
+            rule_path.unlink()
+            print("Removed rule: superpowers")
+        else:
+            print("Preserved modified rule: superpowers")
+
+    if manifest_path.exists():
+        manifest_path.unlink()
 
     print("\nJEV global integration removed.")
     print("Repository, API keys and telemetry preserved.")
@@ -262,6 +300,17 @@ for name in agents:
                 f"Agent conflict: {dst}. No changes made."
             )
 
+if not rule_source.is_file():
+    raise SystemExit(f"Missing rule: {rule_source}")
+
+rule = render_rule()
+
+rule_current = rule_path.is_file() and rule_path.read_bytes() == rule
+
+# A symlink is never written through: it could point outside the config directory.
+if not rule_current and (rule_path.is_symlink() or rule_path.exists() and digest(rule_path) != owned_rule):
+    raise SystemExit(f"Rule conflict: {rule_path}. No changes made.")
+
 local = {} if action == "sync-agents" else load_json(local_settings)
 try:
     agents_dir.mkdir(parents=True, exist_ok=True)
@@ -280,13 +329,26 @@ try:
             shutil.copy2(src, temporary)
             temporary.replace(dst)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary.exists():
+                temporary.unlink()
         owned[name] = digest(dst)
         print(f"Installed agent: {name}")
 
-    if action == "sync-agents" and owned != original_owned:
+    if rule_current:
+        print("Current rule: superpowers")
+    else:
+        rule_path.parent.mkdir(parents=True, exist_ok=True)
+        rule_path.write_bytes(rule)
+        print("Installed rule: superpowers")
+    # An identical file is adopted, so that later updates can replace it.
+    rule_changed = owned_rule != digest(rule_path)
+    owned_rule = digest(rule_path)
+
+    if action == "sync-agents" and (owned != original_owned or rule_changed):
         manifest.setdefault("repository", str(root))
         manifest["agents"] = owned
+        if owned_rule:
+            manifest["rule"] = owned_rule
         save_json(manifest_path, manifest)
 except OSError as error:
     raise SystemExit(f"Cannot update Claude agent definitions in {agents_dir}: {error.strerror}") from error
@@ -337,6 +399,7 @@ save_json(manifest_path, {
     "repository": str(root),
     "provider": "inference",
     "agents": owned,
+    **({"rule": owned_rule} if owned_rule else {}),
 })
 
 print("\n=== JEV Global Installation Complete ===")
