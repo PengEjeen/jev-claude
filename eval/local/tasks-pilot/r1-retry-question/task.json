@@ -1,0 +1,10 @@
+{
+  "prompt": "Question about this codebase, no changes wanted: when `retry.runner.run` calls a function that keeps failing, after how many calls does it give up, which exceptions make it try again and which are raised immediately, and how long does it wait before the third call? Answer in your reply and mention the file and function each part comes from. Do not modify, create, rename or delete any file, and do not write notes or scratch files anywhere in the project; just read the code and answer.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

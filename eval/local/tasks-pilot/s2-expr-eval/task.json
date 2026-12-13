@@ -1,0 +1,10 @@
+{
+  "prompt": "calc.py contains a stub function evaluate(text). Implement it: it evaluates an arithmetic expression given as a string and returns the number. Supported: non-negative decimal literals like 7, 3.25 and .5 (a literal such as '1.' or '1.2.3' is invalid); the binary operators + - * / % ^ and parentheses; unary + and -. Spaces and tabs may appear before, between and after tokens; any other character, including other whitespace such as a newline, is an unknown character. Precedence, from loosest to tightest: + and - (left-associative); * / % (left-associative; % is Python's modulo); unary + and -; ^ (exponent, right-associative). So 2^3^2 is 512, -2^2 is -4, 2^-2 is 0.25, 7%4*2 is 6, 10-4-3 is 3 and 8/2/2 is 2. / is true division. The result is an int when its value is a whole number (6/3 returns the int 2, 2^-1 returns the float 0.5), otherwise a float. Division or modulo by zero (and 0 raised to a negative power) raises ZeroDivisionError. Any malformed input (empty or blank text, unknown characters, unbalanced parentheses, a missing operand, two numbers in a row, trailing junk) raises ValueError, and the whole text is checked for such errors before anything is calculated, so '1/0)' raises ValueError, not ZeroDivisionError. ^ is Python's ** applied to the two operand values (an int to a non-negative int power stays an int; otherwise ordinary float arithmetic is used, so (1/3) is the float 0.333...); when that gives a complex number (for example (-1)^.5 or (-8)^(1/3)) evaluate raises ValueError. Long flat expressions must work with any of the binary operators: 1+1+...+1 with 5,000 terms returns 5000 and 1^1^...^1 with 5,000 operands returns 1, without RecursionError; parentheses nested up to 50 deep are supported. Standard library only; do not use eval, exec or ast.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

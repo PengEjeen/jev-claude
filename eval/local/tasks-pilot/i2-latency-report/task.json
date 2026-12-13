@@ -1,0 +1,10 @@
+{
+  "prompt": "The latency report from this project shows wrong numbers for slow endpoints: a /search request that the access log records as taking 1.5s is reported as 5000 ms, and the p95 and max columns for that endpoint are off by the same kind of error. Endpoints whose requests are all logged in whole milliseconds or whole seconds look right, and the percentile numbers are right for the values they are given. Find the cause and fix it with a small change; the log format described in the README is the intended one. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

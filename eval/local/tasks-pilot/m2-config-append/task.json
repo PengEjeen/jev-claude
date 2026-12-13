@@ -1,0 +1,10 @@
+{
+  "prompt": "This small configuration library loads layered `key = value` texts with load(*layers). Add an append operator: a line `key += value` (spaces around += optional, e.g. `plugins+=a`) appends the value to a list stored at that key, in the same layer or across layers, applied in order. If the key currently holds a string, it becomes a list of that string followed by the new value; if it is absent, it becomes a one-element list; if it already holds a list, the value is added at the end; if it holds a nested section (e.g. after `a.b = 1`, a line `a += x`), raise ValueError. A later plain `key = value` replaces a list with that string. Dotted keys work as before (`db.hosts += h1`). An empty value is appended as ''. Only the first `=` of a line decides: `expr = a+=b` is still a plain assignment of 'a+=b'. A `+=` line with no key (`+= x`) or an empty dotted part (`a. += x`) raises ValueError, as such keys already do with `=`. Lists returned by load are the caller's to modify (a later load must not see changes). Input that contains no `+=` line at all must give exactly the result it gives today, including for unusual layerings. Everything that works today must keep working, including parse(text) returning (key, value) pairs for ordinary lines and the existing functions in nesting.py and merge.py. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

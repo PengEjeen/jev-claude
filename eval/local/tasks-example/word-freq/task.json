@@ -1,0 +1,10 @@
+{
+  "prompt": "This project has two modules, tokenizer.py and stats.py, both stubs. Implement tokenize(text) in tokenizer.py and top_words(text, n) in stats.py. tokenize applies its rule to the original characters of text, before any lowercasing: a word is a maximal run of ASCII letters and digits plus apostrophes; every other character, including non-ASCII letters such as the e-acute in Café, separates words and is dropped; words are returned lowercased, in order of appearance. top_words returns the n most frequent words as (word, count) tuples, highest count first, ties broken alphabetically; top_words must use tokenize. Examples: top_words('b a b', 1) returns [('b', 2)]; tokenize('Café au lait') returns ['caf', 'au', 'lait']; tokenize('K İ') returns ['k'] (the dotted capital I is non-ASCII, so it is a separator even though it lowercases to an i). Use only the standard library.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

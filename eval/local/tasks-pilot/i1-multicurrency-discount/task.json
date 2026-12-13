@@ -1,0 +1,10 @@
+{
+  "prompt": "Totals from orders.totals.order_total are wrong for orders that have a percentage discount (percent_off > 0) AND lines priced in more than one currency: the total comes out far too high, e.g. an order with 2 x 10.00 EUR and 1 x 5.00 USD, billed in USD with 10% off, should be 27.00 USD but is much larger. Orders with a discount where every line has the same currency look right, and so do multi-currency orders with no discount. Find the cause and fix it with a small change; do not change the documented behaviour in the README. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

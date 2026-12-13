@@ -1,0 +1,10 @@
+{
+  "prompt": "Entries in this ledger tool can now carry an optional category as a fourth CSV column: `2024-01-05,Coffee,-3.50,Food`. Add it end to end. entries.Entry gets a fourth field `category`, so the signature becomes Entry(date, description, cents, category=None): `category` is the fourth positional parameter and defaults to None, so Entry(date, description, cents) still works and still equals a parsed three-column line; parse_line accepts 3 or 4 comma-separated fields (any other count raises ValueError as before), strips the category, lower-cases it, and treats a blank fourth column like a missing one (None). In summary.by_category and report.render, `entries` is a list or tuple (behaviour for a one-shot iterator is unspecified) of Entry objects or entry-like objects that have date, description and cents attributes; an object without a `category` attribute counts as uncategorized. summary.by_category(entries) returns a dict {category: total cents}, counting entries without a category under the key 'uncategorized' (so an explicit category 'uncategorized' merges with them); an empty input gives {}. report.render keeps its current output, but when at least one entry has a category it appends, after the 'Balance:' line, a line 'By category:' followed by one line per category formatted '  <category>: <amount>' with amounts formatted like the others, categories in alphabetical order and 'uncategorized' (if present) always last. When no entry has a category the output is exactly what it is today. Existing behaviour must keep working. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

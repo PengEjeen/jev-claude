@@ -40,6 +40,7 @@
     "calibrate": "tsx bin/calibrate.ts",
     "eval": "tsx bin/eval.ts",
     "eval:intent": "tsx bin/intent-eval.ts",
+    "eval:agent": "tsx bin/eval-agent.ts",
     "bench": "tsx bin/bench.ts",
     "savings": "tsx bin/savings.ts",
     "example:agent-sdk": "tsx examples/agent-sdk.ts",

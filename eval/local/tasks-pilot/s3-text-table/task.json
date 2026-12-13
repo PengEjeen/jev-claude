@@ -1,0 +1,10 @@
+{
+  "prompt": "table.py has a simple format_table(headers, rows) that only works for the easy cases (it ignores the header width and crashes on an empty row list). Rewrite it as format_table(headers, rows, align='', max_col_width=None) returning one string. Layout: the header line, then a separator line, then one line per row, joined with '\\n'; nothing is added after the last line (so when the last row renders as an empty line, the string ends with '\\n'). Cells in a line are joined with ' | '. The separator is the column widths in '-' joined with '-+-' (for widths 3 and 2: '---' + '-+-' + '--'). A column is as wide as its longest cell, header included. Cells are shown with str(); None is shown as an empty string. If the text of a cell or header contains a newline ('\\n' or '\\r'), format_table raises ValueError (checked before any truncation). A row shorter than the headers is padded with empty cells; a longer row raises ValueError. Every line has its trailing whitespace removed with str.rstrip(), including whitespace that comes from the cell text itself. align is a string with one letter per column: 'l' left (default for columns it does not cover), 'r' right, 'c' centered (when the padding is odd the extra space goes on the right); other letters, or more letters than columns, raise ValueError. Headers use the alignment of their column. If max_col_width is given, any cell or header longer than it is cut to max_col_width - 3 characters followed by '...' (so it is exactly max_col_width long) before widths are computed; max_col_width below 3 raises ValueError. Empty headers raise ValueError. With no rows the result is just the header line and the separator. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

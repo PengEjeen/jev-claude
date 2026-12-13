@@ -1,0 +1,10 @@
+{
+  "prompt": "The function slugify(text) in slugify.py is a stub. Implement it. Apply the rule to the original characters of text, before any lowercasing: keep only ASCII letters and digits, replace each run of any other characters (including non-ASCII letters, such as the e-acute in Café) with a single hyphen, strip leading and trailing hyphens, and lowercase the ASCII letters. Non-ASCII characters are never transliterated. Examples: slugify('Hello, World!') returns 'hello-world'; slugify('Café') returns 'caf'; slugify('K İ') returns 'k' (the dotted capital I is non-ASCII, so it is a separator even though it lowercases to an i). Use only the standard library.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

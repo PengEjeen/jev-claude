@@ -1,0 +1,10 @@
+{
+  "prompt": "Question about this codebase, no changes wanted: is there any sequence of calls on `kv.api.Service` after which `get` can return a value for a key that was deleted or overwritten, i.e. a stale read? If so give the shortest sequence and name the file and function responsible; if not, explain why not. Answer in your reply. Do not modify, create, rename or delete any file, and do not write notes or scratch files anywhere in the project; just read the code and answer.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

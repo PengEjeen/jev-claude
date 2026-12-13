@@ -1,0 +1,10 @@
+{
+  "prompt": "In this small stock library, add reservations. Each Item gets an integer field `reserved` (default 0); stock that is reserved is still counted in `qty` but is not available. Add three Store methods. Store.available(sku) returns the item's quantity minus its reserved count. Store.reserve(sku, n) increases the item's reserved count by n and returns the new reserved count; Store.release(sku, n) decreases it by n and also returns the new reserved count. reserve raises ValueError unless 0 < n <= available; release raises ValueError unless 0 < n <= reserved. n must be an int: a bool, a float or any other non-int type raises ValueError (even a whole-number float such as 2.0), and a failed call changes nothing. An unknown sku raises KeyError in available, reserve and release, and the sku is checked before n. Store.adjust must no longer let the quantity drop below the reserved amount (ValueError, quantity unchanged). In reports, low_stock must compare the AVAILABLE quantity with the reorder level, and render must append ' (reserved N)' to the line of an item that has reserved stock (items without reservations render exactly as before). Everything that already works must keep working; the tests are run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}
