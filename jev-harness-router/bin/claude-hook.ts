@@ -38,6 +38,9 @@ async function main() {
   const selfRouting = route.source === "fallback" && !readOnly && !codexMode;
   const catalogCommand = `'${fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url)).replaceAll("'", "'\\''")}' '${fileURLToPath(new URL("./catalog.ts", import.meta.url)).replaceAll("'", "'\\''")}'`;
 
+  const hasQaGate = codexMode === "verify"
+    || (!codexMode && !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1");
+
   const context = [
     "[JEV ORCHESTRATION POLICY]",
     `Source: ${route.source}`,
@@ -55,7 +58,9 @@ async function main() {
       "SELF-ROUTING: you are the orchestrator. Classify the task yourself, then dispatch it directly:",
       "- Exploration, search or reading many files: Agent jev-haiku (parallel when independent).",
       "- Implementation, debugging, tests: Agent jev-sonnet. Give each worker disjoint files and a concrete verification command.",
-      "- Architecture decisions, hard failures, final review: Agent jev-opus.",
+      "- External research (libraries, APIs, products, prior art, anything not in this repo): Agent jev-researcher, before the plan is written.",
+      "- Architecture decisions, hard failures: Agent jev-opus.",
+      "- Review of a finished change: Agent jev-reviewer.",
       "- Prefer a matching ecc plugin skill or subagent from the candidates above when one fits the task.",
       `- Need more candidates? Run via Bash: ${catalogCommand} "<task description>" [limit]. It lists matching installed skills, subagents and MCP servers.`,
       "- Execute trivial tasks yourself. Report which agents you used and what each verified.",
@@ -73,7 +78,7 @@ async function main() {
       "Pass the user's requirements, relevant files or diff scope, and any known test commands. Use only workspace data authorized for this task.",
       "Wait for Codex's result before running other workers on the same files. Verify changes and report the checks that actually ran.",
       "If Codex is unavailable or fails, inspect any partial work and continue in Claude within the user's permissions. Honor user restrictions on delegation and writes.",
-    ] : !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1" ? [
+    ] : hasQaGate ? [
       `QA GATE: after any code change, run ${codexCommand} verify via Bash from the target checkout, passing the original requirements, diff scope and test commands on stdin using a quoted heredoc.`,
       'The task is done only when Codex ends with "VERDICT: PASS". On "VERDICT: FAIL", fix the findings and rerun it, at most twice; then report the findings still open.',
       "If Codex cannot run or returns no verdict, say so. Do not claim that QA passed.",
@@ -92,7 +97,11 @@ async function main() {
       ...(pluginAgent ? [`If delegating this task in Claude, prefer the installed subagent ${pluginAgent} when available and permitted.`] : []),
       "Use jev-haiku for read-only exploration.",
       "Use jev-sonnet for implementation and testing.",
-      "Use jev-opus for difficult architecture and review.",
+      "Use jev-researcher for external research before planning.",
+      "Use jev-opus for difficult architecture and root-cause analysis.",
+      ...(djangoReview ? [] : [
+        `Use jev-reviewer to review the change before ${hasQaGate ? "the QA gate" : "you report it done"}, unless the change is a trivial edit. Fix its "Must fix" findings first.`,
+      ]),
       "Invoke a recommended available Skill using its exact name, including the plugin namespace, when relevant.",
       "Run independent read-only workers in parallel.",
       "Avoid concurrent writes to the same files.",

@@ -92,3 +92,22 @@ describe("a hard ban takes the write tools away", () => {
     }
   });
 });
+
+describe("jev-reviewer under a ban on changes", () => {
+  const review = { subagent_type: "jev-reviewer", prompt: "Review the uncommitted changes." };
+  const agents = { "jev-reviewer": "tools: Read, Glob, Grep, Bash, Skill" };
+
+  it("is refused when the user banned changes, and points at jev-opus", () => {
+    const output = fork(review, { agents });
+    expect(output.permissionDecision).toBe("deny");
+    expect(output.permissionDecisionReason).toContain('subagent_type: "jev-opus"');
+  }, 15_000);
+
+  it("runs untouched when the user banned nothing", () => {
+    expect(fork(review, { agents, userSaid: "방금 변경 리뷰해줘" })).toBeNull();
+  }, 15_000);
+
+  it("is not refused because the lead told it not to edit", () => {
+    expect(fork({ ...review, prompt: "Review the diff. Do not edit any files." }, { agents, userSaid: "방금 변경 리뷰해줘" })).toBeNull();
+  }, 15_000);
+});

@@ -555,8 +555,8 @@ class ManifestTest(unittest.TestCase):
         self.assertIn(jev_arm.REMOTE_ROUTER_DIR + "/bin/claude-hook.ts", self.remotes)
         self.assertIn(jev_arm.REMOTE_ROUTER_DIR + "/src/catalog/default.ts", self.remotes)
 
-    def test_contains_three_agents_and_rule_in_config_dir(self):
-        for name in ("jev-haiku", "jev-sonnet", "jev-opus"):
+    def test_contains_all_agents_and_rule_in_config_dir(self):
+        for name in jev_arm.AGENT_NAMES:
             self.assertIn(jev_arm.REMOTE_CONFIG_DIR + "/agents/%s.md" % name, self.remotes)
         self.assertIn(jev_arm.REMOTE_CONFIG_DIR + "/rules/superpowers.md", self.remotes)
 
@@ -579,7 +579,8 @@ class ManifestTest(unittest.TestCase):
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", ".env",
                         "src/a.ts", "src/a.ts.before-x", "bin/b.ts", "bin/b.ts.bak", "src/node_modules/x/i.ts",
                         "test/t.ts", ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md",
-                        ".claude/agents/jev-opus.md", "rules/superpowers.md"):
+                        ".claude/agents/jev-opus.md", ".claude/agents/jev-researcher.md",
+                        ".claude/agents/jev-reviewer.md", "rules/superpowers.md"):
                 path = os.path.join(router, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 _write_json(path, {})
@@ -601,6 +602,7 @@ class ManifestTest(unittest.TestCase):
             router = os.path.join(root, "jev-harness-router")
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json",
                         ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md", ".claude/agents/jev-opus.md",
+                        ".claude/agents/jev-researcher.md", ".claude/agents/jev-reviewer.md",
                         "rules/superpowers.md") + kept + dropped:
                 path = os.path.join(router, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -628,6 +630,7 @@ class ManifestTest(unittest.TestCase):
             router = os.path.join(root, "jev-harness-router")
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json",
                         ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md", ".claude/agents/jev-opus.md",
+                        ".claude/agents/jev-researcher.md", ".claude/agents/jev-reviewer.md",
                         "rules/superpowers.md") + kept + tuple(dropped):
                 path = os.path.join(router, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)

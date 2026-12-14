@@ -1,6 +1,6 @@
 ---
 name: jev-opus
-description: High-reasoning advisor for architecture decisions, complex failures, and difficult code reviews.
+description: High-reasoning advisor for architecture decisions, complex failures, and reviews of plans and specs.
 model: opus
 tools: Read, Glob, Grep, Skill, WebFetch, WebSearch
 ---

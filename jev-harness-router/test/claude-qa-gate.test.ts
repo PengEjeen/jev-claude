@@ -40,11 +40,11 @@ describe("action requests are never treated as read-only questions", () => {
 const offline = join(temp, "offline.mjs");
 writeFileSync(offline, 'globalThis.fetch = async () => { throw new TypeError("fetch failed"); };\n');
 
-function hookContext(prompt: string): string {
+function hookContext(prompt: string, cwd = temp, env: Record<string, string> = {}): string {
   const output = execFileSync(join(root, "node_modules/.bin/tsx"), ["--import", pathToFileURL(offline).href, "bin/claude-hook.ts"], {
     cwd: root,
-    input: JSON.stringify({ prompt, cwd: temp, session_id: "test" }),
-    env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: temp, JEV_PROVIDER: "typesafe", TYPESAFE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0" },
+    input: JSON.stringify({ prompt, cwd, session_id: "test" }),
+    env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: temp, JEV_PROVIDER: "typesafe", TYPESAFE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0", ...env },
     stdio: ["pipe", "pipe", "ignore"],
   }).toString();
   return JSON.parse(output).hookSpecificOutput.additionalContext;
@@ -62,6 +62,44 @@ describe("prompt hook QA gate", () => {
     expect(context).toContain("skip QA");
     expect(context).not.toContain("QA GATE");
     expect(context).not.toContain("codex-task.sh' verify");
+  });
+
+  it("points a writable turn at the reviewer and the researcher", () => {
+    const context = hookContext("로그인 기능 추가해줘");
+    expect(context).toContain("Use jev-reviewer to review the change before the QA gate");
+    expect(context).toContain("Use jev-researcher for external research");
+    expect(context).toContain("QA GATE");
+  });
+
+  it("lists the researcher and the reviewer when the router is unavailable", () => {
+    const context = hookContext("로그인 기능 추가해줘");
+    expect(context).toContain("External research (libraries, APIs, products, prior art, anything not in this repo): Agent jev-researcher");
+    expect(context).toContain("Review of a finished change: Agent jev-reviewer.");
+  });
+
+  it("asks for a report on the change when QA is disabled by the environment", () => {
+    const context = hookContext("로그인 기능 추가해줘", temp, { JEV_CODEX_DISABLED: "1" });
+    expect(context).toContain("before you report it done");
+    expect(context).not.toContain("QA GATE");
+  });
+
+  it("keeps the reviewer line without naming a QA gate when QA is turned off", () => {
+    const context = hookContext("QA 꺼줘. 로그인 기능 추가해줘");
+    expect(context).toContain("Use jev-reviewer to review the change before you report it done");
+    expect(context).not.toContain("before the QA gate");
+    expect(context).not.toContain("QA GATE");
+  });
+
+  it("adds no reviewer line to a read-only question", () => {
+    const context = hookContext("Do not modify any files. 이 파일의 목적이 뭐야?");
+    expect(context).toContain("This turn is read-only");
+    expect(context).not.toContain("jev-reviewer");
+  });
+
+  it("gives a Django review turn no extra reviewer line", () => {
+    const dir = mkdtempSync(join(temp, "django-"));
+    writeFileSync(join(dir, "manage.py"), "");
+    expect(hookContext("이 뷰 리뷰해줘", dir)).not.toContain("Use jev-reviewer to review the change");
   });
 });
 

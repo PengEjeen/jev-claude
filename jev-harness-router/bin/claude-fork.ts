@@ -36,6 +36,15 @@ async function main() {
     tool.subagent_type ?? ""
   );
 
+  // jev-reviewer has a shell, so the tool list cannot enforce the user's ban on changes for it.
+  // Only what the user said counts: a lead that tells the reviewer not to edit is just repeating its role.
+  if (previousAgent === "jev-reviewer") {
+    const said = latestClaudeUserMessage(
+      typeof input.transcript_path === "string" ? input.transcript_path : undefined, input.session_id ?? "unknown");
+    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. Repeat the review with subagent_type: "jev-opus".');
+    return;
+  }
+
   // Never replace unrelated or specialized agents.
   if (![
     "jev-haiku",

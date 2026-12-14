@@ -133,6 +133,10 @@ work to the JEV agents and keeps the Codex QA gate, to `rules/` in Claude Code's
 configuration directory. `sync-agents` refreshes that rule too. `uninstall` removes the
 rule if unchanged and leaves the plugin installed.
 
+`jev-researcher` does external research (libraries, APIs, products, prior art) and returns
+sources, so the lead plans from them. `jev-reviewer` reviews a finished change and lists
+"Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; only its review skill is used. After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
+
 ---
 
 ## Configuration

@@ -54,9 +54,13 @@ case "$ACTION" in
         echo "[JEV] Running tests..."
         npm test
 
-        # Optional: set JEV_SUPERPOWERS=0 to skip. A failure does not stop the install.
-        if [[ "${JEV_SUPERPOWERS:-1}" != "0" ]]; then
-            plugin="superpowers@claude-plugins-official"
+        # Optional: set JEV_SUPERPOWERS=0 or JEV_PONYTAIL=0 to skip one. A failure does not stop the install.
+        for entry in \
+            "superpowers@claude-plugins-official|anthropics/claude-plugins-official|${JEV_SUPERPOWERS:-1}" \
+            "ponytail@ponytail|DietrichGebert/ponytail|${JEV_PONYTAIL:-1}"; do
+            IFS='|' read -r plugin marketplace enabled <<<"$entry"
+            [[ "$enabled" != "0" ]] || continue
+            installed_now=0
             if ! command -v claude >/dev/null; then
                 echo "[JEV] Claude CLI not found; skipped $plugin"
             elif claude plugin list --json 2>/dev/null | python3 -c '
@@ -65,13 +69,27 @@ sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p i
 ' "$plugin" 2>/dev/null; then
                 echo "[JEV] Already installed: $plugin"
             elif claude plugin install "$plugin" --scope user ||
-                { claude plugin marketplace add anthropics/claude-plugins-official &&
+                { claude plugin marketplace add "$marketplace" &&
                     claude plugin install "$plugin" --scope user; }; then
                 echo "[JEV] Installed: $plugin"
+                installed_now=1
             else
                 echo "[JEV] Could not install $plugin; install it from /plugin"
             fi
-        fi
+
+            # A fresh Ponytail install starts in `off` so it only runs when asked. An existing install
+            # is left alone, and so is any config the user already has.
+            if [[ "$plugin" == "ponytail@ponytail" && "$installed_now" == "1" ]]; then
+                ponytail_config="${XDG_CONFIG_HOME:-$HOME/.config}/ponytail/config.json"
+                if [[ ! -e "$ponytail_config" ]]; then
+                    if mkdir -p "$(dirname "$ponytail_config")" && printf '{"defaultMode": "off"}\n' > "$ponytail_config"; then
+                        echo "[JEV] Ponytail default mode set to off: $ponytail_config"
+                    else
+                        echo "[JEV] Could not write $ponytail_config; run /ponytail off to turn the mode off"
+                    fi
+                fi
+            fi
+        done
         ;;
 
     sync-agents|uninstall|status)
@@ -117,6 +135,8 @@ agents = [
     "jev-haiku",
     "jev-sonnet",
     "jev-opus",
+    "jev-researcher",
+    "jev-reviewer",
 ]
 
 # Recognize unchanged stock definitions from installs that did not record their hashes.
@@ -125,7 +145,10 @@ legacy_agents = {
         "6f7dc8e1da517d22affe83daa3648a46900969c9ff9544701c0223138a235618",
         "eb9b4c91bc2b0a9cd5c2b9ab3d803a83a4068674848af55f4674810671873af8",
     },
-    "jev-opus": {"98e93b812eb1bf721a75bb1a9b87f26641ee0644d59e0b91bc626ee46fbdf5ca"},
+    "jev-opus": {
+        "98e93b812eb1bf721a75bb1a9b87f26641ee0644d59e0b91bc626ee46fbdf5ca",
+        "319f0c1572a29bc26739fcd1918dd26dfe934f3e007c28871f5bf0bdaf1ceffd",
+    },
     "jev-sonnet": {"2148a514d6bd66dd41dab52c343acafe9a9bfcb2764fc224d48791550f1a421c"},
 }
 

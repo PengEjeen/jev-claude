@@ -9,6 +9,7 @@ Only the lead designs, plans and dispatches.
 - superpowers:brainstorming: new features or unclear requirements. Skip for questions, bug fixes and small changes.
 - superpowers:writing-plans: work that splits into two or more tasks.
 - superpowers:subagent-driven-development, superpowers:dispatching-parallel-agents: lead only.
+- Before brainstorming or writing a plan that depends on anything outside the repository (libraries, APIs, products, prior art, current facts), dispatch jev-researcher and plan from its sources.
 - Headless or unattended runs (no one to answer): skip brainstorming; state assumptions and continue.
 
 ## Agent mapping
@@ -16,9 +17,12 @@ When a skill names general-purpose or another agent, use these instead.
 
 | Work | Agent |
 |---|---|
-| Exploration, search | jev-haiku |
+| Exploration, search in the codebase | jev-haiku |
+| External research | jev-researcher |
 | Implementation, tests, debugging | jev-sonnet |
-| Design decisions, code review | jev-opus |
+| Design decisions, root-cause analysis | jev-opus |
+| Code review of a change | jev-reviewer (skill ponytail:ponytail-review); jev-opus when the user forbids changes |
+| Plan, spec and spec-compliance review | jev-opus |
 
 jev-* agents do not delegate further.
 
@@ -29,12 +33,14 @@ jev-* agents do not delegate further.
 - Skill to use:
   - implementation: superpowers:test-driven-development
   - bug: superpowers:systematic-debugging
+  - review: ponytail:ponytail-review
   - before reporting done: superpowers:verification-before-completion
+- Research: the questions, the decision they feed, and how recent the sources must be
 - Report back: commands run, their results, files changed
 
 ## Verification gate
-- A jev-opus review is an intermediate check, not the pass decision.
-- After code changes, run Codex QA last, from the target checkout. It reads the task on stdin:
+- After code changes, jev-reviewer reviews the diff first, unless the change is a trivial edit. Fix its "Must fix" findings. Its review is an intermediate check, not the pass decision.
+- Then run Codex QA last, from the target checkout. It reads the task on stdin:
 
       {{CODEX_TASK}} verify <<'EOF'
       <original requirements, diff scope, test commands>
