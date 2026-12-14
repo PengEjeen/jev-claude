@@ -21,7 +21,7 @@ When a skill names general-purpose or another agent, use these instead.
 | External research | jev-researcher |
 | Implementation, tests, debugging | jev-sonnet |
 | Design decisions, root-cause analysis | jev-opus |
-| Code review of a change | jev-reviewer (skill ponytail:ponytail-review); jev-opus when the user forbids changes |
+| Code review of a change | jev-reviewer (skill ponytail:ponytail-review); when the user forbids changes, jev-opus with the diff saved to a file by the lead |
 | Plan, spec and spec-compliance review | jev-opus |
 
 jev-* agents do not delegate further.
