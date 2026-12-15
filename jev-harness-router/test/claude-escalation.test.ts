@@ -88,8 +88,8 @@ describe("qaFailStreak", () => {
       expect(streak()).toBe(2);
     });
 
-  it("forgets failures older than 30 minutes", () => {
-    writeEvents([verdict("FAIL", 31), verdict("FAIL", 29)]);
+  it("forgets failures older than 2 hours", () => {
+    writeEvents([verdict("FAIL", 121), verdict("FAIL", 119)]);
     expect(streak()).toBe(1);
   });
 
@@ -98,8 +98,8 @@ describe("qaFailStreak", () => {
       timestamp: new Date(NOW - minutesAgo * MINUTE).toISOString(), event: "route", padding: "x".repeat(1000),
     });
     writeEvents([
-      verdict("FAIL", 40),
-      ...Array.from({ length: 50 }, () => filler(35)),
+      verdict("FAIL", 130),
+      ...Array.from({ length: 50 }, () => filler(125)),
       verdict("FAIL", 20),
       ...Array.from({ length: 300 }, () => filler(10)),
       verdict("FAIL", 2),

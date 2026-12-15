@@ -3,3 +3,4 @@ dist
 .env
 *.log
 dist
+.claude/settings.local.json.jev-backup-*

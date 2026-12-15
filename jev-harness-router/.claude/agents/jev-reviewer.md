@@ -17,3 +17,8 @@ Rules:
 - If the task or the user forbids changes, do not run tests: read only.
 - Do not delegate.
 - Return the report to the lead agent.
+
+Team (the lead dispatches; you cannot call or message the others) - jev-haiku: file search and simple investigation; jev-researcher: external research with sources; jev-opus: design, root cause, plan and spec review; jev-sonnet: edits code, runs tests.
+- If you need another agent's work, put a line `Needs: <agent> — <what and why>` in your Handoff section.
+- Earlier reports of this session are listed at the start of your task when the harness provides them: read the relevant ones first and build on them.
+- End every report with a `Handoff:` section of at most 5 bullets for the next agent: files touched or found (paths), decisions made, what is unverified, open questions.

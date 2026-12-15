@@ -8,7 +8,7 @@ import {
   type DefaultCatalogSpec,
 } from "./catalog/index.ts";
 import { heuristicRoute, isShortcut, shortcutRoute } from "./heuristic.ts";
-import { Jev, JevError, defaultDeadlineMs } from "./jev.ts";
+import { Jev, JevError, defaultDeadlineMs, type ProviderGate } from "./jev.ts";
 import {
   DEFAULT_THRESHOLDS,
   applyRerank,
@@ -53,6 +53,8 @@ export interface RouterOptions<C extends CatalogSpec = DefaultCatalogSpec> {
   readonly model?: string;
   /** Injected in tests so the router runs with no key and no network. */
   readonly fetch?: Fetch;
+  /** Providers that refused our credentials are skipped while the gate holds them. */
+  readonly gate?: ProviderGate;
 }
 
 function toCatalog<C extends CatalogSpec>(catalog: Catalog<C> | C | undefined): Catalog<C> {
@@ -72,6 +74,7 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
+      ...(options.gate ? { gate: options.gate } : {}),
     });
     this.cache = new Lru<PolicyResult<C>>(options.cacheSize ?? 256);
     this.thresholds = options.thresholds ?? DEFAULT_THRESHOLDS;
@@ -167,6 +170,7 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
             deadlineMs: Math.floor(remaining),
             ...(this.options.model ? { model: this.options.model } : {}),
             ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+            ...(this.options.gate ? { gate: this.options.gate } : {}),
           }).ask(state, buildRerankQuestions(names, catalog), signal);
           result = applyRerank(result, second.answers, names, thresholds, catalog);
           hops = 2;

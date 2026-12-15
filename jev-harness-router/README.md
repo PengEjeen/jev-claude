@@ -112,14 +112,14 @@ work is done only when `codex-task.sh verify` passes, with at most two fix-and-r
 rounds. Turning QA off ("no qa") removes the gate. Set `JEV_CODEX_DISABLED=1` in the
 Claude Code environment to disable this integration.
 
-`verify` exits 0 when Codex's reply ends with `VERDICT: PASS`, 3 on `VERDICT: FAIL` and
+`verify` asks Codex to print `TESTS: ran` or `TESTS: not run (<reason>)` just before the verdict, because the read-only sandbox may stop tests that write files; the lead pastes fresh test output into the task and reports when Codex did not run them. The task is passed on stdin with the delimiter `JEV_TASK_EOF`, and its text must not contain that line. `verify` exits 0 when Codex's reply ends with `VERDICT: PASS`, 3 on `VERDICT: FAIL` and
 4 when there is no verdict. Both modes exit 124 after `JEV_CODEX_TIMEOUT` seconds
 (default 900). Stopping Codex also stops the processes it started; this needs Linux and
 `python3`, and `bin/codex-tree.py` describes the limits.
 
 Each `verify` run appends its verdict and checkout path, never the task text, to
 `jev-router/events.jsonl` in Claude Code's configuration directory. After one or two
-failures in a checkout within 30 minutes, with no pass since, a `jev-sonnet` call that may
+failures in a checkout within 2 hours, with no pass since, a `jev-sonnet` call that may
 write runs on Opus unless the caller named a model. After three, the hooks tell the lead
 to stop and report the open findings.
 
@@ -135,9 +135,29 @@ rule if unchanged and leaves the plugin installed.
 
 `jev-researcher` does external research (libraries, APIs, products, prior art) and returns
 sources, so the lead plans from them. `jev-reviewer` reviews a finished change and lists
-"Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; only its review skill is used. After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
+"Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; it is used by `jev-reviewer` (the review skill) and preloaded into `jev-sonnet` (the coding rules). After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
+
+### Session handoff
+
+Subagents cannot message each other and three of them cannot write files, so a hook
+(`bin/claude-handoff.ts`, registered by `../install.sh`) shares their work. Each finished
+report of a `jev-*` agent is saved as `handoffs/<session id>/<agent id>.md` in the
+`jev-router` directory of Claude Code's configuration directory (mode 0600, at most
+200 KB each). When a `jev-*` agent starts, it is told who its teammates are and gets the
+paths of the session's earlier reports (newest 12, with their first line), to read as
+data. A report that ends with `Needs: <agent> — ...` asks the lead to dispatch that agent.
+Sessions untouched for 7 days are deleted. Report text stays on this machine: telemetry
+records only counts. `JEV_DISABLED=1` turns the hook off like the others, and `uninstall`
+removes the directory.
 
 ---
+
+### Known limits
+
+- Keyword fallback (used only while every router provider is failing) is a hint, not a classifier. Known misroutes: "but" does not split clauses ("Don't fix it yet but review the diff" goes to jev-sonnet); a mixed ask such as "구현하고 리뷰해줘" goes to read-only jev-opus by tier; a verb-less bug report ("The review page crashes on submit") goes to jev-reviewer. The lead classifies each task itself, so restore the router provider rather than extending the keywords.
+- A provider hold (HTTP 401/402/403, 10 minutes) stores system uptime but no boot id, so a reboot very soon after a hold can leave it in place until its wall-clock expiry.
+- A handoff report that itself ends in U+FFFD loses that character when stored.
+- The Codex QA gate is enforced by prompt text only, and Codex's read-only sandbox cannot run vitest, so the lead pastes fresh test output into the task.
 
 ## Configuration
 

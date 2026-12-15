@@ -34,7 +34,7 @@ fi
 case "${1:-}" in
     verify)
         sandbox=read-only
-        instructions='Independently verify this task against the stated requirements and current checkout. Inspect the relevant diff and run authorized checks where the sandbox permits. Report findings with file references, evidence and any checks that could not run. End your reply with a final line that is exactly `VERDICT: PASS` (the requirements are met) or exactly `VERDICT: FAIL` (anything is unmet or broken). Write nothing after that line.'
+        instructions='Independently verify this task against the stated requirements and current checkout. Inspect the relevant diff and run authorized checks where the sandbox permits. Report findings with file references, evidence and any checks that could not run. The sandbox is read-only, so say honestly whether you ran the tests: on the line just before the verdict print exactly `TESTS: ran` or `TESTS: not run (<reason>)`, and do not base a PASS on reading alone without saying so. End your reply with a final line that is exactly `VERDICT: PASS` (the requirements are met) or exactly `VERDICT: FAIL` (anything is unmet or broken). Write nothing after that line.'
         ;;
     fix)
         sandbox=workspace-write

@@ -149,7 +149,7 @@ legacy_agents = {
         "98e93b812eb1bf721a75bb1a9b87f26641ee0644d59e0b91bc626ee46fbdf5ca",
         "319f0c1572a29bc26739fcd1918dd26dfe934f3e007c28871f5bf0bdaf1ceffd",
     },
-    "jev-sonnet": {"2148a514d6bd66dd41dab52c343acafe9a9bfcb2764fc224d48791550f1a421c"},
+    "jev-sonnet": {"2148a514d6bd66dd41dab52c343acafe9a9bfcb2764fc224d48791550f1a421c", "89cdea2ea3491250d7ff0874d1c9c9e7eaab24b2ec341bf0b7def292dc9f607a"},
 }
 
 scripts = [
@@ -157,6 +157,9 @@ scripts = [
     ("PreToolUse", "Agent|Task", "claude-fork.ts"),
     ("PostToolUse", "Agent|Task", "claude-result.ts"),
     ("PostToolUseFailure", "Agent|Task", "claude-result.ts"),
+    ("PostToolUse", "SubagentHandback", "claude-handoff.ts"),
+    ("SubagentStop", None, "claude-handoff.ts"),
+    ("SubagentStart", "jev-.*", "claude-handoff.ts"),
 ]
 
 def load_json(path):
@@ -292,6 +295,9 @@ if action == "uninstall":
             print("Removed rule: superpowers")
         else:
             print("Preserved modified rule: superpowers")
+
+    # Saved subagent reports are session data, not telemetry.
+    shutil.rmtree(state_dir / "handoffs", ignore_errors=True)
 
     if manifest_path.exists():
         manifest_path.unlink()

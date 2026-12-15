@@ -67,7 +67,7 @@ describe("prompt hook QA gate", () => {
   it("points a writable turn at the reviewer and the researcher", () => {
     const context = hookContext("로그인 기능 추가해줘");
     expect(context).toContain("Use jev-reviewer to review the change before the QA gate");
-    expect(context).toContain("Use jev-researcher for external research");
+    expect(context).toContain("Agent jev-researcher");
     expect(context).toContain("QA GATE");
   });
 
@@ -136,5 +136,23 @@ done
 
   it("gives up after the configured timeout", () => {
     expect(run("VERDICT: PASS", "verify", { FAKE_SLEEP: "5", JEV_CODEX_TIMEOUT: "1" })).toBe(124);
+  });
+});
+
+describe("prompt hook policy text", () => {
+  it("keeps a question short: no QA gate, no self-routing", () => {
+    const context = hookContext("반갑다 너 이제 ponytail 제대로 쓰냐");
+    expect(context).toContain("read-only");
+    expect(context).not.toContain("QA GATE");
+    expect(context).not.toContain("SELF-ROUTING");
+    expect(context).not.toContain("Use jev-sonnet");
+  });
+
+  it("lists the agents once, points at no ecc, and names the heredoc delimiter", () => {
+    const context = hookContext("Implement a retry in the HTTP client");
+    expect(context.match(/jev-haiku/g)).toHaveLength(1);
+    expect(context).not.toMatch(/ecc/i);
+    expect(context).not.toContain("candidates above");
+    expect(context).toContain("JEV_TASK_EOF");
   });
 });

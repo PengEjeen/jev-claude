@@ -25,7 +25,7 @@ async function main() {
 
   const cwd = input.cwd ?? process.cwd();
 
-  const { route, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins, candidateSkill, readOnly, disableQa, djangoReview } = await routeClaudeTask(
+  const { route, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins, candidateSkill, readOnly, reason, disableQa, djangoReview } = await routeClaudeTask(
     prompt,
     cwd,
     input.session_id ?? "unknown",
@@ -54,32 +54,36 @@ async function main() {
     ] : []),
     `Tools: ${selfRouting ? "all available (lead decides)" : route.tools.join(", ") || "default"}`,
     ...(selfRouting ? [
-      `JEV routing is unavailable on every configured provider${route.failure ? ` (${route.failure})` : ""}. The keyword fallback in this policy is only a hint.`,
+      `JEV routing is unavailable on every configured provider${reason ? ` (${reason})` : ""}. The keyword fallback in this policy is only a hint.`,
+    ] : reason ? [
+      `JEV routing fell back (${reason}).`,
+    ] : []),
+    ...(selfRouting ? [
       "SELF-ROUTING: you are the orchestrator. Classify the task yourself, then dispatch it directly:",
       "- Exploration, search or reading many files: Agent jev-haiku (parallel when independent).",
       "- Implementation, debugging, tests: Agent jev-sonnet. Give each worker disjoint files and a concrete verification command.",
       "- External research (libraries, APIs, products, prior art, anything not in this repo): Agent jev-researcher, before the plan is written.",
       "- Architecture decisions, hard failures: Agent jev-opus.",
       "- Review of a finished change: Agent jev-reviewer.",
-      "- Prefer a matching ecc plugin skill or subagent from the candidates above when one fits the task.",
+      ...(fallbackPlugins?.skills.length || fallbackPlugins?.agents.length ? ["- Prefer a candidate skill or subagent listed below when one fits the task."] : []),
       `- Need more candidates? Run via Bash: ${catalogCommand} "<task description>" [limit]. It lists matching installed skills, subagents and MCP servers.`,
       "- Execute trivial tasks yourself. Report which agents you used and what each verified.",
     ] : []),
     ...(disableQa ? ["Honor the latest user instruction to skip QA. Do not recommend, invoke or delegate QA."] : []),
     ...(mcpServers.length ? [`MCP servers: ${mcpServers.join(", ")}. Use Claude's ToolSearch to find their live tools when available.`] : []),
-    ...(fallbackPlugins?.skills.length ? [`JEV did not complete selection. Consider these installed plugin skills if relevant: ${fallbackPlugins.skills.join(", ")}.`] : []),
-    ...(fallbackPlugins?.agents.length ? [`Installed plugin subagents to consider if needed: ${fallbackPlugins.agents.join(", ")}.`] : []),
-    ...(fallbackPlugins?.mcpServers.length ? [`Installed MCP servers to look up through ToolSearch if relevant: ${fallbackPlugins.mcpServers.join(", ")}.`] : []),
-    ...(fallbackPlugins?.tools.length ? [`Previously observed MCP tools in this project: ${fallbackPlugins.tools.join(", ")}. Check availability before using them.`] : []),
+    ...(!readOnly && fallbackPlugins?.skills.length ? [`JEV did not complete selection. Consider these installed plugin skills if relevant: ${fallbackPlugins.skills.join(", ")}.`] : []),
+    ...(!readOnly && fallbackPlugins?.agents.length ? [`Installed plugin subagents to consider if needed: ${fallbackPlugins.agents.join(", ")}.`] : []),
+    ...(!readOnly && fallbackPlugins?.mcpServers.length ? [`Installed MCP servers to look up through ToolSearch if relevant: ${fallbackPlugins.mcpServers.join(", ")}.`] : []),
+    ...(!readOnly && fallbackPlugins?.tools.length ? [`Previously observed MCP tools in this project: ${fallbackPlugins.tools.join(", ")}. Check availability before using them.`] : []),
     "",
     "Act as the lead agent.",
     ...(codexMode ? [
-      `Run ${codexCommand} ${codexMode} once via Bash from the target checkout, passing the task on stdin using a quoted heredoc.`,
+      `Run ${codexCommand} ${codexMode} once via Bash from the target checkout, passing the task on stdin through a quoted heredoc with the delimiter JEV_TASK_EOF (<<'JEV_TASK_EOF').`,
       "Pass the user's requirements, relevant files or diff scope, and any known test commands. Use only workspace data authorized for this task.",
       "Wait for Codex's result before running other workers on the same files. Verify changes and report the checks that actually ran.",
       "If Codex is unavailable or fails, inspect any partial work and continue in Claude within the user's permissions. Honor user restrictions on delegation and writes.",
     ] : hasQaGate ? [
-      `QA GATE: after any code change, run ${codexCommand} verify via Bash from the target checkout, passing the original requirements, diff scope and test commands on stdin using a quoted heredoc.`,
+      `QA GATE: after any code change, run ${codexCommand} verify via Bash from the target checkout, passing the original requirements, diff scope and test commands on stdin through a quoted heredoc with the delimiter JEV_TASK_EOF (<<'JEV_TASK_EOF').`,
       'The task is done only when Codex ends with "VERDICT: PASS". On "VERDICT: FAIL", fix the findings and rerun it, at most twice; then report the findings still open.',
       "If Codex cannot run or returns no verdict, say so. Do not claim that QA passed.",
       "User restrictions take precedence over this gate.",
@@ -95,10 +99,12 @@ async function main() {
     ] : [
       "For work assigned to Claude, execute small tasks directly and delegate independent subtasks to the JEV agents when useful.",
       ...(pluginAgent ? [`If delegating this task in Claude, prefer the installed subagent ${pluginAgent} when available and permitted.`] : []),
-      "Use jev-haiku for read-only exploration.",
-      "Use jev-sonnet for implementation and testing.",
-      "Use jev-researcher for external research before planning.",
-      "Use jev-opus for difficult architecture and root-cause analysis.",
+      ...(selfRouting ? [] : [
+        "Use jev-haiku for read-only exploration.",
+        "Use jev-sonnet for implementation and testing.",
+        "Use jev-researcher for external research before planning.",
+        "Use jev-opus for difficult architecture and root-cause analysis.",
+      ]),
       ...(djangoReview ? [] : [
         `Use jev-reviewer to review the change before ${hasQaGate ? "the QA gate" : "you report it done"}, unless the change is a trivial edit. Fix its "Must fix" findings first.`,
       ]),

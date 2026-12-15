@@ -14,7 +14,7 @@ const qaOn = /\bqa\b\s*(?:는|를|도)?\s*(?:켜|실행해|다시\s*해|on\b)|\b
 // Asking to be told something is worded as a request but is a question.
 const explainRequest = /(?:알려|설명(?:해)?|말해|가르쳐)\s*(?:줘|줄래|줄\s*수\s*있어|주세요|달라)|\b(?:(?:can|could|would|will) you (?:please )?|please )(?=explain\b|tell me\b|describe\b|clarify\b)/gi;
 // A false match here only costs a router call.
-const requestForm = /줘|줄래|줄\s*수|주라|주세요|주시|주겠|부탁|해라|하라|하세요|해\s*봐|하자|해\s*(?=[.!,~]|$)|고쳐(?![졌져지진])|(?:바꿔|만들어|지워|넣어)(?![졌져지진])|[할칠]\s*수\s*있(?:어|나|니|을까|겠)|시[켜키]|\b(?:can|could|would|will) you\b|\bplease\b|\blet'?s\b|\b(?:need|want) you to\b|\bhow about\b|\bwhy (?:don't|not)\b/i;
+const requestForm = /줘|줄래|줄\s*수|주라|주세요|주시|주겠|부탁|해라|하라|하세요|해\s*봐|하자|해\s*(?=[.!,~]|$)|고쳐(?![졌져지진])|(?:바꿔|만들어|지워|넣어)(?![졌져지진])|[할칠]\s*수\s*있(?:어|나|니|을까|겠)|시[켜키]|(?:하는|하면|해\s*보는)\s*(?:게|건|거)?\s*어때|\b(?:can|could|would|will) you\b|\bplease\b|\blet'?s\b|\b(?:need|want) you to\b|\bhow about\b|\bwhy (?:don't|not)\b/i;
 // Korean asks at the end of a sentence. A question word elsewhere ("뭐해 계속 작업시켜") shows nothing.
 const koreanQuestion = /(?:[?？]|뭐야|뭐지|뭐임|뭔데|뭐냐|뭔가요|어때|어때요|까|까요|나요|가요|냐|냐고|알려|설명)[.~\s]*$|^질문(?:입니다)?[.]?$/;
 const englishQuestion = /^(?:what|why|how|which|where|when|who|is|are|am|was|were|do|does|did|has|have|had|can|could|would|will|should|shall|may|might|any)\b.*\?$/i;
@@ -146,9 +146,9 @@ export function userText(text: string): string {
 }
 
 /**
- * What can be read off the text alone. `readOnly` is a regex guess that no longer restricts a
- * turn: routing takes `hardBan` and the classifier. It still gates `djangoReview` and is the
- * baseline in `npm run eval:intent`.
+ * What can be read off the text alone. `readOnly` is a regex guess: the classifier decides a
+ * turn's mutability, but under the keyword fallback `readOnly` restricts a plain question. It
+ * also gates `djangoReview` and is the baseline in `npm run eval:intent`.
  */
 export function claudeIntent(message: string, cwd: string, latestUser = message) {
   const typed = userText(latestUser);

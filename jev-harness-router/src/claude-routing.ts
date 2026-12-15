@@ -5,13 +5,50 @@ import { createClaudeCandidates } from "./claude-catalog.ts";
 import { record } from "./claude-telemetry.ts";
 import { PLUGIN_AGENT, PLUGIN_MCP } from "./claude-plugins.ts";
 import { agentTools } from "./claude-agent-tools.ts";
+import { providerGate } from "./provider-block.ts";
 import { claudeForkIntent, claudeIntent, hardBan, latestClaudeUserMessage, routerShortcut, userText } from "./claude-intent.ts";
 
 // Installed plugins bring many near-identical skills, which split the classifier's confidence
 // among them, so the 0.6 bar tuned on the example catalogue drops many right picks here.
 const SKILL_CONFIDENCE = 0.45;
 
+// A keyword guess at a specialist, used only where the router gave no judgment of its own.
+// Mixed asks ("implement and review") stay with the tier-derived agent.
+const REVIEW_ASK = /\breview\w*|리뷰|검토|검증/i;
+const RESEARCH_ASK = /\bresearch\b|look up|compare\b.*\blibrar|latest version|조사|리서치|찾아봐|최신|선행\s*사례/i;
+const WORK_ASK = /\b(?:implement\w*|fix\w*|add|refactor\w*|build|write|update|change\s+(?:the|a|an|this|that|these|those|it|its)|make|remove|delete|rename|create|upgrade|migrate|debug|apply|address|resolve|incorporate)\b|구현|수정|고쳐|고치|추가|만들|리팩터|넣어|바꿔|지워|변경|삭제|업데이트|업그레이드|작성|반영|적용|처리해|대응해|손봐|올려/i;
+// A Korean connective stays on the clause before it: "리뷰 말고" negates that clause.
+const CLAUSE_BREAK = /[.,;!?\n]|\s(?:and|then)\s|(?<=하고|그리고|말고)/i;
+const NEGATED = /^(?:don['’]?t|do not|never|not yet)\b|하지\s*마|말고|[는은]\s*내가|나중에|\blater\b/i;
+
 /** Built from our own labels and the status code only: anything a provider says may echo a credential. */
+// "implement and review" asks for both, which the tier decides.
+const MIXED_ASK = /(?:\band\b|\bthen\b|하고|한\s*뒤|후에?)\s*\S*\s*(?:review|리뷰|검토|검증)/i;
+
+/**
+ * What one clause asks for. In English the first work, review or research word wins, so "Review
+ * the parser fix" is a review and "Let's fix the review page" is work; a Korean clause is work
+ * when it has a work word anywhere ("입력 검증 로직 넣어줘"). A negated or deferred clause asks for nothing.
+ */
+function clauseAsk(clause: string, banned: boolean): "review" | "research" | "work" | undefined {
+  const text = clause.trim().replace(/^(?:(?:please|can you|could you|just)\s+)+/i, "");
+  if (!text || NEGATED.test(text)) return undefined;
+  const hangul = /\p{Script=Hangul}/u.test(text);
+  // Under a ban nothing may be changed, so a work verb there only names what to look at.
+  if (!banned && hangul && WORK_ASK.test(text)) return "work";
+  const kinds = [["review", REVIEW_ASK], ["research", RESEARCH_ASK], ["work", banned ? /(?!)/ : WORK_ASK]] as const; // (?!) never matches
+  const hits = kinds.flatMap(([kind, pattern]) =>
+    [...text.matchAll(new RegExp(pattern.source, "gi"))].map(match => ({ kind, at: match.index })));
+  hits.sort((a, b) => a.at - b.at);
+  return (hangul ? hits.at(-1) : hits[0])?.kind;
+}
+
+/** Any work clause makes the prompt work; otherwise the first review or research clause names it. */
+function governingAsk(typed: string, banned: boolean): "review" | "research" | "work" | undefined {
+  const asks = typed.split(CLAUSE_BREAK).map(clause => clauseAsk(clause, banned));
+  return asks.includes("work") ? "work" : asks.find(Boolean);
+}
+
 function telemetryReason(route: Pick<RouteDecision, "failure" | "providerFailures">): string | null {
   if (!route.failure) return null;
   const providers = route.providerFailures?.map(({ provider, failure, status }) =>
@@ -46,6 +83,7 @@ export async function routeClaudeTask(
       process.env.HARNESS_ROUTER_DEADLINE_MS || 7000
     ),
     rerank: false,
+    gate: providerGate,
     thresholds: { ...DEFAULT_THRESHOLDS, skillConfidence: SKILL_CONFIDENCE },
   });
 
@@ -77,7 +115,8 @@ export async function routeClaudeTask(
       why: own.failure ? [...own.why, ...shortcut.why] : shortcut.why };
   }
   const mutability = banned ? "READ_ONLY" as const : route.mutability;
-  const readOnly = mutability === "READ_ONLY";
+  // The keyword fallback never judges mutability, so a plain question is read-only by its wording.
+  const readOnly = mutability === "READ_ONLY" || (route.source === "fallback" && intent.readOnly);
   const mutabilitySource =
     banned ? "hard-ban" :
     skip ?? (route.source === "shortcut" ? "router-shortcut" : route.source === "fallback" ? "fallback" : "classifier");
@@ -85,8 +124,19 @@ export async function routeClaudeTask(
   const offered = !readOnly ? route.tools : route.tools.filter(tool =>
     (catalog.isToolId(tool) && catalog.toolCard(tool).risk === "read") || (tool === "Bash" && route.execution));
   const candidateSkill = intent.djangoReview && catalog.isSkillId("ecc:django-reviewer") ? "ecc:django-reviewer" : route.skill;
+  const typed = userText(message);
+  const keywordGuess = stage === "prompt" && (route.source === "fallback" || banned);
+  // jev-reviewer declares model opus and jev-researcher sonnet; a review nobody may act on goes to jev-opus.
+  const ask = governingAsk(typed, banned);
+  const specialist = intent.djangoReview || !keywordGuess ? null :
+    ask === "review" ? (banned ? ["jev-opus", "deep"] as const : ["jev-reviewer", "deep"] as const) :
+    ask === "research" && !banned ? ["jev-researcher", "balanced"] as const : null;
+  // The keyword tier can name a read-only agent ("검증", or no hint at all) for plain work.
+  const plainWork = keywordGuess && !banned && !intent.djangoReview && ask === "work" && !MIXED_ASK.test(typed);
   const agent =
     intent.djangoReview ? "jev-opus" :
+    specialist ? specialist[0] :
+    plainWork ? "jev-sonnet" :
     candidateSkill === "ecc:orch-fix-defect" ? "jev-sonnet" :
     route.model.toLowerCase().includes("opus") ? "jev-opus" :
     route.model.toLowerCase().includes("haiku") ? "jev-haiku" : "jev-sonnet";
@@ -116,6 +166,8 @@ export async function routeClaudeTask(
   }
 
   const model = intent.djangoReview ? catalog.modelFor("deep").id :
+    specialist ? catalog.modelFor(specialist[1]).id :
+    plainWork ? catalog.modelFor("balanced").id :
     candidateSkill === "ecc:orch-fix-defect" ? catalog.modelFor("balanced").id : route.model;
   const effort = agent === "jev-haiku" ? "medium" : route.effort;
 
@@ -151,7 +203,7 @@ export async function routeClaudeTask(
   });
 
   return { route: { ...route, model, effort, skill, tools, mutability }, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,
-    candidateTools: offered, candidateSkill, skillDropReason, ...intent, readOnly,
+    reason: telemetryReason(route), candidateTools: offered, candidateSkill, skillDropReason, ...intent, readOnly,
     // The classifier's mutability decides whether its turn is a status question. A fallback route
     // is never read-only, yet it already treats a status question as one (no skill), so say so.
     statusQuery: intent.statusQuery && (readOnly || route.source === "fallback") };

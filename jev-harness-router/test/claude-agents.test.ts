@@ -31,4 +31,35 @@ describe("packaged agent definitions", () => {
     expect(text).toMatch(/do not (edit|modify|change)/i);
     expect(text).toContain("forbids changes");
   });
+
+  it("jev-sonnet preloads the Ponytail coding skill and keeps its tools", () => {
+    const text = readFileSync(new URL("../.claude/agents/jev-sonnet.md", import.meta.url), "utf8");
+    expect(text).toMatch(/^skills:\n {2}- ponytail:ponytail$/m);
+    expect(text).toMatch(/not installed/i);
+    expect(agentTools(cwd, "jev-sonnet").has("Edit")).toBe(true);
+  });
+});
+
+describe.each(["jev-haiku", "jev-opus", "jev-researcher", "jev-reviewer", "jev-sonnet"])("shipped definition %s", name => {
+  const text = readFileSync(new URL(`../.claude/agents/${name}.md`, import.meta.url), "utf8");
+  const header = (key: string) => text.match(new RegExp(`^${key}:[ \\t]*(.*)$`, "m"))?.[1]?.trim() ?? "";
+  const tools = header("tools").split(/\s*,\s*/);
+  const lacks = (...banned: string[]) => expect(tools.filter(tool => banned.includes(tool))).toEqual([]);
+
+  it("is named like its file and has a valid model", () => {
+    expect(header("name")).toBe(name);
+    expect(header("model")).toMatch(/^(haiku|sonnet|opus|claude-[\w.-]+)$/);
+  });
+
+  it("cannot delegate and has only the tools of its role", () => {
+    lacks("Agent", "Task");
+    if (name !== "jev-sonnet") lacks("Edit", "Write", "NotebookEdit");
+    if (!["jev-sonnet", "jev-reviewer"].includes(name)) lacks("Bash");
+  });
+
+  it("has the team block", () => {
+    expect(text).toMatch(/^Team \(/m);
+    expect(text).toContain("Needs:");
+    expect(text).toContain("Handoff:");
+  });
 });

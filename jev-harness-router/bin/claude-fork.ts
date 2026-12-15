@@ -41,7 +41,7 @@ async function main() {
   if (previousAgent === "jev-reviewer") {
     const said = latestClaudeUserMessage(
       typeof input.transcript_path === "string" ? input.transcript_path : undefined, input.session_id ?? "unknown");
-    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. jev-opus has none, so run git diff or git show yourself, save the output to a file, and repeat the review with subagent_type: "jev-opus", naming that file in the prompt.');
+    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. jev-opus has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-opus".');
     return;
   }
 

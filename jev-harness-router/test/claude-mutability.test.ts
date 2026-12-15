@@ -123,19 +123,19 @@ describe("the classifier decides whether a turn needs writes", () => {
   });
 
   it.each(["이 파일의 목적이 뭐야?", "What does the retry option do?", "테스트는 어떻게 돌려?"])(
-    "never calls a fallback route read-only: %s", async (message) => {
+    "reads a plain question as read-only on a fallback route, by its wording: %s", async (message) => {
       offline();
       const decision = await route(message);
       expect(decision.route.source).toBe("fallback");
       expect(decision.route.mutability).toBe("UNCERTAIN");
-      expect(decision.readOnly).toBe(false);
+      expect(decision.readOnly).toBe(true);
     });
 
   it.each(["prompt", "fork"])("keeps a status question a status question on a %s fallback, without a skill", async (stage) => {
     offline();
     const decision = await route("Can you give me a status update on the parser tests?", stage);
     expect(decision.route.source).toBe("fallback");
-    expect(decision).toMatchObject({ statusQuery: true, readOnly: false, candidateSkill: null });
+    expect(decision).toMatchObject({ statusQuery: true, readOnly: true, candidateSkill: null });
     expect(decision.route.skill).toBeNull();
     expect(decision.fallbackPlugins?.skills ?? []).toEqual([]);
   });

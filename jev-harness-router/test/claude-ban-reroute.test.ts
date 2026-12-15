@@ -101,7 +101,7 @@ describe("jev-reviewer under a ban on changes", () => {
     const output = fork(review, { agents });
     expect(output.permissionDecision).toBe("deny");
     expect(output.permissionDecisionReason).toContain('subagent_type: "jev-opus"');
-    expect(output.permissionDecisionReason).toMatch(/git diff.*file/);
+    expect(output.permissionDecisionReason).toMatch(/git diff.*outside the repository/);
   }, 15_000);
 
   it("runs untouched when the user banned nothing", () => {

@@ -15,7 +15,8 @@ import { claudeConfigDir } from "./claude-plugins.ts";
 const CHUNK_BYTES = 64 * 1024;
 // Bounds the hooks' work if the log holds a burst of events or rows without a timestamp.
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
-const STREAK_WINDOW = 30 * 60 * 1000;
+// One verify can take 900 s, so three rounds can outlive a shorter window.
+const STREAK_WINDOW = 2 * 60 * 60 * 1000;
 
 export function logDir(): string {
   return join(claudeConfigDir(), "jev-router");
@@ -87,7 +88,7 @@ function* linesBackwards(path: string, limit: number): Generator<string> {
 }
 
 /**
- * How many Codex QA runs have failed in `checkout` in the last 30 minutes, counting only
+ * How many Codex QA runs have failed in `checkout` in the last 2 hours, counting only
  * those after its latest pass. A run without a verdict neither adds to this nor resets it.
  * Rows are appended in time order, so the scan stops at the first row older than the window.
  * Never throws: a broken log counts as no failures.

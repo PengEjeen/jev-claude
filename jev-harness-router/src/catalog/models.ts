@@ -40,6 +40,8 @@ export const MODELS = [
     price: { input: 2, output: 10 },
     hints: [
       /\b(implement\w*|agreg\w*|add |featur\w*|bug|error|falla|rompe|broken|fix|arregl\w*|test\w*|refactor|integr\w*|debug\w*)\b/i,
+      // Matched against NFD text (see `normalize`), so the Hangul is decomposed the same way.
+      new RegExp("구현|수정|고쳐|고치|버그|테스트|추가|만들|리팩터".normalize("NFD")),
     ],
   },
   {
@@ -50,6 +52,7 @@ export const MODELS = [
     price: { input: 5, output: 25 },
     hints: [
       /\b(refactor\w*|arquitectur\w*|architect\w*|migrat\w*|migrac\w*|redisen\w*|redesign|trade-?offs?|estrateg\w*|strateg\w*|por que|why does|design (a|the)|disen\w*)\b/i,
+      new RegExp("리뷰|검토|검증|설계|아키텍처|원인|분석".normalize("NFD")),
     ],
   },
 ] as const satisfies readonly ModelCard[];

@@ -167,8 +167,8 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
 }
 
 const TERMS: readonly [RegExp, string][] = [
-  [/리뷰|코드\s*검토/, "code review reviewer"], [/계획|기획|설계/, "plan architecture planner"],
-  [/테스트|검증/, "test tests testing tdd validation"], [/브라우저|크롬|스크린샷/, "browser chrome devtools screenshot"],
+  [/리뷰|검토/, "code review reviewer"], [/계획|기획|설계/, "plan architecture planner"],
+  [/테스트/, "test tests testing tdd"], [/검증/, "review verification verify validation"], [/브라우저|크롬|스크린샷/, "browser chrome devtools screenshot"],
   [/빌드|컴파일/, "build compilation"], [/문서/, "docs documentation"], [/버그|디버깅/, "bug bugs debug debugging defect"],
   [/데이터베이스|쿼리/, "database query sql"], [/프론트|웹\s*화면/, "frontend ui web"],
   [/보안|취약점/, "security vulnerability review"], [/배포|인프라/, "deployment infrastructure"],

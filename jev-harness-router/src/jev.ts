@@ -66,7 +66,17 @@ export interface JevOptions {
   readonly model?: string;
   /** Injected in tests so the whole router runs offline. */
   readonly fetch?: Fetch;
+  /** Remembers providers that refused our credentials, so the next turn does not ask again. */
+  readonly gate?: ProviderGate;
 }
+
+export interface ProviderGate {
+  /** The HTTP status that put the provider on hold, while the hold lasts. */
+  blocked(provider: Provider): number | undefined;
+  block(provider: Provider, status: number): void;
+}
+
+const CREDENTIAL_STATUSES: readonly number[] = [401, 402, 403];
 
 /** Called when an answer lands after the deadline already gave up on it. */
 export type LateHandler<Q extends Questions> = (outcome: JevOutcome<Q>) => void;
@@ -180,7 +190,16 @@ export class Jev {
     signal?: AbortSignal,
     onLate?: LateHandler<Q>,
   ): Promise<JevOutcome<Q>> {
-    const order = providerOrder(Boolean(this.options.fetch));
+    const gate = this.options.gate;
+    const configured = providerOrder(Boolean(this.options.fetch));
+    const held = configured.flatMap((provider) => {
+      const status = gate?.blocked(provider);
+      return status ? [{ provider, failure: "api" as const, message: "skipped after a recent refusal", status }] : [];
+    });
+    const order = configured.filter((provider) => !held.some((f) => f.provider === provider));
+    if (!order.length) {
+      throw new JevError("api", held.map(describeFailure).join("; "), held.at(-1)?.status, held);
+    }
     // The SDK's state type is JSON; a structural round trip is how the reference
     // projects hand it an arbitrary object.
     const payload = JSON.parse(JSON.stringify(state)) as { [key: string]: JsonValue };
@@ -248,7 +267,11 @@ export class Jev {
         // unhandled rejection.
         inflight.catch(() => {});
       }
-      throw new JevError(failure.failure, failure.message, failure.status, providerReport(order, chain, failure.failure));
+      const report = providerReport(order, chain, failure.failure);
+      for (const { provider, status } of report) {
+        if (status && CREDENTIAL_STATUSES.includes(status)) gate?.block(provider, status);
+      }
+      throw new JevError(failure.failure, failure.message, failure.status, report);
     }
   }
 }

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { record } from "../src/claude-telemetry.ts";
 
@@ -35,6 +35,9 @@ function stubInference(selectedTools: readonly string[]) {
   vi.stubGlobal("fetch", infer);
   return infer;
 }
+
+// A refused provider is remembered on disk, which must not leak between tests or into the real log.
+beforeEach(() => { vi.stubEnv("CLAUDE_CONFIG_DIR", mkdtempSync(join(tmpdir(), "jev-routing-"))); });
 
 afterEach(() => {
   vi.unstubAllGlobals();
