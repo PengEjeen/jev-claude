@@ -595,7 +595,7 @@ def do_review(plan_id):
         state = state_file()
         with tempfile.TemporaryDirectory(prefix='agent-result-', dir=str(state.parent)) as directory:
             out, err = Path(directory) / 'stdout', Path(directory) / 'stderr'
-            command = [os.environ.get('JEV_CLAUDE_BIN', 'claude'), '-p', '--agent', 'jev-opus', '--permission-mode', 'plan']
+            command = [os.environ.get('JEV_CLAUDE_BIN', 'claude'), '-p', '--agent', 'jev-architect', '--permission-mode', 'plan']
             outcome = supervise(command, cwd, runner_environment(), prompt, out, err, timeout, 8 * 1024 * 1024, on_start, on_tick)
             if outcome.reason == 'timeout':
                 raise SystemExit(f'Review failed: timed out after {int(timeout)}s.')

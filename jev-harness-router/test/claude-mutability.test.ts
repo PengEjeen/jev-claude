@@ -14,7 +14,7 @@ const repo = fileURLToPath(new URL("..", import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), "jev-mutability-"));
 const config = join(temp, "config");
 mkdirSync(join(config, "agents"), { recursive: true });
-for (const agent of ["jev-haiku", "jev-sonnet", "jev-opus"]) {
+for (const agent of ["jev-explorer", "jev-builder", "jev-architect"]) {
   writeFileSync(join(config, "agents", `${agent}.md`),
     `---\nname: ${agent}\ntools: Read, Glob, Grep, Edit, Write, Bash, Skill\n---\n`);
 }

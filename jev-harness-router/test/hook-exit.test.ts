@@ -36,7 +36,7 @@ describe("one-shot hooks do not wait for an abandoned request", () => {
 
   it("fork hook exits once the deadline passes", () => {
     const result = run("bin/claude-fork.ts", {
-      tool_input: { subagent_type: "jev-sonnet", prompt: "Fix the failing parser test" },
+      tool_input: { subagent_type: "jev-builder", prompt: "Fix the failing parser test" },
       cwd: temp, session_id: "test",
     });
     expect(result.signal).toBeNull();

@@ -578,8 +578,8 @@ class ManifestTest(unittest.TestCase):
             router = os.path.join(root, "jev-harness-router")
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", ".env",
                         "src/a.ts", "src/a.ts.before-x", "bin/b.ts", "bin/b.ts.bak", "src/node_modules/x/i.ts",
-                        "test/t.ts", ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md",
-                        ".claude/agents/jev-opus.md", ".claude/agents/jev-researcher.md",
+                        "test/t.ts", ".claude/agents/jev-explorer.md", ".claude/agents/jev-builder.md",
+                        ".claude/agents/jev-architect.md", ".claude/agents/jev-researcher.md",
                         ".claude/agents/jev-reviewer.md", "rules/superpowers.md"):
                 path = os.path.join(router, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -601,7 +601,7 @@ class ManifestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             router = os.path.join(root, "jev-harness-router")
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json",
-                        ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md", ".claude/agents/jev-opus.md",
+                        ".claude/agents/jev-explorer.md", ".claude/agents/jev-builder.md", ".claude/agents/jev-architect.md",
                         ".claude/agents/jev-researcher.md", ".claude/agents/jev-reviewer.md",
                         "rules/superpowers.md") + kept + dropped:
                 path = os.path.join(router, rel)
@@ -629,7 +629,7 @@ class ManifestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             router = os.path.join(root, "jev-harness-router")
             for rel in ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json",
-                        ".claude/agents/jev-haiku.md", ".claude/agents/jev-sonnet.md", ".claude/agents/jev-opus.md",
+                        ".claude/agents/jev-explorer.md", ".claude/agents/jev-builder.md", ".claude/agents/jev-architect.md",
                         ".claude/agents/jev-researcher.md", ".claude/agents/jev-reviewer.md",
                         "rules/superpowers.md") + kept + tuple(dropped):
                 path = os.path.join(router, rel)

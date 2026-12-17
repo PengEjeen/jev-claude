@@ -142,7 +142,7 @@
   <section class="card pv" hidden>
     <h2>파이프라인 (최근 라우팅 기준)</h2>
     <div class="pipeline" id="pipeline"></div>
-    <p class="muted note">단계는 라우팅 이벤트의 에이전트 이름(planner, backend, reviewer, jev-opus 등)으로 추정한 값이며, 실제 진행 상태를 직접 기록한 것은 아닙니다.</p>
+    <p class="muted note">단계는 라우팅 이벤트의 에이전트 이름(planner, backend, reviewer, jev-architect 등)으로 추정한 값이며, 실제 진행 상태를 직접 기록한 것은 아닙니다.</p>
   </section>
 
   <section class="card pv" hidden aria-labelledby="h-agents">
@@ -178,9 +178,9 @@
 </main>
 <script>
 const STAGES = [
-  ['기획', ['planner','pm','research','explorer','jev-haiku','jev-researcher']],
-  ['설계·구현', ['designer','backend','frontend','worker','jev-sonnet']],
-  ['리뷰', ['reviewer','jev-opus','jev-reviewer']],
+  ['기획', ['planner','pm','research','explorer','jev-explorer','jev-haiku','jev-researcher']],
+  ['설계·구현', ['designer','backend','frontend','worker','jev-builder','jev-sonnet']],
+  ['리뷰', ['reviewer','jev-architect','jev-opus','jev-reviewer']],
   ['QA', ['qa']],
   ['승인', ['human','approval']],
 ];

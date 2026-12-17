@@ -20,8 +20,8 @@ beforeEach(() => {
   project = join(temp, `project-${runs}`);
   mkdirSync(join(config, "agents"), { recursive: true });
   mkdirSync(project, { recursive: true });
-  for (const name of ["jev-haiku", "jev-opus", "jev-sonnet"]) {
-    const tools = name === "jev-sonnet" ? "Read, Glob, Grep, Edit, Write, Bash, Skill" : "Read, Glob, Grep, Skill";
+  for (const name of ["jev-explorer", "jev-architect", "jev-builder"]) {
+    const tools = name === "jev-builder" ? "Read, Glob, Grep, Edit, Write, Bash, Skill" : "Read, Glob, Grep, Skill";
     writeFileSync(join(config, "agents", `${name}.md`), `---\nname: ${name}\ntools: ${tools}\n---\n`);
   }
   vi.stubEnv("CLAUDE_CONFIG_DIR", config);
@@ -246,24 +246,24 @@ function hook(script: string, input: object, preload: string) {
   return result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput : null;
 }
 
-const sonnet = { subagent_type: "jev-sonnet", description: "fix parser", prompt: "Fix the failing parser test" };
-const marked = { ...sonnet, prompt: `${sonnet.prompt}\n${ROUTING_MARKER}` };
+const builder = { subagent_type: "jev-builder", description: "fix parser", prompt: "Fix the failing parser test" };
+const marked = { ...builder, prompt: `${builder.prompt}\n${ROUTING_MARKER}` };
 const failures = (count: number) => writeEvents(Array.from({ length: count }, () => verdict("FAIL", 1, project, Date.now())));
 const fork = (toolInput: object, preload = offline) => hook("bin/claude-fork.ts", { tool_input: toolInput }, preload);
 const forkEvent = () => events().find(row => row.event === "fork");
 
 describe("fork hook escalation", () => {
-  it.each([1, 2])("moves jev-sonnet to opus on the routed path after %i failure(s)", (count) => {
+  it.each([1, 2])("moves jev-builder to opus on the routed path after %i failure(s)", (count) => {
     failures(count);
-    const output = fork(sonnet, online);
-    expect(output.updatedInput).toMatchObject({ subagent_type: "jev-sonnet", description: "fix parser", model: "opus" });
+    const output = fork(builder, online);
+    expect(output.updatedInput).toMatchObject({ subagent_type: "jev-builder", description: "fix parser", model: "opus" });
     expect(output.updatedInput.prompt).toContain(ROUTING_MARKER);
     expect(forkEvent()).toMatchObject({ source: "jev", escalated: true, qaFailStreak: count });
   }, 15_000);
 
   it("escalates when routing fell back, changing nothing but the model", () => {
     failures(1);
-    expect(fork(sonnet).updatedInput).toEqual({ ...sonnet, model: "opus" });
+    expect(fork(builder).updatedInput).toEqual({ ...builder, model: "opus" });
     expect(forkEvent()).toMatchObject({ source: "fallback", escalated: true, qaFailStreak: 1 });
   }, 15_000);
 
@@ -274,27 +274,27 @@ describe("fork hook escalation", () => {
   }, 15_000);
 
   it("leaves the call alone without a failure", () => {
-    expect(fork(sonnet)).toBeNull();
+    expect(fork(builder)).toBeNull();
     expect(fork(marked)).toBeNull();
-    const output = fork(sonnet, online);
+    const output = fork(builder, online);
     expect(output.updatedInput.model).toBeUndefined();
     expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 0 });
   }, 15_000);
 
   it("keeps a model the caller chose", () => {
     failures(1);
-    expect(fork({ ...sonnet, model: "haiku" }, online)).toBeNull();
+    expect(fork({ ...builder, model: "haiku" }, online)).toBeNull();
     expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 1 });
   }, 15_000);
 
   it("does not touch a resumed agent", () => {
     failures(1);
-    expect(fork({ ...sonnet, resume: "abc" })).toBeNull();
+    expect(fork({ ...builder, resume: "abc" })).toBeNull();
   }, 15_000);
 
-  it.each(["jev-haiku", "jev-opus"])("does not escalate %s", (agent) => {
+  it.each(["jev-explorer", "jev-architect"])("does not escalate %s", (agent) => {
     failures(1);
-    expect(fork({ ...sonnet, subagent_type: agent }, online).updatedInput.model).toBeUndefined();
+    expect(fork({ ...builder, subagent_type: agent }, online).updatedInput.model).toBeUndefined();
   }, 15_000);
 
   it.each([
@@ -302,7 +302,7 @@ describe("fork hook escalation", () => {
     ["read-only", "What does the retry option do?"],
   ])("does not escalate a %s task", (_name, prompt) => {
     failures(1);
-    for (const input of [{ ...sonnet, prompt }, { ...sonnet, prompt: `${prompt}\n${ROUTING_MARKER}` }]) {
+    for (const input of [{ ...builder, prompt }, { ...builder, prompt: `${prompt}\n${ROUTING_MARKER}` }]) {
       expect(fork(input)?.updatedInput?.model).toBeUndefined();
     }
   }, 15_000);
@@ -310,14 +310,14 @@ describe("fork hook escalation", () => {
   it("does not escalate a task that was routed as read-only", () => {
     failures(1);
     const prompt = `${marked.prompt}\nThis task is read-only: do not modify files, make other changes or delegate.`;
-    const output = fork({ ...sonnet, prompt });
-    expect(output.updatedInput.subagent_type).toBe("jev-opus");
+    const output = fork({ ...builder, prompt });
+    expect(output.updatedInput.subagent_type).toBe("jev-architect");
     expect(output.updatedInput.model).toBeUndefined();
   }, 15_000);
 
   it.each([
-    ["routed", sonnet, online],
-    ["fallback", sonnet, offline],
+    ["routed", builder, online],
+    ["fallback", builder, offline],
     ["marker", marked, offline],
   ])("stops escalating after three failures and tells the lead: %s", (_name, input, preload) => {
     failures(3);
@@ -333,9 +333,9 @@ describe("prompt hook after a failed QA run", () => {
   const context = (prompt = "Implement a retry in the HTTP client"): string =>
     hook("bin/claude-hook.ts", { prompt }, offline).additionalContext;
 
-  it("sends the fix to jev-sonnet on opus", () => {
+  it("sends the fix to jev-builder on opus", () => {
     failures(1);
-    expect(context()).toMatch(/last Codex QA .*failed.*jev-sonnet.*opus/i);
+    expect(context()).toMatch(/last Codex QA .*failed.*jev-builder.*opus/i);
   }, 15_000);
 
   it("says to stop after three failures", () => {

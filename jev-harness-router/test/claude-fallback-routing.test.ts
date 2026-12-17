@@ -37,16 +37,16 @@ describe("fallback agent recommendation", () => {
     ["전체 프로세스 검증좀 해봐라 superpower부터 각 에이전트들 까지 코드 돌려보라는게 아냐 너 코드검토 가능하잖아", "jev-reviewer", "claude-opus-5-5"],
     ["research the latest version of vitest and compare libraries", "jev-researcher", "claude-sonnet-5-5"],
     ["선행 사례 조사해줘", "jev-researcher", "claude-sonnet-5-5"],
-    ["Fix the failing parser test", "jev-sonnet", "claude-sonnet-5-5"],
-    ["구현하고 리뷰해줘", "jev-opus", "claude-opus-5-5"],
-    ["입력 검증 로직 넣어줘", "jev-sonnet", "claude-sonnet-5-5"],
-    ["Change the review page layout", "jev-sonnet", "claude-sonnet-5-5"],
-    ["Update the docs for the retry option", "jev-sonnet", "claude-sonnet-5-5"],
-    ["최신 버전으로 업그레이드해줘", "jev-sonnet", "claude-sonnet-5-5"],
+    ["Fix the failing parser test", "jev-builder", "claude-sonnet-5-5"],
+    ["구현하고 리뷰해줘", "jev-architect", "claude-opus-5-5"],
+    ["입력 검증 로직 넣어줘", "jev-builder", "claude-sonnet-5-5"],
+    ["Change the review page layout", "jev-builder", "claude-sonnet-5-5"],
+    ["Update the docs for the retry option", "jev-builder", "claude-sonnet-5-5"],
+    ["최신 버전으로 업그레이드해줘", "jev-builder", "claude-sonnet-5-5"],
     // The leading verb is the ask; "fix" and "build" here only name what is reviewed or researched.
     ["Review the parser fix", "jev-reviewer", "claude-opus-5-5"],
     ["Research the latest build tools", "jev-researcher", "claude-sonnet-5-5"],
-    ["Fix the parser and update its review notes", "jev-sonnet", "claude-sonnet-5-5"],
+    ["Fix the parser and update its review notes", "jev-builder", "claude-sonnet-5-5"],
   ])("%s", async (prompt, agent, model) => {
     const decision = await route(prompt);
     expect(decision.route.source).toBe("fallback");
@@ -57,50 +57,50 @@ describe("fallback agent recommendation", () => {
   // A negated or deferred clause asks for nothing; any work clause left keeps an agent that can edit.
   it.each([
     ["Don't fix it yet, just review the diff", "jev-reviewer"],
-    ["Implement the parser and review it", "jev-sonnet"],
+    ["Implement the parser and review it", "jev-builder"],
     ["Don't add tests, just review the parser", "jev-reviewer"],
-    ["Don't review it, just fix the typo", "jev-sonnet"],
-    ["로그인 버그 고쳐줘. 리뷰는 내가 할게", "jev-sonnet"],
-    ["로그인 버그 fix해줘. review는 나중에", "jev-sonnet"],
-    ["의존성 업데이트해줘, 최신 버전으로", "jev-sonnet"],
-    ["Look up the error in the logs and fix it", "jev-sonnet"],
-    ["Research the options and implement the best one", "jev-sonnet"],
-    ["Apply the review comments on PR 12", "jev-sonnet"],
-    ["리뷰 코멘트 반영해줘", "jev-sonnet"],
-    ["fix the bug 그리고 검증까지", "jev-sonnet"],
-    ["Let's fix the review page", "jev-sonnet"],
-    ["Help me fix the review page", "jev-sonnet"],
-    ["I need you to fix the review bot", "jev-sonnet"],
-    ["Now fix the review page", "jev-sonnet"],
-    ["Would you fix the review endpoint", "jev-sonnet"],
-    ["We should add a code review step to CI", "jev-sonnet"],
-    ["코드리뷰 결과 적용해줘", "jev-sonnet"],
-    ["리뷰 피드백 처리해줘", "jev-sonnet"],
-    ["리뷰 코멘트 대응해줘", "jev-sonnet"],
-    ["검증 로직 손봐줘", "jev-sonnet"],
-    ["Address the review comments on PR 12", "jev-sonnet"],
-    ["Resolve the review feedback", "jev-sonnet"],
-    ["Incorporate the review suggestions", "jev-sonnet"],
-    ["최신 버전으로 올려줘", "jev-sonnet"],
-    ["의존성 최신으로 올려줘", "jev-sonnet"],
+    ["Don't review it, just fix the typo", "jev-builder"],
+    ["로그인 버그 고쳐줘. 리뷰는 내가 할게", "jev-builder"],
+    ["로그인 버그 fix해줘. review는 나중에", "jev-builder"],
+    ["의존성 업데이트해줘, 최신 버전으로", "jev-builder"],
+    ["Look up the error in the logs and fix it", "jev-builder"],
+    ["Research the options and implement the best one", "jev-builder"],
+    ["Apply the review comments on PR 12", "jev-builder"],
+    ["리뷰 코멘트 반영해줘", "jev-builder"],
+    ["fix the bug 그리고 검증까지", "jev-builder"],
+    ["Let's fix the review page", "jev-builder"],
+    ["Help me fix the review page", "jev-builder"],
+    ["I need you to fix the review bot", "jev-builder"],
+    ["Now fix the review page", "jev-builder"],
+    ["Would you fix the review endpoint", "jev-builder"],
+    ["We should add a code review step to CI", "jev-builder"],
+    ["코드리뷰 결과 적용해줘", "jev-builder"],
+    ["리뷰 피드백 처리해줘", "jev-builder"],
+    ["리뷰 코멘트 대응해줘", "jev-builder"],
+    ["검증 로직 손봐줘", "jev-builder"],
+    ["Address the review comments on PR 12", "jev-builder"],
+    ["Resolve the review feedback", "jev-builder"],
+    ["Incorporate the review suggestions", "jev-builder"],
+    ["최신 버전으로 올려줘", "jev-builder"],
+    ["의존성 최신으로 올려줘", "jev-builder"],
   ])("clauses: %s", async (prompt, agent) => {
     const decision = await route(prompt);
     expect(decision.route.source).toBe("fallback");
     expect(decision.agent).toBe(agent);
   });
 
-  it("recommends jev-opus for a review that must not change anything", async () => {
+  it("recommends jev-architect for a review that must not change anything", async () => {
     const decision = await route("Review this change. Do not change any files.");
-    expect(decision.agent).toBe("jev-opus");
+    expect(decision.agent).toBe("jev-architect");
   });
 
   it.each([
     "Review the parser fix. Do not edit any files.",
     "파서 수정 내용 리뷰해줘. 코드는 수정하지 마",
     "구현하고 리뷰해줘. 수정하지 마",
-  ])("recommends jev-opus for a banned review of a fix: %s", async (prompt) => {
+  ])("recommends jev-architect for a banned review of a fix: %s", async (prompt) => {
     const decision = await route(prompt);
-    expect(decision.agent).toBe("jev-opus");
+    expect(decision.agent).toBe("jev-architect");
     expect(decision.readOnly).toBe(true);
   });
 });

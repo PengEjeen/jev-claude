@@ -39,7 +39,7 @@ let config: string;
 let project: string;
 
 function define(agents: Record<string, string> = {}) {
-  const definitions = { "jev-haiku": READ, "jev-opus": READ, "jev-sonnet": WRITE, ...agents };
+  const definitions = { "jev-explorer": READ, "jev-architect": READ, "jev-builder": WRITE, ...agents };
   for (const [name, tools] of Object.entries(definitions)) {
     writeFileSync(join(config, "agents", `${name}.md`), `---\nname: ${name}\ntools: ${tools}\n---\n`);
   }
@@ -85,8 +85,8 @@ function fork(toolInput: object, { preload = offline, mode = "auto", userSaid = 
   return output;
 }
 
-const sonnet = { subagent_type: "jev-sonnet", description: "fix parser", prompt: "Fix the failing parser test" };
-const marked = { ...sonnet, prompt: `${sonnet.prompt}\n${ROUTING_MARKER}` };
+const builder = { subagent_type: "jev-builder", description: "fix parser", prompt: "Fix the failing parser test" };
+const marked = { ...builder, prompt: `${builder.prompt}\n${ROUTING_MARKER}` };
 const denied = (output: { permissionDecision?: string } | null) => output?.permissionDecision === "deny";
 
 describe("auto mode delegation", () => {
@@ -94,26 +94,26 @@ describe("auto mode delegation", () => {
     ["routed", online],
     ["fallback", offline],
   ])("lets an unpinned call through: %s", (_name, preload) => {
-    for (const agent of ["jev-sonnet", "jev-haiku", "jev-opus"]) {
-      expect(denied(fork({ ...sonnet, subagent_type: agent }, { preload }))).toBe(false);
+    for (const agent of ["jev-builder", "jev-explorer", "jev-architect"]) {
+      expect(denied(fork({ ...builder, subagent_type: agent }, { preload }))).toBe(false);
     }
   }, 30_000);
 
   it("records the agent that actually runs", () => {
-    fork({ ...sonnet, subagent_type: "jev-haiku", prompt: "Design the new storage architecture" }, { preload: online });
-    expect(forkEvents()).toMatchObject([{ previousAgent: "jev-haiku", selectedAgent: "jev-haiku", escalated: false }]);
+    fork({ ...builder, subagent_type: "jev-explorer", prompt: "Design the new storage architecture" }, { preload: online });
+    expect(forkEvents()).toMatchObject([{ previousAgent: "jev-explorer", selectedAgent: "jev-explorer", escalated: false }]);
   }, 15_000);
 
   it("tells the lead about a QA opt-out it could not pass on", () => {
-    const output = fork(sonnet, { preload: online, userSaid: "QA 꺼줘" });
+    const output = fork(builder, { preload: online, userSaid: "QA 꺼줘" });
     expect(output.additionalContext).toMatch(/skip QA/i);
   }, 15_000);
 });
 
 describe("auto mode escalation", () => {
   it.each([
-    ["routed", sonnet, online],
-    ["fallback", sonnet, offline],
+    ["routed", builder, online],
+    ["fallback", builder, offline],
     ["marker", marked, offline],
   ])("asks the caller to retry on opus, and lets the retry through: %s", (_name, input, preload) => {
     failures(1);
@@ -126,33 +126,33 @@ describe("auto mode escalation", () => {
 
   it("denies the same task only once, so a caller that cannot set a model is not stuck", () => {
     failures(1);
-    expect(denied(fork(sonnet))).toBe(true);
-    const second = fork(sonnet);
+    expect(denied(fork(builder))).toBe(true);
+    const second = fork(builder);
     expect(denied(second)).toBe(false);
     expect(forkEvents().at(-1)).toMatchObject({ escalated: false, escalationRequested: false });
   }, 30_000);
 
   it("asks again after another failure", () => {
     failures(1);
-    expect(denied(fork(sonnet))).toBe(true);
+    expect(denied(fork(builder))).toBe(true);
     failures(2);
-    expect(denied(fork(sonnet))).toBe(true);
+    expect(denied(fork(builder))).toBe(true);
   }, 30_000);
 
   it("keeps a model the caller chose", () => {
     failures(1);
-    expect(fork({ ...sonnet, model: "haiku" })).toBeNull();
+    expect(fork({ ...builder, model: "haiku" })).toBeNull();
   }, 15_000);
 
   it("does not deny a read-only task or another agent", () => {
     failures(1);
-    expect(denied(fork({ ...sonnet, prompt: "What does the retry option do?" }))).toBe(false);
-    expect(denied(fork({ ...sonnet, subagent_type: "jev-haiku" }))).toBe(false);
+    expect(denied(fork({ ...builder, prompt: "What does the retry option do?" }))).toBe(false);
+    expect(denied(fork({ ...builder, subagent_type: "jev-explorer" }))).toBe(false);
   }, 30_000);
 
   it("says to stop after three failures without denying", () => {
     failures(3);
-    const output = fork(sonnet);
+    const output = fork(builder);
     expect(denied(output)).toBe(false);
     expect(output.additionalContext).toMatch(/stop.*open findings/i);
   }, 15_000);
@@ -162,41 +162,77 @@ describe("auto mode under a hard ban", () => {
   const banned = { userSaid: "No file changes." };
 
   it.each([
-    ["unpinned", sonnet],
-    ["model-pinned", { ...sonnet, model: "opus" }],
+    ["unpinned", builder],
+    ["model-pinned", { ...builder, model: "opus" }],
     ["marked", marked],
   ])("denies a writing worker and names one that passes: %s", (_name, input) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const output = fork(input, banned);
       expect(denied(output)).toBe(true);
-      expect(output.permissionDecisionReason).toContain('subagent_type: "jev-opus"');
+      expect(output.permissionDecisionReason).toContain('subagent_type: "jev-architect"');
     }
-    expect(denied(fork({ ...input, subagent_type: "jev-opus" }, banned))).toBe(false);
+    expect(denied(fork({ ...input, subagent_type: "jev-architect" }, banned))).toBe(false);
   }, 30_000);
 
-  it("names an agent whose retry passes when jev-opus can write", () => {
-    define({ "jev-opus": WRITE });
-    const output = fork({ ...sonnet, subagent_type: "jev-opus" }, banned);
-    expect(output.permissionDecisionReason).toContain('subagent_type: "jev-haiku"');
-    expect(denied(fork({ ...sonnet, subagent_type: "jev-haiku" }, banned))).toBe(false);
+  it("names an agent whose retry passes when jev-architect can write", () => {
+    define({ "jev-architect": WRITE });
+    const output = fork({ ...builder, subagent_type: "jev-architect" }, banned);
+    expect(output.permissionDecisionReason).toContain('subagent_type: "jev-explorer"');
+    expect(denied(fork({ ...builder, subagent_type: "jev-explorer" }, banned))).toBe(false);
   }, 30_000);
 
   it("does not ask a banned retry to escalate", () => {
     failures(1);
-    expect(denied(fork({ ...sonnet, subagent_type: "jev-opus" }, banned))).toBe(false);
+    expect(denied(fork({ ...builder, subagent_type: "jev-architect" }, banned))).toBe(false);
   }, 15_000);
 
   it("still denies a resume, and a ban no agent can honour", () => {
-    expect(denied(fork({ ...sonnet, resume: "abc" }, banned))).toBe(true);
-    define({ "jev-opus": WRITE, "jev-haiku": WRITE });
-    expect(denied(fork(sonnet, banned))).toBe(true);
+    expect(denied(fork({ ...builder, resume: "abc" }, banned))).toBe(true);
+    define({ "jev-architect": WRITE, "jev-explorer": WRITE });
+    expect(denied(fork(builder, banned))).toBe(true);
   }, 30_000);
 });
 
 describe("other permission modes still rewrite", () => {
   it.each(["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"])("%s", (mode) => {
     failures(1);
-    expect(fork(sonnet, { mode }).updatedInput).toEqual({ ...sonnet, model: "opus" });
-    expect(fork(sonnet, { mode, userSaid: "No file changes." }).updatedInput.subagent_type).toBe("jev-opus");
+    expect(fork(builder, { mode }).updatedInput).toEqual({ ...builder, model: "opus" });
+    expect(fork(builder, { mode, userSaid: "No file changes." }).updatedInput.subagent_type).toBe("jev-architect");
   }, 30_000);
+});
+
+// install.sh keeps a customised agent under its old name, so the hook must still guard it.
+describe("agents retained under their old names", () => {
+  const banned = { userSaid: "No file changes." };
+  const retained = ["jev-haiku", "jev-sonnet", "jev-opus"];
+  beforeEach(() => define(Object.fromEntries(retained.map(name => [name, WRITE]))));
+
+  it.each(retained)("denies a writing %s under a ban", (name) => {
+    expect(denied(fork({ ...builder, subagent_type: name }, banned))).toBe(true);
+  }, 15_000);
+
+  it.each(retained)("moves a writing %s to a read-only agent outside auto mode", (name) => {
+    const output = fork({ ...builder, subagent_type: name }, { ...banned, mode: "default" });
+    expect(["jev-explorer", "jev-architect"]).toContain(output.updatedInput.subagent_type);
+  }, 15_000);
+
+  it("keeps a retained read-only agent", () => {
+    define({ "jev-opus": READ });
+    expect(denied(fork({ ...builder, subagent_type: "jev-opus" }, banned))).toBe(false);
+  }, 15_000);
+
+  it("escalates jev-sonnet like jev-builder, without renaming it", () => {
+    failures(1);
+    expect(fork({ ...builder, subagent_type: "jev-sonnet" }, { mode: "default" }).updatedInput)
+      .toEqual({ ...builder, subagent_type: "jev-sonnet", model: "opus" });
+  }, 15_000);
+
+  it.each([["jev-haiku", "jev-builder"], ["jev-sonnet", "jev-architect"]])("suggests the next agent after %s fails", (name, next) => {
+    const result = spawnSync(join(repo, "node_modules/.bin/tsx"), ["bin/claude-result.ts"], {
+      cwd: repo,
+      input: JSON.stringify({ hook_event_name: "PostToolUseFailure", tool_input: { subagent_type: name } }),
+      env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 10_000,
+    });
+    expect(result.stdout).toContain(`escalation to ${next}`);
+  }, 15_000);
 });

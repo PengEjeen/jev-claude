@@ -349,9 +349,9 @@ class TestErrors(Base):
 class TestToolCounts(Base):
     def test_tool_calls_are_counted(self):
         blocks = [
-            [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "jev-sonnet", "prompt": "x"}}],
+            [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "jev-builder", "prompt": "x"}}],
             [{"type": "text", "text": "hi"},
-             {"type": "tool_use", "name": "Task", "input": {"subagent_type": "jev-opus"}}],
+             {"type": "tool_use", "name": "Task", "input": {"subagent_type": "jev-architect"}}],
             [{"type": "tool_use", "name": "Skill", "input": {"skill": "superpowers:test-driven-development"}}],
             [{"type": "tool_use", "name": "Bash", "input": {"command": "x/codex-task.sh verify <<EOF"}}],
             [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}],
@@ -360,7 +360,7 @@ class TestToolCounts(Base):
         self.go("--runs", "1", "--arms", "jev-on", *self.cfg(("jev-on",)))
         jev = self.read("jev-on", "t1__r0", "jev.json")
         self.assertEqual(jev["agent_calls"], 2)
-        self.assertEqual(jev["agent_types"], ["jev-sonnet", "jev-opus"])
+        self.assertEqual(jev["agent_types"], ["jev-builder", "jev-architect"])
         self.assertEqual(jev["skill_calls"], 1)
         self.assertEqual(jev["skills"], ["superpowers:test-driven-development"])
         self.assertEqual(jev["codex_calls"], 1)
@@ -375,7 +375,7 @@ class TestTelemetry(Base):
 
     def row(self, **kw):
         base = {"event": "route", "sessionId": "sess-1", "stage": "prompt", "source": "jev", "model": "m",
-                "agent": "jev-sonnet", "skill": "tdd", "mutability": "WRITE", "latencyMs": 12, "failure": None}
+                "agent": "jev-builder", "skill": "tdd", "mutability": "WRITE", "latencyMs": 12, "failure": None}
         base.update(kw)
         return json.dumps(base)
 
@@ -395,7 +395,7 @@ class TestTelemetry(Base):
         self.assertTrue(jev["hook_fired"])
         self.assertEqual(jev["route_source"], "jev")
         self.assertEqual(jev["route_model"], "m")
-        self.assertEqual(jev["route_agent"], "jev-sonnet")
+        self.assertEqual(jev["route_agent"], "jev-builder")
         self.assertEqual(jev["route_skill"], "tdd")
         self.assertEqual(jev["mutability"], "WRITE")
         self.assertEqual(jev["route_latency_ms"], 99)

@@ -41,7 +41,7 @@ HOOK_SCRIPTS = (
     ("PostToolUse", "Skill", "claude-result.ts"),
 )
 HOOK_TIMEOUT_SECONDS = 12
-AGENT_NAMES = ("jev-haiku", "jev-sonnet", "jev-opus", "jev-researcher", "jev-reviewer")
+AGENT_NAMES = ("jev-explorer", "jev-builder", "jev-architect", "jev-researcher", "jev-reviewer")
 
 _ROUTER_FILES = ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json")
 _ROUTER_TREES = ("src", "bin")

@@ -20,7 +20,7 @@ let runs = 0;
 function fork(toolInput: object, { userSaid = "No file changes.", agents = {} as Record<string, string> } = {}) {
   const config = join(temp, `config-${++runs}`);
   mkdirSync(join(config, "agents"), { recursive: true });
-  const definitions = { "jev-haiku": `tools: ${READ}`, "jev-opus": `tools: ${READ}`, "jev-sonnet": `tools: ${WRITE}`, ...agents };
+  const definitions = { "jev-explorer": `tools: ${READ}`, "jev-architect": `tools: ${READ}`, "jev-builder": `tools: ${WRITE}`, ...agents };
   for (const [name, tools] of Object.entries(definitions)) {
     writeFileSync(join(config, "agents", `${name}.md`), `---\nname: ${name}\n${tools}\n---\n`);
   }
@@ -37,56 +37,56 @@ function fork(toolInput: object, { userSaid = "No file changes.", agents = {} as
   return result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput : null;
 }
 
-const sonnet = { subagent_type: "jev-sonnet", prompt: "Fix the failing parser test" };
+const builder = { subagent_type: "jev-builder", prompt: "Fix the failing parser test" };
 
 describe("a hard ban takes the write tools away", () => {
   it("reroutes a writing worker when the user banned changes", () => {
-    expect(fork(sonnet).updatedInput.subagent_type).toBe("jev-opus");
+    expect(fork(builder).updatedInput.subagent_type).toBe("jev-architect");
   }, 15_000);
 
   it("reroutes when the delegated task itself bans changes", () => {
-    const output = fork({ ...sonnet, prompt: "Investigate the build. Do not edit any files." }, { userSaid: "빌드 봐줘" });
-    expect(output.updatedInput.subagent_type).toBe("jev-opus");
+    const output = fork({ ...builder, prompt: "Investigate the build. Do not edit any files." }, { userSaid: "빌드 봐줘" });
+    expect(output.updatedInput.subagent_type).toBe("jev-architect");
   }, 15_000);
 
   it("keeps a read-only worker where it is", () => {
-    expect(fork({ ...sonnet, subagent_type: "jev-haiku" }).updatedInput.subagent_type).toBe("jev-haiku");
+    expect(fork({ ...builder, subagent_type: "jev-explorer" }).updatedInput.subagent_type).toBe("jev-explorer");
   }, 15_000);
 
   it("checks the definition instead of trusting the name", () => {
-    expect(fork(sonnet, { agents: { "jev-opus": `tools: ${WRITE}` } }).updatedInput.subagent_type).toBe("jev-haiku");
+    expect(fork(builder, { agents: { "jev-architect": `tools: ${WRITE}` } }).updatedInput.subagent_type).toBe("jev-explorer");
   }, 15_000);
 
   it.each([
     ["write tools", `tools: ${WRITE}`],
     ["no tool list, which inherits everything", "description: anything"],
   ])("denies the call when no agent is read-only: %s", (_name, definition) => {
-    const output = fork(sonnet, { agents: { "jev-opus": definition, "jev-haiku": definition } });
+    const output = fork(builder, { agents: { "jev-architect": definition, "jev-explorer": definition } });
     expect(output.permissionDecision).toBe("deny");
     expect(output.updatedInput).toBeUndefined();
   }, 15_000);
 
   it("reroutes a model-pinned call and keeps the model", () => {
-    const output = fork({ ...sonnet, model: "opus" });
-    expect(output.updatedInput).toMatchObject({ subagent_type: "jev-opus", model: "opus", prompt: sonnet.prompt });
+    const output = fork({ ...builder, model: "opus" });
+    expect(output.updatedInput).toMatchObject({ subagent_type: "jev-architect", model: "opus", prompt: builder.prompt });
   }, 15_000);
 
   it("reroutes a task that already carries the routing marker", () => {
-    const prompt = `${sonnet.prompt}\n${ROUTING_MARKER}`;
-    expect(fork({ ...sonnet, prompt }).updatedInput).toMatchObject({ subagent_type: "jev-opus", prompt });
+    const prompt = `${builder.prompt}\n${ROUTING_MARKER}`;
+    expect(fork({ ...builder, prompt }).updatedInput).toMatchObject({ subagent_type: "jev-architect", prompt });
   }, 15_000);
 
   it("denies resuming a writing worker", () => {
-    expect(fork({ ...sonnet, resume: "abc" }).permissionDecision).toBe("deny");
+    expect(fork({ ...builder, resume: "abc" }).permissionDecision).toBe("deny");
   }, 15_000);
 
   it("changes nothing without a ban", () => {
-    expect(fork(sonnet, { userSaid: "구현해줘" })).toBeNull();
-    expect(fork({ ...sonnet, model: "opus" }, { userSaid: "구현해줘" })).toBeNull();
+    expect(fork(builder, { userSaid: "구현해줘" })).toBeNull();
+    expect(fork({ ...builder, model: "opus" }, { userSaid: "구현해줘" })).toBeNull();
   }, 15_000);
 
   it("ships read-only definitions for the agents it reroutes to", () => {
-    for (const name of ["jev-opus", "jev-haiku"]) {
+    for (const name of ["jev-architect", "jev-explorer"]) {
       const tools = readFileSync(join(repo, ".claude/agents", `${name}.md`), "utf8").match(/^tools:(.*)$/m)![1]!;
       expect(tools).not.toMatch(/Edit|Write(?!r)\b|Bash/);
     }
@@ -97,10 +97,10 @@ describe("jev-reviewer under a ban on changes", () => {
   const review = { subagent_type: "jev-reviewer", prompt: "Review the uncommitted changes." };
   const agents = { "jev-reviewer": "tools: Read, Glob, Grep, Bash, Skill" };
 
-  it("is refused when the user banned changes, and points at jev-opus", () => {
+  it("is refused when the user banned changes, and points at jev-architect", () => {
     const output = fork(review, { agents });
     expect(output.permissionDecision).toBe("deny");
-    expect(output.permissionDecisionReason).toContain('subagent_type: "jev-opus"');
+    expect(output.permissionDecisionReason).toContain('subagent_type: "jev-architect"');
     expect(output.permissionDecisionReason).toMatch(/git diff.*outside the repository/);
   }, 15_000);
 

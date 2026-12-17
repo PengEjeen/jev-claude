@@ -1,3 +1,4 @@
+import { roleOf } from "../src/claude-agent-tools.ts";
 import { record } from "../src/claude-telemetry.ts";
 
 async function main() {
@@ -29,9 +30,10 @@ async function main() {
 
   if (!failed || input.is_interrupt || !agent.startsWith("jev-")) return;
 
+  const role = roleOf(agent);
   const nextAgent =
-    agent === "jev-haiku" ? "jev-sonnet" :
-    agent === "jev-sonnet" ? "jev-opus" :
+    role === "jev-explorer" ? "jev-builder" :
+    role === "jev-builder" ? "jev-architect" :
     null;
 
   console.log(JSON.stringify({

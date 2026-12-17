@@ -244,8 +244,8 @@ npm run eval:agent -- --arm jev-on="$JOBS/main-jev-on" --arm jev-off="$JOBS/main
   allowlist applies during agent setup was not checked.
 - **Failed routing is not plain Claude Code.** When the classifier is unreachable or fails, the prompt hook still injects the
   `[JEV ORCHESTRATION POLICY]` block. Usually it carries `Source: fallback`, a keyword-fallback route, and SELF-ROUTING
-  instructions: the lead is told to classify the task itself and dispatch exploration to `jev-haiku`, implementation to
-  `jev-sonnet` and review to `jev-opus`, and to look for matching skills (`bin/claude-hook.ts:42,58-66`). But if the prompt
+  instructions: the lead is told to classify the task itself and dispatch exploration to `jev-explorer`, implementation to
+  `jev-builder` and review to `jev-architect`, and to look for matching skills (`bin/claude-hook.ts:42,58-66`). But if the prompt
   matches the hard ban (`hardBan`, `src/claude-routing.ts`), the failed result is replaced by the read-only `shortcut` route
   and the block carries `Source: shortcut` without SELF-ROUTING instructions. So a `jev-on` run without a working classifier
   measures JEV's fallback and hard-ban policy plus the routing delay, not JEV's routing. Only when the hook process itself

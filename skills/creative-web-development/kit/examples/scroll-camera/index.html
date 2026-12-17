@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Scroll-driven camera</title>
+<style>
+  html, body { margin: 0; background: #06070b; color: #ece6dc; font: 15px/1.5 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; display: block; pointer-events: none; }
+  .hud { position: fixed; left: 20px; bottom: 16px; right: 20px; margin: 0; pointer-events: none; text-shadow: 0 1px 8px #000; }
+  main { position: relative; }
+  section { min-height: 100vh; min-height: 100svh; box-sizing: border-box; padding: 12vh 7vw; display: flex; flex-direction: column; justify-content: flex-end; text-shadow: 0 1px 14px #000; }
+  h1, h2 { font: 300 clamp(40px, 8vw, 96px)/1 Georgia, serif; margin: 0 0 12px; }
+  p { margin: 0; max-width: 32ch; }
+</style>
+</head>
+<body>
+<main>
+  <section><h1>Descent</h1><p>Scroll. The camera follows a spline, not the scrollbar.</p></section>
+  <section><h2>Threshold</h2><p>Position and gaze each travel their own curve.</p></section>
+  <section><h2>Gallery</h2><p>Damping is frame-rate independent.</p></section>
+  <section><h2>Core</h2><p>With reduced motion on, the camera cuts instead of gliding.</p></section>
+</main>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

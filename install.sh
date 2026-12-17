@@ -131,25 +131,46 @@ local_settings = root / ".claude/settings.local.json"
 rule_source = root / "rules/superpowers.md"
 rule_path = home / "rules/superpowers.md"
 
+skill_name = "creative-web-development"
+skill_source = root.parent / "skills" / skill_name
+skill_dir = home / "skills" / skill_name
+# Build output and dependencies of the skill's runnable kit are never copied or touched.
+skill_skip = {"node_modules", "dist", "shots"}
+
 agents = [
-    "jev-haiku",
-    "jev-sonnet",
-    "jev-opus",
+    "jev-explorer",
+    "jev-builder",
+    "jev-architect",
     "jev-researcher",
     "jev-reviewer",
 ]
+
+# Earlier names; an unchanged definition under one of them is removed on upgrade.
+renamed_agents = {
+    "jev-haiku": "jev-explorer",
+    "jev-sonnet": "jev-builder",
+    "jev-opus": "jev-architect",
+}
 
 # Recognize unchanged stock definitions from installs that did not record their hashes.
 legacy_agents = {
     "jev-haiku": {
         "6f7dc8e1da517d22affe83daa3648a46900969c9ff9544701c0223138a235618",
         "eb9b4c91bc2b0a9cd5c2b9ab3d803a83a4068674848af55f4674810671873af8",
+        "7df573587674f4433d6af9aba8c160f5038bba69dc1ebb93c9c88e72dc3f1498",
+        "ede3fc71b88932e67c2d554f1de459514118655522d35b81ca1357e61a58a94d",
     },
     "jev-opus": {
         "98e93b812eb1bf721a75bb1a9b87f26641ee0644d59e0b91bc626ee46fbdf5ca",
         "319f0c1572a29bc26739fcd1918dd26dfe934f3e007c28871f5bf0bdaf1ceffd",
+        "35347071fa1f8566d4d8ff49faece56451ad68c09278e37e44eab11010c1bbd2",
+        "e2bcab6b5990cbc3bb38acf33d3317c01cf0263eff81eac2b8a3ab958bb325de",
     },
-    "jev-sonnet": {"2148a514d6bd66dd41dab52c343acafe9a9bfcb2764fc224d48791550f1a421c", "89cdea2ea3491250d7ff0874d1c9c9e7eaab24b2ec341bf0b7def292dc9f607a"},
+    "jev-sonnet": {
+        "2148a514d6bd66dd41dab52c343acafe9a9bfcb2764fc224d48791550f1a421c",
+        "89cdea2ea3491250d7ff0874d1c9c9e7eaab24b2ec341bf0b7def292dc9f607a",
+        "5f4c74149031618d6650f15f14e371f47eb20471b511237b67d61067e5f2f9ea",
+    },
 }
 
 scripts = [
@@ -173,6 +194,44 @@ def digest(path):
 def render_rule():
     codex_task = shlex.quote(str(root / "bin/codex-task.sh"))
     return rule_source.read_bytes().replace(b"{{CODEX_TASK}}", codex_task.encode())
+
+def tree(base):
+    files = {}
+    for directory, dirs, names in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in skill_skip]
+        for name in names:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                files[path.relative_to(base).as_posix()] = path
+    return files
+
+def in_skill(path):
+    """The path and its parents up to and including the skill directory."""
+    return [path, *path.parents][:len(path.relative_to(skill_dir).parts) + 1]
+
+def unchanged(path, original_hash):
+    return (not any(p.is_symlink() for p in in_skill(path))
+            and path.is_file() and digest(path) == original_hash)
+
+def prune(path):
+    for directory in in_skill(path):
+        try:
+            directory.rmdir()
+        except OSError:
+            break
+
+def remove_renamed(owned):
+    for old, new in renamed_agents.items():
+        path = agents_dir / f"{old}.md"
+        if not path.is_symlink() and not path.exists():
+            owned.pop(old, None)
+        elif (not path.is_symlink() and path.is_file()
+                and digest(path) in legacy_agents[old] | {owned.get(old)}):
+            path.unlink()
+            owned.pop(old, None)
+            print(f"Removed agent: {old} (renamed to {new})")
+        else:
+            print(f"Preserved modified agent: {old} (renamed to {new})")
 
 def save_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +259,10 @@ manifest = load_json(manifest_path)
 owned = manifest.get("agents", {})
 original_owned = dict(owned)
 owned_rule = manifest.get("rule")
+owned_skill = {
+    name: value for name, value in manifest.get("skill", {}).items()
+    if not Path(name).is_absolute() and ".." not in Path(name).parts
+}
 
 managed_roots = {str(root)}
 
@@ -269,6 +332,12 @@ if action == "status":
     status = "MISSING" if not rule_path.is_file() else "OK" if rule_path.read_bytes() == render_rule() else "OUTDATED OR CUSTOMIZED"
     print(f"superpowers rule: {status}")
 
+    files = tree(skill_source)
+    current = all(unchanged(skill_dir / name, digest(src)) for name, src in files.items())
+    stale = any((skill_dir / name).is_file() for name in owned_skill if name not in files)
+    status = "MISSING" if not (skill_dir / "SKILL.md").is_file() else "OK" if current and not stale else "OUTDATED OR CUSTOMIZED"
+    print(f"{skill_name} skill: {status}")
+
     sys.exit(0)
 
 if action == "uninstall":
@@ -289,12 +358,26 @@ if action == "uninstall":
             else:
                 print(f"Preserved modified agent: {name}")
 
+    remove_renamed(owned)
+
     if owned_rule and rule_path.is_file():
         if digest(rule_path) == owned_rule:
             rule_path.unlink()
             print("Removed rule: superpowers")
         else:
             print("Preserved modified rule: superpowers")
+
+    removed = False
+    for name, original_hash in owned_skill.items():
+        path = skill_dir / name
+        if unchanged(path, original_hash):
+            path.unlink()
+            prune(path.parent)
+            removed = True
+        elif path.is_symlink() or path.exists():
+            print(f"Preserved modified skill file: {path}")
+    if removed:
+        print(f"Removed skill: {skill_name}")
 
     # Saved subagent reports are session data, not telemetry.
     shutil.rmtree(state_dir / "handoffs", ignore_errors=True)
@@ -340,6 +423,40 @@ rule_current = rule_path.is_file() and rule_path.read_bytes() == rule
 if not rule_current and (rule_path.is_symlink() or rule_path.exists() and digest(rule_path) != owned_rule):
     raise SystemExit(f"Rule conflict: {rule_path}. No changes made.")
 
+if not (skill_source / "SKILL.md").is_file():
+    raise SystemExit(f"Missing skill: {skill_source}")
+
+def skill_conflict(path):
+    raise SystemExit(f"Skill conflict: {path}. No changes made.")
+
+skill_files = tree(skill_source)
+stale_files = {
+    skill_dir / name: value
+    for name, value in owned_skill.items() if name not in skill_files
+}
+removable = {path for path, value in stale_files.items() if unchanged(path, value)}
+
+if skill_dir.is_symlink() or skill_dir.exists() and not skill_dir.is_dir():
+    skill_conflict(skill_dir)
+# A directory we never installed may only hold files identical to the source.
+if not owned_skill:
+    for name, path in tree(skill_dir).items():
+        if name not in skill_files:
+            skill_conflict(path)
+for path in stale_files:
+    if (path.is_symlink() or path.is_file()) and path not in removable:
+        skill_conflict(path)
+for name, src in skill_files.items():
+    dst = skill_dir / name
+    for path in in_skill(dst):
+        if path.is_symlink() or path != dst and path.is_file() and path not in removable:
+            skill_conflict(path)
+    if dst.is_dir():
+        if any(path not in removable for path in tree(dst).values()):
+            skill_conflict(dst)
+    elif dst.is_file() and digest(dst) not in (digest(src), owned_skill.get(name)):
+        skill_conflict(dst)
+
 local = {} if action == "sync-agents" else load_json(local_settings)
 try:
     agents_dir.mkdir(parents=True, exist_ok=True)
@@ -362,6 +479,7 @@ try:
                 temporary.unlink()
         owned[name] = digest(dst)
         print(f"Installed agent: {name}")
+    remove_renamed(owned)
 
     if rule_current:
         print("Current rule: superpowers")
@@ -373,11 +491,34 @@ try:
     rule_changed = owned_rule != digest(rule_path)
     owned_rule = digest(rule_path)
 
-    if action == "sync-agents" and (owned != original_owned or rule_changed):
+    skill_updated = bool(removable)
+    for path in removable:
+        path.unlink()
+        prune(path.parent)
+    for name, src in skill_files.items():
+        dst = skill_dir / name
+        if dst.is_file() and digest(src) == digest(dst):
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".jev-", delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            shutil.copy2(src, temporary)
+            temporary.replace(dst)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        skill_updated = True
+    print(f"{'Installed' if skill_updated else 'Current'} skill: {skill_name}")
+    original_skill = owned_skill
+    owned_skill = {name: digest(skill_dir / name) for name in skill_files}
+
+    if action == "sync-agents" and (owned != original_owned or rule_changed or owned_skill != original_skill):
         manifest.setdefault("repository", str(root))
         manifest["agents"] = owned
         if owned_rule:
             manifest["rule"] = owned_rule
+        manifest["skill"] = owned_skill
         save_json(manifest_path, manifest)
 except OSError as error:
     raise SystemExit(f"Cannot update Claude agent definitions in {agents_dir}: {error.strerror}") from error
@@ -429,11 +570,13 @@ save_json(manifest_path, {
     "provider": "inference",
     "agents": owned,
     **({"rule": owned_rule} if owned_rule else {}),
+    "skill": owned_skill,
 })
 
 print("\n=== JEV Global Installation Complete ===")
 print("Settings:", settings_path)
 print("Agents:", agents_dir)
+print("Skill:", skill_dir)
 print("Provider: Inference.sh")
 print("Model: autotrust/jev-27b-vl")
 print("Restart Claude Code to apply changes.")

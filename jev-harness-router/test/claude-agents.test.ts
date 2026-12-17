@@ -32,15 +32,15 @@ describe("packaged agent definitions", () => {
     expect(text).toContain("forbids changes");
   });
 
-  it("jev-sonnet preloads the Ponytail coding skill and keeps its tools", () => {
-    const text = readFileSync(new URL("../.claude/agents/jev-sonnet.md", import.meta.url), "utf8");
+  it("jev-builder preloads the Ponytail coding skill and keeps its tools", () => {
+    const text = readFileSync(new URL("../.claude/agents/jev-builder.md", import.meta.url), "utf8");
     expect(text).toMatch(/^skills:\n {2}- ponytail:ponytail$/m);
     expect(text).toMatch(/not installed/i);
-    expect(agentTools(cwd, "jev-sonnet").has("Edit")).toBe(true);
+    expect(agentTools(cwd, "jev-builder").has("Edit")).toBe(true);
   });
 });
 
-describe.each(["jev-haiku", "jev-opus", "jev-researcher", "jev-reviewer", "jev-sonnet"])("shipped definition %s", name => {
+describe.each(["jev-explorer", "jev-architect", "jev-researcher", "jev-reviewer", "jev-builder"])("shipped definition %s", name => {
   const text = readFileSync(new URL(`../.claude/agents/${name}.md`, import.meta.url), "utf8");
   const header = (key: string) => text.match(new RegExp(`^${key}:[ \\t]*(.*)$`, "m"))?.[1]?.trim() ?? "";
   const tools = header("tools").split(/\s*,\s*/);
@@ -53,8 +53,8 @@ describe.each(["jev-haiku", "jev-opus", "jev-researcher", "jev-reviewer", "jev-s
 
   it("cannot delegate and has only the tools of its role", () => {
     lacks("Agent", "Task");
-    if (name !== "jev-sonnet") lacks("Edit", "Write", "NotebookEdit");
-    if (!["jev-sonnet", "jev-reviewer"].includes(name)) lacks("Bash");
+    if (name !== "jev-builder") lacks("Edit", "Write", "NotebookEdit");
+    if (!["jev-builder", "jev-reviewer"].includes(name)) lacks("Bash");
   });
 
   it("has the team block", () => {

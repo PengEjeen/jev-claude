@@ -2,6 +2,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ancestorsOf, claudeConfigDir } from "./claude-plugins.ts";
 
+// Old names of renamed agents: install.sh keeps a customised one, so hooks must treat it as its new name.
+const RENAMED: Record<string, string> = { "jev-haiku": "jev-explorer", "jev-sonnet": "jev-builder", "jev-opus": "jev-architect" };
+export const roleOf = (agent: string) => RENAMED[agent] ?? agent;
+
 export function agentTools(cwd: string, agent: string): ReadonlySet<string> {
   const files = [
     ...ancestorsOf(cwd).reverse().map(directory => join(directory, ".claude", "agents", agent + ".md")),

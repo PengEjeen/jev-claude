@@ -60,10 +60,10 @@ async function main() {
     ] : []),
     ...(selfRouting ? [
       "SELF-ROUTING: you are the orchestrator. Classify the task yourself, then dispatch it directly:",
-      "- Exploration, search or reading many files: Agent jev-haiku (parallel when independent).",
-      "- Implementation, debugging, tests: Agent jev-sonnet. Give each worker disjoint files and a concrete verification command.",
+      "- Exploration, search or reading many files: Agent jev-explorer (parallel when independent).",
+      "- Implementation, debugging, tests: Agent jev-builder. Give each worker disjoint files and a concrete verification command.",
       "- External research (libraries, APIs, products, prior art, anything not in this repo): Agent jev-researcher, before the plan is written.",
-      "- Architecture decisions, hard failures: Agent jev-opus.",
+      "- Architecture decisions, hard failures: Agent jev-architect.",
       "- Review of a finished change: Agent jev-reviewer.",
       ...(fallbackPlugins?.skills.length || fallbackPlugins?.agents.length ? ["- Prefer a candidate skill or subagent listed below when one fits the task."] : []),
       `- Need more candidates? Run via Bash: ${catalogCommand} "<task description>" [limit]. It lists matching installed skills, subagents and MCP servers.`,
@@ -91,7 +91,7 @@ async function main() {
     ...(failStreak >= 3 ? [
       `Codex QA here has failed ${failStreak} times in a row: stop retrying and report the open findings to the user.`,
     ] : failStreak ? [
-      "The last Codex QA here failed. Send the fix to jev-sonnet (it will run on opus).",
+      "The last Codex QA here failed. Send the fix to jev-builder (it will run on opus).",
     ] : []),
     ...(readOnly ? [
       "This turn is read-only: do not modify files.",
@@ -100,10 +100,10 @@ async function main() {
       "For work assigned to Claude, execute small tasks directly and delegate independent subtasks to the JEV agents when useful.",
       ...(pluginAgent ? [`If delegating this task in Claude, prefer the installed subagent ${pluginAgent} when available and permitted.`] : []),
       ...(selfRouting ? [] : [
-        "Use jev-haiku for read-only exploration.",
-        "Use jev-sonnet for implementation and testing.",
+        "Use jev-explorer for read-only exploration.",
+        "Use jev-builder for implementation and testing.",
         "Use jev-researcher for external research before planning.",
-        "Use jev-opus for difficult architecture and root-cause analysis.",
+        "Use jev-architect for difficult architecture and root-cause analysis.",
       ]),
       ...(djangoReview ? [] : [
         `Use jev-reviewer to review the change before ${hasQaGate ? "the QA gate" : "you report it done"}, unless the change is a trivial edit. Fix its "Must fix" findings first.`,

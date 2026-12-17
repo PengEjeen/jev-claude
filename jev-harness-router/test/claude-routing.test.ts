@@ -55,7 +55,7 @@ describe("Claude Code runner selection", () => {
   it("does not advertise tools unavailable to the selected agent", async () => {
     stubInference(["tool::Edit", "tool::TodoWrite", "tool::WebSearch"]);
     const decision = await routeClaudeTask("Read the parser code", process.cwd(), "test", "fork");
-    expect(decision.agent).toBe("jev-haiku");
+    expect(decision.agent).toBe("jev-explorer");
     expect(decision.route.tools).not.toContain("Edit");
     expect(decision.route.tools).not.toContain("TodoWrite");
   });

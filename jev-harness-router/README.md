@@ -119,7 +119,7 @@ Claude Code environment to disable this integration.
 
 Each `verify` run appends its verdict and checkout path, never the task text, to
 `jev-router/events.jsonl` in Claude Code's configuration directory. After one or two
-failures in a checkout within 2 hours, with no pass since, a `jev-sonnet` call that may
+failures in a checkout within 2 hours, with no pass since, a `jev-builder` call that may
 write runs on Opus unless the caller named a model. After three, the hooks tell the lead
 to stop and report the open findings.
 
@@ -133,9 +133,15 @@ work to the JEV agents and keeps the Codex QA gate, to `rules/` in Claude Code's
 configuration directory. `sync-agents` refreshes that rule too. `uninstall` removes the
 rule if unchanged and leaves the plugin installed.
 
+`../install.sh` also copies `skills/creative-web-development` to
+`skills/creative-web-development` in that configuration directory, leaving out
+`node_modules`, `dist` and `shots`. It follows the same rules as the agents:
+`sync-agents` refreshes it too, a modified, foreign or symlinked target stops the run
+before anything changes, `uninstall` removes only unchanged files, and `status` reports it.
+
 `jev-researcher` does external research (libraries, APIs, products, prior art) and returns
 sources, so the lead plans from them. `jev-reviewer` reviews a finished change and lists
-"Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; it is used by `jev-reviewer` (the review skill) and preloaded into `jev-sonnet` (the coding rules). After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
+"Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; it is used by `jev-reviewer` (the review skill) and preloaded into `jev-builder` (the coding rules). After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
 
 ### Session handoff
 
@@ -154,7 +160,7 @@ removes the directory.
 
 ### Known limits
 
-- Keyword fallback (used only while every router provider is failing) is a hint, not a classifier. Known misroutes: "but" does not split clauses ("Don't fix it yet but review the diff" goes to jev-sonnet); a mixed ask such as "구현하고 리뷰해줘" goes to read-only jev-opus by tier; a verb-less bug report ("The review page crashes on submit") goes to jev-reviewer. The lead classifies each task itself, so restore the router provider rather than extending the keywords.
+- Keyword fallback (used only while every router provider is failing) is a hint, not a classifier. Known misroutes: "but" does not split clauses ("Don't fix it yet but review the diff" goes to jev-builder); a mixed ask such as "구현하고 리뷰해줘" goes to read-only jev-architect by tier; a verb-less bug report ("The review page crashes on submit") goes to jev-reviewer. The lead classifies each task itself, so restore the router provider rather than extending the keywords.
 - A provider hold (HTTP 401/402/403, 10 minutes) stores system uptime but no boot id, so a reboot very soon after a hold can leave it in place until its wall-clock expiry.
 - A handoff report that itself ends in U+FFFD loses that character when stored.
 - The Codex QA gate is enforced by prompt text only, and Codex's read-only sandbox cannot run vitest, so the lead pastes fresh test output into the task.

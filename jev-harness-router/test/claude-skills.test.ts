@@ -63,8 +63,8 @@ beforeEach(() => {
     JSON.stringify({ plugins: { "ecc@ecc": [{ scope: "user", installPath: ecc }] } }));
   write(join(ecc, ".claude-plugin/plugin.json"), JSON.stringify({ name: "ecc" }));
   for (let i = 0; i < 80; i++) write(join(ecc, "commands", `aa-${String(i).padStart(2, "0")}.md`), card("Miscellaneous command"));
-  for (const agent of ["jev-haiku", "jev-sonnet", "jev-opus"]) {
-    const tools = agent === "jev-sonnet" ? "Read, Glob, Grep, Edit, Write, Bash, Skill" : "Read, Glob, Grep, Skill";
+  for (const agent of ["jev-explorer", "jev-builder", "jev-architect"]) {
+    const tools = agent === "jev-builder" ? "Read, Glob, Grep, Edit, Write, Bash, Skill" : "Read, Glob, Grep, Skill";
     write(join(config, "agents", `${agent}.md`), `---\nname: ${agent}\ntools: ${tools}\n---\n`);
   }
   vi.stubEnv("CLAUDE_CONFIG_DIR", config);
@@ -105,7 +105,7 @@ describe("a Korean prompt reaches the matching skill end to end", () => {
 
   it("names it in the fork hook output", () => {
     const output = runHook("bin/claude-fork.ts", {
-      tool_input: { subagent_type: "jev-sonnet", prompt: PROMPT }, cwd: project, session_id: "test",
+      tool_input: { subagent_type: "jev-builder", prompt: PROMPT }, cwd: project, session_id: "test",
     });
     expect(output.updatedInput.prompt).toContain(`Recommended skill: ${SKILL}`);
   }, 15_000);
@@ -157,7 +157,7 @@ describe("S2: read-only turns", () => {
     expect(decision.readOnly).toBe(true);
     expect(decision.route.skill).toBe(SKILL);
     expect(decision.route.tools.sort()).toEqual(["Glob", "Grep", "Read", "Skill"]);
-    expect(decision.agent).toBe("jev-haiku");
+    expect(decision.agent).toBe("jev-explorer");
   });
 
   it("keeps the read-only restriction when inference is down", async () => {
@@ -257,9 +257,9 @@ describe("S4: skill telemetry", () => {
 
   it("says why a candidate was dropped", async () => {
     useRouter(stubRouter(SKILL));
-    write(join(config, "agents", "jev-haiku.md"), "---\ntools: Read\n---\n");
-    write(join(config, "agents", "jev-sonnet.md"), "---\ntools: Read\n---\n");
-    write(join(config, "agents", "jev-opus.md"), "---\ntools: Read\n---\n");
+    write(join(config, "agents", "jev-explorer.md"), "---\ntools: Read\n---\n");
+    write(join(config, "agents", "jev-builder.md"), "---\ntools: Read\n---\n");
+    write(join(config, "agents", "jev-architect.md"), "---\ntools: Read\n---\n");
     await routeClaudeTask(PROMPT, project, "test", "prompt");
     expect(lastEvent()).toMatchObject({ candidateSkill: SKILL, skill: null, skillDropReason: "agent-lacks-skill-tool" });
   });
@@ -276,7 +276,7 @@ describe("S4: skill telemetry", () => {
 
   it("records the same fields on the fork event", () => {
     runHook("bin/claude-fork.ts", {
-      tool_input: { subagent_type: "jev-sonnet", prompt: PROMPT }, cwd: project, session_id: "test",
+      tool_input: { subagent_type: "jev-builder", prompt: PROMPT }, cwd: project, session_id: "test",
     });
     const events = readFileSync(join(config, "jev-router/events.jsonl"), "utf8")
       .trim().split("\n").map(line => JSON.parse(line));

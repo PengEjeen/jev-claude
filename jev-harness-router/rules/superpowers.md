@@ -14,20 +14,20 @@ Only the lead designs, plans and dispatches.
 - Headless or unattended runs (no one to answer): skip brainstorming; state assumptions and continue.
 - Reports are saved per session, and each jev agent sees the list of earlier ones when it starts. Refer to an earlier report by agent name instead of pasting it.
 - A report with a `Needs: <agent> — ...` line is a request to you: dispatch the named agent.
-- State the order when tasks depend on each other (jev-researcher or jev-haiku before jev-sonnet, jev-reviewer after), and start the later agent only after the earlier one has returned, so that it has the report.
-- Under superpowers:subagent-driven-development, the per-task review is jev-opus for spec compliance and jev-reviewer for code quality.
+- State the order when tasks depend on each other (jev-researcher or jev-explorer before jev-builder, jev-reviewer after), and start the later agent only after the earlier one has returned, so that it has the report.
+- Under superpowers:subagent-driven-development, the per-task review is jev-architect for spec compliance and jev-reviewer for code quality.
 
 ## Agent mapping
 When a skill names general-purpose or another agent, use these instead.
 
 | Work | Agent |
 |---|---|
-| Exploration, search in the codebase | jev-haiku |
+| Exploration, search in the codebase | jev-explorer |
 | External research | jev-researcher |
-| Implementation, tests, debugging | jev-sonnet |
-| Design decisions, root-cause analysis | jev-opus |
-| Code review of a change | jev-reviewer (skill ponytail:ponytail-review); when the user forbids changes, jev-opus with the diff pasted into the prompt by the lead, or saved outside the repository (session scratchpad or temp dir) with that path named |
-| Plan, spec and spec-compliance review | jev-opus |
+| Implementation, tests, debugging | jev-builder |
+| Design decisions, root-cause analysis | jev-architect |
+| Code review of a change | jev-reviewer (skill ponytail:ponytail-review); when the user forbids changes, jev-architect with the diff pasted into the prompt by the lead, or saved outside the repository (session scratchpad or temp dir) with that path named |
+| Plan, spec and spec-compliance review | jev-architect |
 
 jev-* agents do not delegate further.
 

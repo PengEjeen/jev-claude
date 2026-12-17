@@ -145,12 +145,12 @@ describe("prompt hook policy text", () => {
     expect(context).toContain("read-only");
     expect(context).not.toContain("QA GATE");
     expect(context).not.toContain("SELF-ROUTING");
-    expect(context).not.toContain("Use jev-sonnet");
+    expect(context).not.toContain("Use jev-builder");
   });
 
   it("lists the agents once, points at no ecc, and names the heredoc delimiter", () => {
     const context = hookContext("Implement a retry in the HTTP client");
-    expect(context.match(/jev-haiku/g)).toHaveLength(1);
+    expect(context.match(/jev-explorer/g)).toHaveLength(1);
     expect(context).not.toMatch(/ecc/i);
     expect(context).not.toContain("candidates above");
     expect(context).toContain("JEV_TASK_EOF");

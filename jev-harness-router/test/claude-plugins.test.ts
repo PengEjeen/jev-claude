@@ -96,7 +96,7 @@ describe("installed Claude plugin capabilities", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("backend unreachable")));
     const result = await routeClaudeTask("변경 코드 리뷰해줘", project, "test", "prompt");
     expect(result.route.skill).toBe("ecc:django-reviewer");
-    expect(result.agent).toBe("jev-opus");
+    expect(result.agent).toBe("jev-architect");
     expect(result.codexMode).toBeNull();
   });
 

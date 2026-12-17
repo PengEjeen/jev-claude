@@ -1,7 +1,7 @@
 import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { checkoutOf, qaFailStreak, record } from "../src/claude-telemetry.ts";
-import { agentTools, readOnlyAgent } from "../src/claude-agent-tools.ts";
+import { agentTools, readOnlyAgent, roleOf } from "../src/claude-agent-tools.ts";
 import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 
@@ -41,16 +41,17 @@ async function main() {
   if (previousAgent === "jev-reviewer") {
     const said = latestClaudeUserMessage(
       typeof input.transcript_path === "string" ? input.transcript_path : undefined, input.session_id ?? "unknown");
-    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. jev-opus has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-opus".');
+    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. jev-architect has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-architect".');
     return;
   }
 
   // Never replace unrelated or specialized agents.
+  const role = roleOf(previousAgent);
   if (![
-    "jev-haiku",
-    "jev-sonnet",
-    "jev-opus",
-  ].includes(previousAgent)) return;
+    "jev-explorer",
+    "jev-builder",
+    "jev-architect",
+  ].includes(role)) return;
 
   const task = String(tool.prompt ?? "").trim();
 
@@ -66,10 +67,10 @@ async function main() {
   // A ban on changes is enforced by the worker's tool list, not by asking it nicely.
   const latestUser = latestClaudeUserMessage(transcript, sessionId);
   const banned = hardBan(task) || hardBan(latestUser ?? "");
-  const restricted = banned ? readOnlyAgent(cwd,
-    previousAgent === "jev-haiku" ? ["jev-haiku", "jev-opus"] : ["jev-opus", "jev-haiku"]) : undefined;
+  const restricted = banned ? readOnlyAgent(cwd, [previousAgent,
+    ...(role === "jev-explorer" ? ["jev-explorer", "jev-architect"] : ["jev-architect", "jev-explorer"])]) : undefined;
   if (banned && !restricted) {
-    deny("Changes are forbidden and neither jev-opus nor jev-haiku is defined with read-only tools.");
+    deny("Changes are forbidden and neither jev-architect nor jev-explorer is defined with read-only tools.");
     return;
   }
 
@@ -87,7 +88,7 @@ async function main() {
 
   // What recent QA failures mean for a call that is about to write code.
   const escalation = (selectedAgent: string, readOnly: boolean) => {
-    const applies = failStreak > 0 && selectedAgent === "jev-sonnet" && !readOnly && !banned;
+    const applies = failStreak > 0 && roleOf(selectedAgent) === "jev-builder" && !readOnly && !banned;
     const escalated = applies && failStreak < STOP_AFTER && !tool.model;
     return {
       escalated,
@@ -172,14 +173,13 @@ async function main() {
   // Preserve explicit advisor and implementation roles.
   // Never expand the permissions of a read-only worker.
   // In auto mode the caller's agent is what runs; under a ban it is already `restricted`.
-  const selectedAgent = auto ? previousAgent : restricted ?? (
-    statusQuery ? "jev-haiku" :
-    previousAgent === "jev-opus" ? previousAgent :
-    previousAgent === "jev-sonnet" ? previousAgent :
-    agent === "jev-sonnet" ? previousAgent :
-    agent);
+  const wanted =
+    statusQuery ? "jev-explorer" :
+    role === "jev-architect" || role === "jev-builder" || agent === "jev-builder" ? previousAgent :
+    agent;
+  const selectedAgent = auto ? previousAgent : restricted ?? (roleOf(wanted) === role ? previousAgent : wanted);
   const allowed = agentTools(cwd, selectedAgent);
-  const canWrite = selectedAgent === "jev-sonnet" && !readOnly;
+  const canWrite = roleOf(selectedAgent) === "jev-builder" && !readOnly;
   const writeSkill = /(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(candidateSkill ?? "");
   const skill = allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
   const tools = candidateTools.filter(tool => allowed.has(tool));

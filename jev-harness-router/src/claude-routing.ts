@@ -126,20 +126,20 @@ export async function routeClaudeTask(
   const candidateSkill = intent.djangoReview && catalog.isSkillId("ecc:django-reviewer") ? "ecc:django-reviewer" : route.skill;
   const typed = userText(message);
   const keywordGuess = stage === "prompt" && (route.source === "fallback" || banned);
-  // jev-reviewer declares model opus and jev-researcher sonnet; a review nobody may act on goes to jev-opus.
+  // jev-reviewer declares model opus and jev-researcher sonnet; a review nobody may act on goes to jev-architect.
   const ask = governingAsk(typed, banned);
   const specialist = intent.djangoReview || !keywordGuess ? null :
-    ask === "review" ? (banned ? ["jev-opus", "deep"] as const : ["jev-reviewer", "deep"] as const) :
+    ask === "review" ? (banned ? ["jev-architect", "deep"] as const : ["jev-reviewer", "deep"] as const) :
     ask === "research" && !banned ? ["jev-researcher", "balanced"] as const : null;
   // The keyword tier can name a read-only agent ("검증", or no hint at all) for plain work.
   const plainWork = keywordGuess && !banned && !intent.djangoReview && ask === "work" && !MIXED_ASK.test(typed);
   const agent =
-    intent.djangoReview ? "jev-opus" :
+    intent.djangoReview ? "jev-architect" :
     specialist ? specialist[0] :
-    plainWork ? "jev-sonnet" :
-    candidateSkill === "ecc:orch-fix-defect" ? "jev-sonnet" :
-    route.model.toLowerCase().includes("opus") ? "jev-opus" :
-    route.model.toLowerCase().includes("haiku") ? "jev-haiku" : "jev-sonnet";
+    plainWork ? "jev-builder" :
+    candidateSkill === "ecc:orch-fix-defect" ? "jev-builder" :
+    route.model.toLowerCase().includes("opus") ? "jev-architect" :
+    route.model.toLowerCase().includes("haiku") ? "jev-explorer" : "jev-builder";
   const allowed = agentTools(cwd, agent);
   const tools = offered.filter(tool => allowed.has(tool) || (stage === "prompt" && tool.startsWith("mcp__plugin_")));
   const skill = allowed.has("Skill") ? candidateSkill : null;
@@ -169,7 +169,7 @@ export async function routeClaudeTask(
     specialist ? catalog.modelFor(specialist[1]).id :
     plainWork ? catalog.modelFor("balanced").id :
     candidateSkill === "ecc:orch-fix-defect" ? catalog.modelFor("balanced").id : route.model;
-  const effort = agent === "jev-haiku" ? "medium" : route.effort;
+  const effort = agent === "jev-explorer" ? "medium" : route.effort;
 
   const skillDropReason =
     skill ? null :

@@ -1,5 +1,5 @@
 import { exitAfterFlush } from "./util.ts";
-import { JEV_AGENTS, saveReport, startContext } from "../src/claude-handoff.ts";
+import { isJevAgent, saveReport, startContext } from "../src/claude-handoff.ts";
 import { record } from "../src/claude-telemetry.ts";
 
 /** Subagents of one session share their reports through files: this saves them and lists them at start. */
@@ -10,7 +10,7 @@ async function main() {
 
   const event = String(input.hook_event_name ?? "");
   const type = typeof input.agent_type === "string" ? input.agent_type : "";
-  const mine = JEV_AGENTS.includes(type);
+  const mine = isJevAgent(type);
   const common = { sessionId: input.session_id, agentId: input.agent_id };
 
   if (event === "PostToolUse") {
