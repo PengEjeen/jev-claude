@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTING_MARKER } from "../src/claude-fork-claim.ts";
-import { checkoutOf, qaFailStreak, record } from "../src/claude-telemetry.ts";
+import { checkoutOf, qaFailStreak, record, worstQaFail } from "../src/claude-telemetry.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "jev-escalate-")));
@@ -33,6 +33,10 @@ const MINUTE = 60_000;
 
 function verdict(value: string, minutesAgo = 1, checkout = project, now = NOW) {
   return JSON.stringify({ event: "qa_verdict", checkout, verdict: value, timestamp: new Date(now - minutesAgo * MINUTE).toISOString() });
+}
+
+function unitVerdict(unit: unknown, value: string, minutesAgo = 1) {
+  return JSON.stringify({ event: "qa_verdict", checkout: project, unit, verdict: value, timestamp: new Date(NOW - minutesAgo * MINUTE).toISOString() });
 }
 
 function writeEvents(lines: string[]) {
@@ -130,6 +134,55 @@ describe("qaFailStreak", () => {
     expect(() => streak()).not.toThrow();
     expect(streak()).toBe(2);
   });
+
+  const worst = () => worstQaFail(project, NOW);
+
+  it("acts on the worst unit, even when another unit has the latest verdict", () => {
+    writeEvents([unitVerdict("a", "FAIL", 9), unitVerdict("a", "FAIL", 8), unitVerdict("b", "FAIL", 7)]);
+    expect(worst()).toEqual({ streak: 2, unit: "a" });
+    expect(streak()).toBe(2);
+  });
+
+  it("counts each unit's streak separately, not as a mix", () => {
+    writeEvents([unitVerdict("b", "FAIL", 9), unitVerdict("a", "FAIL", 8), unitVerdict("b", "FAIL", 7), unitVerdict("a", "PASS", 6)]);
+    expect(worst()).toEqual({ streak: 2, unit: "b" });
+  });
+
+  it("does not let one unit's pass clear another unit's streak", () => {
+    writeEvents([unitVerdict("a", "FAIL", 9), unitVerdict("a", "FAIL", 8), unitVerdict("b", "PASS", 7)]);
+    expect(worst()).toEqual({ streak: 2, unit: "a" });
+    writeEvents([unitVerdict("a", "FAIL", 9), unitVerdict("b", "PASS", 8), unitVerdict("a", "FAIL", 7)]);
+    expect(worst()).toEqual({ streak: 2, unit: "a" });
+  });
+
+  it("is zero once every unit's latest verdict is a pass", () => {
+    writeEvents([unitVerdict("a", "FAIL", 9), unitVerdict("b", "FAIL", 8), unitVerdict("a", "PASS", 7), unitVerdict("b", "PASS", 6)]);
+    expect(worst()).toEqual({ streak: 0, unit: "" });
+  });
+
+  it("names the most recently failed unit on a tie", () => {
+    writeEvents([unitVerdict("a", "FAIL", 9), unitVerdict("b", "FAIL", 8)]);
+    expect(worst()).toEqual({ streak: 1, unit: "b" });
+  });
+
+  it("treats runs without a unit as a unit of their own, with no name", () => {
+    writeEvents([verdict("FAIL", 9), unitVerdict("a", "FAIL", 8), verdict("FAIL", 7)]);
+    expect(worst()).toEqual({ streak: 2, unit: "" });
+    writeEvents([verdict("FAIL", 9), verdict("PASS", 8), unitVerdict("a", "FAIL", 7)]);
+    expect(worst()).toEqual({ streak: 1, unit: "a" });
+  });
+
+  it("ignores another checkout's verdicts", () => {
+    writeEvents([unitVerdict("a", "FAIL", 9), verdict("FAIL", 8, "/elsewhere"), verdict("FAIL", 7, "/elsewhere")]);
+    expect(worst()).toEqual({ streak: 1, unit: "a" });
+  });
+
+  it.each<[unknown]>([[123], [null], [{ toString: null }], [["a"]], ["bad unit"], ["../x"], ["x".repeat(65)]])(
+    "treats a unit of %j as no unit", (unit) => {
+      writeEvents([verdict("FAIL", 9), unitVerdict(unit, "FAIL", 8)]);
+      expect(() => worst()).not.toThrow();
+      expect(worst()).toEqual({ streak: 2, unit: "" });
+    });
 });
 
 describe("checkoutOf", () => {
@@ -142,7 +195,7 @@ describe("checkoutOf", () => {
 });
 
 describe("codex-task.sh records the verdict", () => {
-  function run(reply: string, { mode = "verify", cwd = project, env = {} as Record<string, string> } = {}) {
+  function run(reply: string, { mode = "verify", cwd = project, env = {} as Record<string, string>, args = [] as string[] } = {}) {
     const bin = join(temp, "fake-bin");
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(bin, "codex"), `#!/usr/bin/env bash
@@ -155,7 +208,7 @@ done
 exit "\${FAKE_STATUS:-0}"
 `);
     chmodSync(join(bin, "codex"), 0o755);
-    return spawnSync("bash", [join(repo, "bin/codex-task.sh"), mode], {
+    return spawnSync("bash", [join(repo, "bin/codex-task.sh"), mode, ...args], {
       cwd,
       input: "secret task text",
       env: { ...process.env, CLAUDE_CONFIG_DIR: config, JEV_CODEX_DISABLED: "0", FAKE_REPLY: reply, PATH: bin + delimiter + process.env.PATH, ...env },
@@ -184,6 +237,16 @@ exit "\${FAKE_STATUS:-0}"
     expect(run("VERDICT: FAIL", { cwd: nested })).toBe(3);
     expect(events()[0].checkout).toBe(project);
     expect(qaFailStreak(checkoutOf(nested), Date.now())).toBe(1);
+  });
+
+  it("logs the unit, and the hooks then follow the worst unit's streak", () => {
+    expect(run("VERDICT: FAIL", { args: ["--unit", "alpha"] })).toBe(3);
+    expect(run("VERDICT: FAIL", { args: ["--unit", "alpha"] })).toBe(3);
+    expect(events()).toMatchObject([{ unit: "alpha", verdict: "FAIL" }, { unit: "alpha", verdict: "FAIL" }]);
+    expect(qaFailStreak(project, Date.now())).toBe(2);
+    expect(run("VERDICT: FAIL", { args: ["--unit", "beta"] })).toBe(3);
+    expect(events()[2]).toMatchObject({ event: "qa_verdict", checkout: project, unit: "beta", verdict: "FAIL" });
+    expect(worstQaFail(project, Date.now())).toEqual({ streak: 2, unit: "alpha" });
   });
 
   it("stays valid JSON for a path with quotes and backslashes", () => {
@@ -327,6 +390,22 @@ describe("fork hook escalation", () => {
     expect(output.additionalContext).toMatch(/open findings/i);
     expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 3 });
   }, 15_000);
+
+  it("keeps the stop message unscoped for runs without --unit", () => {
+    failures(3);
+    expect(fork(builder).additionalContext).not.toMatch(/unit|other units/i);
+  }, 15_000);
+
+  it("names the unit in the stop message and lets other units proceed", () => {
+    writeEvents(Array.from({ length: 3 }, () => JSON.stringify({
+      event: "qa_verdict", checkout: project, unit: "alpha", verdict: "FAIL", timestamp: new Date().toISOString(),
+    })));
+    const text = fork(builder).additionalContext;
+    expect(text).toMatch(/unit "alpha"/);
+    expect(text).toMatch(/applies to unit "alpha" only/i);
+    expect(text).toMatch(/other units may proceed/i);
+    expect(forkEvent()).toMatchObject({ qaFailStreak: 3 });
+  }, 15_000);
 });
 
 describe("prompt hook after a failed QA run", () => {
@@ -346,5 +425,27 @@ describe("prompt hook after a failed QA run", () => {
 
   it("says nothing without a failure", () => {
     expect(context()).not.toMatch(/last Codex QA/i);
+  }, 15_000);
+
+  it("names no unit for runs without --unit", () => {
+    failures(1);
+    expect(context()).not.toMatch(/unit "|other units/);
+  }, 15_000);
+
+  it("names the worst unit, which a later failure of another unit does not hide", () => {
+    const at = (unit: string, minutesAgo: number) => JSON.stringify({
+      event: "qa_verdict", checkout: project, unit, verdict: "FAIL", timestamp: new Date(Date.now() - minutesAgo * MINUTE).toISOString(),
+    });
+    writeEvents([at("alpha", 4), at("alpha", 3), at("alpha", 2), at("beta", 1)]);
+    const text = context();
+    expect(text).toMatch(/Codex QA for unit "alpha" .*failed 3 times.*stop/i);
+    expect(text).toMatch(/applies to unit "alpha" only.*other units may proceed/i);
+    expect(text).not.toContain("beta");
+  }, 15_000);
+
+  it("names the unit when sending the fix to opus", () => {
+    writeEvents([JSON.stringify({ event: "qa_verdict", checkout: project, unit: "alpha", verdict: "FAIL", timestamp: new Date().toISOString() })]);
+    expect(context()).toMatch(/last Codex QA for unit "alpha" .*failed.*jev-builder.*opus/i);
+    expect(context()).toMatch(/applies to unit "alpha" only.*other units may proceed/i);
   }, 15_000);
 });

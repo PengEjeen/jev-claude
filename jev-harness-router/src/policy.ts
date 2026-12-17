@@ -148,6 +148,8 @@ export interface PolicyResult<C extends CatalogSpec = DefaultCatalogSpec> {
   readonly mutability: Mutability;
   readonly execution: boolean;
   readonly prohibited: boolean;
+  /** The classifier answered the prohibition question. Without it `prohibited` is no answer. */
+  readonly prohibitionAnswered: boolean;
   readonly mutabilityAnswer?: MutabilityAnswer | undefined;
   readonly why: readonly string[];
   readonly diagnostics: Diagnostics;
@@ -305,6 +307,16 @@ export function decideMutability(
   return choice;
 }
 
+/**
+ * The prohibition answer on its own, so it survives a reply that is missing something the
+ * rest of the decision needs.
+ */
+export function readProhibition(answers: object): { readonly prohibited: boolean; readonly prohibitionAnswered: boolean } {
+  const answer = view(answers)[Q.prohibited];
+  const answered = answer?.type === "noul" && Number.isFinite(answer.noul);
+  return { prohibited: answered && answer.noul >= PROHIBITED_BAR, prohibitionAnswered: answered };
+}
+
 // ---------------------------------------------------------------- the decision
 
 export function decide<C extends CatalogSpec = DefaultCatalogSpec>(
@@ -433,7 +445,7 @@ export function decide<C extends CatalogSpec = DefaultCatalogSpec>(
     skill,
     mutability,
     execution,
-    prohibited: prohibition >= PROHIBITED_BAR,
+    ...readProhibition(answers),
     mutabilityAnswer: mutabilityAnswer?.type === "choice"
       ? { choice: mutabilityAnswer.choice, confidence: mutabilityAnswer.confidence, probabilities: mutabilityAnswer.probabilities }
       : undefined,

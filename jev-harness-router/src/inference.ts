@@ -162,14 +162,18 @@ export async function inferenceSystemOne<Q extends Questions>(
 
     const answer = group?.[id];
 
-    if (!answer) {
-      throw fault("protocol", `Missing Inference.sh answer: ${id}`);
-    }
+    // Left out, as TypeSafe would: the policy decides which answers it cannot do without,
+    // and one missing answer must not discard the others.
+    if (!answer) continue;
 
     answers[id] = {
       ...answer,
       type: q.type,
     };
+  }
+
+  if (Object.keys(answers).length === 0 && Object.keys(questions).length > 0) {
+    throw fault("protocol", "Inference.sh response has no answers");
   }
 
   return {

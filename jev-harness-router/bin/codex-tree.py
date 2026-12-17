@@ -64,7 +64,10 @@ def stop():
         time.sleep(0.05)
     # Look again on every pass: a process can start another while it is shutting down.
     deadline = time.monotonic() + KILL_GRACE
-    while (left := descendants()) and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        left = descendants()
+        if not left:
+            break
         send(left, signal.SIGKILL)
         time.sleep(0.05)
         reap()

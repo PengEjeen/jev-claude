@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>DOM-aligned planes</title>
+<style>
+  html, body { margin: 0; background: #0b0a0f; color: #ece6dc; font: 15px/1.5 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; display: block; pointer-events: none; }
+  main { padding: 10vh 7vw 30vh; }
+  h1 { font: 300 clamp(40px, 8vw, 96px)/1 Georgia, serif; margin: 0 0 8vh; }
+  figure { margin: 0 0 16vh; width: min(560px, 100%); }
+  figure:nth-of-type(even) { margin-left: auto; }
+  .frame { aspect-ratio: 4 / 3; background: linear-gradient(160deg, #3a2a4a, #15111f); }
+  .gl .frame { visibility: hidden; } /* the fallback stays until WebGL draws over its box */
+  figcaption { margin-top: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Field notes</h1>
+  <figure><div class="frame" role="img" aria-label="Orange rings on indigo"></div><figcaption>01. Layout stays in HTML</figcaption></figure>
+  <figure><div class="frame" role="img" aria-label="Teal stripes"></div><figcaption>02. Planes follow each box</figcaption></figure>
+  <figure><div class="frame" role="img" aria-label="Rose dot grid"></div><figcaption>03. Scroll speed bends them</figcaption></figure>
+</main>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

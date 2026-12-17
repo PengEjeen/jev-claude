@@ -7,6 +7,7 @@ import { PLUGIN_AGENT, PLUGIN_MCP } from "./claude-plugins.ts";
 import { agentTools } from "./claude-agent-tools.ts";
 import { providerGate } from "./provider-block.ts";
 import { claudeForkIntent, claudeIntent, hardBan, latestClaudeUserMessage, routerShortcut, userText } from "./claude-intent.ts";
+import { banKey, userBan } from "./claude-ban.ts";
 
 // Installed plugins bring many near-identical skills, which split the classifier's confidence
 // among them, so the 0.6 bar tuned on the example catalogue drops many right picks here.
@@ -20,6 +21,9 @@ const WORK_ASK = /\b(?:implement\w*|fix\w*|add|refactor\w*|build|write|update|ch
 // A Korean connective stays on the clause before it: "리뷰 말고" negates that clause.
 const CLAUSE_BREAK = /[.,;!?\n]|\s(?:and|then)\s|(?<=하고|그리고|말고)/i;
 const NEGATED = /^(?:don['’]?t|do not|never|not yet)\b|하지\s*마|말고|[는은]\s*내가|나중에|\blater\b/i;
+
+/** How the lead or a worker is asked to use a recommended skill, everywhere one is recommended. */
+export const useSkill = (skill: string) => `call the Skill tool with ${skill}, or state in one line why it does not fit.`;
 
 /** Built from our own labels and the status code only: anything a provider says may echo a credential. */
 // "implement and review" asks for both, which the tier decides.
@@ -71,10 +75,10 @@ export async function routeClaudeTask(
     const previous = latestUser();
     intent = { ...intent, disableQa: previous !== undefined && claudeIntent(previous, cwd).disableQa };
   }
-  const banned = hardBan(message) || hardBan(forkUser ?? "");
-  // A delegated task is always classified; only a ban overrides what the classifier says.
-  const skip = stage === "fork" ? null : routerShortcut(message);
-  const includeCodex = stage === "prompt" && !banned && !intent.djangoReview && process.env.JEV_CODEX_DISABLED !== "1";
+  // A ban is the classifier's call when it answers, so only a bare QA toggle skips it.
+  const skip = stage !== "fork" && routerShortcut(message) === "qa-toggle" ? "qa-toggle" as const : null;
+  // A ban rules Codex out below, once it is known.
+  const includeCodex = stage === "prompt" && !intent.djangoReview && process.env.JEV_CODEX_DISABLED !== "1";
   const relevance = intent.djangoReview ? "Django code review\n" + message : message;
   const { catalog, matched, strongSkill } = createClaudeCandidates(cwd, includeCodex, relevance, transcriptPath, intent.disableQa);
   const router = createRouter({
@@ -98,26 +102,37 @@ export async function routeClaudeTask(
   const shortcut = {
     tier: "fast" as const, model: catalog.modelFor("fast").id, effort: "medium" as const, skill: null, source: "shortcut" as const,
     tools: toggle ? [] : ["Read", "Glob", "Grep"],
-    mutability: toggle ? "UNCERTAIN" as const : "READ_ONLY" as const, execution: false, prohibited: banned,
+    mutability: toggle ? "UNCERTAIN" as const : "READ_ONLY" as const, execution: false, prohibited: !toggle,
     why: ["The latest user message asks for an answer or a routing preference."],
     telemetry: { totalMs: 0, jevMs: 0, hops: 0, inputTokens: 0, outputTokens: 0, model: null },
     failure: null as string | null,
     providerFailures: [] as NonNullable<RouteDecision["providerFailures"]>,
   };
+  const judged = skip ? null : await judge();
+  // The classifier's answer on a ban decides when it gave one; the regex only when it did not.
+  // A reply that left the ban question out is no answer to it. One that answered it but left
+  // something else out falls back, and its ban answer still stands (the heuristic never sets it).
+  const answered = judged?.prohibitionAnswered === true;
+  const ownBan = judged ? (answered ? judged.prohibited : hardBan(message)) : false;
+  // At the fork stage the classifier reads the delegated task. The user's own message was
+  // classified by the prompt hook, which recorded its answer.
+  const forkUserBan = stage === "fork" && userBan(sessionId, forkUser);
+  const banned = ownBan || forkUserBan;
   let route;
-  if (skip) route = shortcut;
-  else if (!banned) route = await judge();
+  if (!judged) route = shortcut;
+  else if (!banned) route = judged;
   else {
-    // A subtask is judged by its own text for a skill. Model and tools stay read-only.
-    const own = await judge();
-    route = { ...shortcut, skill: own.skill, telemetry: own.telemetry,
-      failure: own.failure ?? null, providerFailures: own.providerFailures ?? [],
-      why: own.failure ? [...own.why, ...shortcut.why] : shortcut.why };
+    // A subtask is judged by its own text for a skill; a banned prompt gets none, as before the
+    // classifier was asked about bans. Model and tools stay read-only.
+    route = { ...shortcut, skill: stage === "fork" ? judged.skill : null, telemetry: judged.telemetry,
+      failure: judged.failure ?? null, providerFailures: judged.providerFailures ?? [],
+      why: judged.failure ? [...judged.why, ...shortcut.why] : shortcut.why };
   }
   const mutability = banned ? "READ_ONLY" as const : route.mutability;
   // The keyword fallback never judges mutability, so a plain question is read-only by its wording.
   const readOnly = mutability === "READ_ONLY" || (route.source === "fallback" && intent.readOnly);
   const mutabilitySource =
+    ownBan && answered ? "classifier-ban" :
     banned ? "hard-ban" :
     skip ?? (route.source === "shortcut" ? "router-shortcut" : route.source === "fallback" ? "fallback" : "classifier");
   // A read-only turn keeps its read tools, and a shell only when something has to be run.
@@ -159,7 +174,7 @@ export async function routeClaudeTask(
     (candidateSkill === "ecc:orch-fix-defect" && /\bfix\b|수정|고쳐/i.test(message)) ||
     tools.some(tool => tool.startsWith("mcp__plugin_")));
   let codexMode: "verify" | "fix" | null = null;
-  if (includeCodex && !requiresClaude && (route.source === "jev" || route.source === "cache")) {
+  if (includeCodex && !banned && !requiresClaude && (route.source === "jev" || route.source === "cache")) {
     // Verification runs in a read-only sandbox, so like Bash it needs only something to run.
     if (route.tools.includes("CodexVerify") && !intent.disableQa && (!readOnly || route.execution)) codexMode = "verify";
     else if (route.tools.includes("CodexFix") && !readOnly) codexMode = "fix";
@@ -174,8 +189,8 @@ export async function routeClaudeTask(
   const skillDropReason =
     skill ? null :
     candidateSkill ? "agent-lacks-skill-tool" :
+    banned && stage !== "fork" ? "read-only-shortcut" :
     route.failure ? "no-strong-fallback-match" :
-    skip && !toggle ? "read-only-shortcut" :
     route.source !== "shortcut" || banned ? "router-selected-none" : "router-shortcut";
 
   record("route", {
@@ -191,9 +206,16 @@ export async function routeClaudeTask(
     candidateSkill,
     skill,
     skillDropReason,
+    // The router's confidence in its top skill, when it answered.
+    skillConfidence: judged?.skillConfidence ?? null,
     tools,
     mutability,
     mutabilitySource,
+    // The ban answer for this user message, for the fork hook. Only the classifier's answer
+    // (the regex can always be rerun); null when it gave none, so this submission supersedes
+    // an older answer for the same text.
+    ...(stage === "prompt" && userText(message)
+      ? { banKey: banKey(sessionId, message), prohibited: answered ? Boolean(judged?.prohibited) : null } : {}),
     execution: route.execution,
     latencyMs: route.telemetry.totalMs,
     inputTokens: route.telemetry.inputTokens,
@@ -202,7 +224,7 @@ export async function routeClaudeTask(
     reason: telemetryReason(route),
   });
 
-  return { route: { ...route, model, effort, skill, tools, mutability }, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,
+  return { route: { ...route, model, effort, skill, tools, mutability }, banned, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,
     reason: telemetryReason(route), candidateTools: offered, candidateSkill, skillDropReason, ...intent, readOnly,
     // The classifier's mutability decides whether its turn is a status question. A fallback route
     // is never read-only, yet it already treats a status question as one (no skill), so say so.

@@ -1,9 +1,12 @@
 ﻿param(
     [string]$Url = 'http://127.0.0.1:8765',
-    [string]$Inbox = '\\wsl.localhost\Ubuntu-22.04\home\pengejeen\jev-claude\agent-monitor\inbox',
+    # Next to this script, so the default works for any user, WSL distribution or checkout location.
+    [string]$Inbox = (Join-Path $PSScriptRoot 'inbox'),
     [string]$ComposerId = '',
     [string]$SendId = '',
     [Security.SecureString]$ControlKey,
+    # Attachments still need focus and a paste, so they wait until no keyboard or mouse input for this long.
+    [int]$AttachmentIdleSeconds = 120,
     [switch]$Inspect
 )
 
@@ -18,22 +21,6 @@ public static class JevDesktopInput {
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
-    public static extern uint GetClipboardSequenceNumber();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetClipboardOwner();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    public static uint ClipboardOwnerProcessId() {
-        IntPtr owner = GetClipboardOwner();
-        uint processId = 0;
-        if (owner != IntPtr.Zero) GetWindowThreadProcessId(owner, out processId);
-        return processId;
-    }
-
-    [DllImport("user32.dll")]
     public static extern bool SetPhysicalCursorPos(int x, int y);
 
     [DllImport("user32.dll")]
@@ -42,6 +29,23 @@ public static class JevDesktopInput {
     public static void Click() {
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
         mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo {
+        public uint Size;
+        public uint Time;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    // Seconds since the last keyboard or mouse input in this session; 0 when unknown.
+    public static double IdleSeconds() {
+        LastInputInfo info = new LastInputInfo();
+        info.Size = (uint)Marshal.SizeOf(typeof(LastInputInfo));
+        if (!GetLastInputInfo(ref info)) return 0;
+        return unchecked((uint)Environment.TickCount - info.Time) / 1000.0;
     }
 }
 '@
@@ -145,13 +149,17 @@ function Find-Composer($window, $chat = '', [bool]$confirmedByUser = $false) {
     throw 'Composer could not be identified. Click the ChatGPT message field once, then retry this message.'
 }
 
-function Find-Send($window) {
-    $controls = @((Elements $window ([System.Windows.Automation.ControlType]::Button)) | Where-Object {
+function Get-SendControls($window) {
+    @((Elements $window ([System.Windows.Automation.ControlType]::Button)) | Where-Object {
         -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and (
             ($SendId -and $_.Current.AutomationId -eq $SendId) -or
             (-not $SendId -and ($_.Current.AutomationId -in @('send-button', 'composer-send-button') -or
                 $_.Current.Name -in @('Send', 'Send message', '전송', '보내기', '메시지 보내기'))))
     })
+}
+
+function Find-Send($window) {
+    $controls = @(Get-SendControls $window)
     if ($controls.Count -ne 1) { throw 'An enabled send button could not be identified.' }
     return $controls[0]
 }
@@ -179,52 +187,91 @@ function Get-ComposerReadings($composer) {
     }
 }
 
-function ConvertTo-DraftLines([string]$text) {
-    # Ignores how breaks and spacing are represented (CRLF, paragraph separators, blank lines between
-    # paragraphs, non-breaking spaces), but keeps every line's words and where the lines are divided.
-    $lines = $text -split '\r\n|[\r\n\v\u0085  ]' |
-        ForEach-Object { ($_ -replace '[ \t ]+', ' ').Trim() } |
-        Where-Object { $_.Length }
-    return (@($lines) -join "`n")
-}
-
-function Test-DraftMatches([string]$draft, [string]$message) {
-    # Ordinal, because -ceq ignores some invisible characters.
-    return [string]::Equals((ConvertTo-DraftLines $draft), (ConvertTo-DraftLines $message), [StringComparison]::Ordinal)
+function ConvertTo-OwnedLines([string]$text) {
+    # Ignores only how each break is encoded (CRLF, CR, paragraph separator) and non-breaking spaces.
+    # Blank lines, line-end spacing and leading or trailing breaks all count.
+    return (($text -replace '\r\n|[\r\u2029]', "`n") -replace '\u00A0', ' ')
 }
 
 function Test-InsertedDraft([string]$draft, [string]$message) {
-    # True when the draft is our paste apart from spacing and line breaks. Anything else, even one
-    # punctuation mark, may be the user's typing and must be left alone.
-    $pattern = '\s'
-    $expected = $message -replace $pattern, ''
-    return ($expected.Length -gt 0 -and [string]::Equals(($draft -replace $pattern, ''), $expected, [StringComparison]::Ordinal))
+    # True when the draft is our text apart from how its line breaks are represented, and the one break
+    # the app ends its text with (an empty composer reads as a single break). Anything else, even one
+    # space or break added or removed, may be the user's typing and must be left alone.
+    $expected = ConvertTo-OwnedLines $message
+    if (-not $expected.Length) { return $false }
+    $actual = ConvertTo-OwnedLines $draft
+    if ([string]::Equals($actual, $expected, [StringComparison]::Ordinal)) { return $true }
+    return (-not $expected.EndsWith("`n", [StringComparison]::Ordinal) -and [string]::Equals($actual, $expected + "`n", [StringComparison]::Ordinal))
+}
+
+function Test-ComposerEmpty($composer) {
+    # Empty only when every reading is nothing or the app's single empty paragraph. Spaces, tabs,
+    # non-breaking spaces and extra breaks may be a draft the user started.
+    $readings = @(Get-ComposerReadings $composer)
+    if (-not $readings.Count) { return $false }
+    foreach ($reading in $readings) {
+        # Ordinal: a culture comparison treats ignorable characters, such as a soft hyphen, as nothing.
+        $text = ConvertTo-OwnedLines $reading
+        if ($text.Length -and -not [string]::Equals($text, "`n", [StringComparison]::Ordinal)) { return $false }
+    }
+    return $true
+}
+
+function Test-ComposerHolds($composer, [string]$message) {
+    # Every reading must be exactly our text: one matching reading is not enough when another shows more.
+    # A job with files only has no text, so its composer must still be empty.
+    if (-not $message) { return (Test-ComposerEmpty $composer) }
+    $readings = @(Get-ComposerReadings $composer)
+    if (-not $readings.Count) { return $false }
+    foreach ($draft in $readings) {
+        if (-not (Test-InsertedDraft $draft $message)) { return $false }
+    }
+    return $true
 }
 
 function Wait-ComposerDraft($composer, [string]$message) {
     for ($attempt = 0; $attempt -lt 6; $attempt++) {
-        foreach ($draft in @(Get-ComposerReadings $composer)) {
-            if (Test-DraftMatches $draft $message) { return $true }
-        }
+        if (Test-ComposerHolds $composer $message) { return $true }
         Start-Sleep -Milliseconds 250
     }
     return $false
 }
 
-function Send-ComposerKeys([string]$keys) {
-    [System.Windows.Forms.SendKeys]::SendWait($keys)
+function Test-DraftBeforeSend($composer, [string]$message) {
+    return (Test-ComposerHolds $composer $message)
 }
 
-# Only call after this job pasted $message into a composer that was empty.
+function Invoke-SendControl($invoke) {
+    # Only through UI Automation: never a keystroke, so the user's foreground window is not touched.
+    if ($null -eq $invoke) { throw 'The ChatGPT Send button does not support UI Automation Invoke.' }
+    $invoke.Invoke()
+}
+
+function Get-InvokePattern($element) {
+    $invoke = $null
+    if ($null -ne $element -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) { return $invoke }
+    return $null
+}
+
+function Set-ComposerValue($composer, [string]$value) {
+    # ValuePattern.SetValue replaces the draft without focusing the composer or using the clipboard.
+    $pattern = $null
+    if (-not $composer.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) -or
+        $pattern.Current.IsReadOnly) {
+        throw 'The ChatGPT composer does not accept text through UI Automation.'
+    }
+    $pattern.SetValue($value)
+}
+
+# Only call after this job inserted $message into a composer that was empty.
 function Clear-InsertedDraft($window, $composer, [string]$message) {
     try {
-        if (-not (Test-ComposerFocus $window $composer) -or
-            -not (Test-InsertedDraft (Read-Composer $composer) $message)) { return $false }
-        Send-ComposerKeys '^a'
-        if (-not (Test-ComposerFocus $window $composer)) { return $false }
-        Send-ComposerKeys '{BACKSPACE}'
+        # Read right before replacing, with the same rule as sending: if any reading shows anything but
+        # exactly our text, the draft may be the user's and is left alone.
+        if (-not $message -or -not (Test-ComposerHolds $composer $message)) { return $false }
+        Set-ComposerValue $composer ''
         Start-Sleep -Milliseconds 300
-        return (-not (Read-Composer $composer).Trim())
+        return (Test-ComposerEmpty $composer)
     } catch { return $false }
 }
 
@@ -380,6 +427,54 @@ function Get-AttachedFileNames($window, $composer, $names) {
     }
 }
 
+function Get-AttachmentControls($window, $composer) {
+    # Remove buttons of files attached to the composer, whatever their names.
+    $field = $composer.Current.BoundingRectangle
+    foreach ($element in (Elements $window ([System.Windows.Automation.ControlType]::Button))) {
+        if ($element.Current.IsOffscreen) { continue }
+        $bounds = $element.Current.BoundingRectangle
+        if ($bounds.IsEmpty -or $bounds.Bottom -lt ($field.Top - 160) -or $bounds.Top -gt $field.Bottom -or
+            $bounds.Right -lt $field.Left -or $bounds.Left -gt $field.Right) { continue }
+        $label = ([string]$element.Current.Name).Trim()
+        if ($label -match '^(?i:remove|delete)\b' -or $label -match '(?:제거|삭제)$') { $label }
+    }
+}
+
+function Test-ForeignAttachment($window, $composer, $names) {
+    # True when the composer shows an attachment that is not one of $names (none for a text-only job),
+    # including one whose label does not name its file. One-to-one: each of the job's names accounts for
+    # one control only, so a duplicate of one file cannot stand in for another that is missing.
+    $remaining = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @($names)) { $remaining.Add([string]$name) }
+    foreach ($label in @(Get-AttachmentControls $window $composer)) {
+        $index = -1
+        for ($i = 0; $i -lt $remaining.Count -and $index -lt 0; $i++) {
+            $name = $remaining[$i]
+            if ($label -ceq "Remove $name" -or $label -ceq "Delete $name" -or $label -ceq "$name 제거" -or $label -ceq "$name 삭제") { $index = $i }
+        }
+        if ($index -lt 0) { return $true }
+        $remaining.RemoveAt($index)
+    }
+    return $false
+}
+
+function Get-ComposerBusy($window, $composer) {
+    # Read-only: a draft or attachment the user left in the composer is never replaced, cleared or sent.
+    # The controls are scanned first and the draft read last, so the caller writes right after the read.
+    # Known limit: UI Automation has no atomic compare-and-set, so typing that lands between this last
+    # read and the write (or the final read and the Send click) cannot be excluded, only kept short.
+    $attached = @(Get-AttachmentControls $window $composer).Count -gt 0
+    # With no text in the composer, the app offers Send only when something else, such as a file, is attached.
+    $sendShown = @(Get-SendControls $window).Count -gt 0
+    if (-not (Test-ComposerEmpty $composer)) {
+        return @{ outcome = 'waiting'; detail = 'ChatGPT 입력창에 작성 중인 내용이 있습니다. 비워지면 전송합니다.' }
+    }
+    if ($attached -or $sendShown) {
+        return @{ outcome = 'waiting'; detail = 'ChatGPT 입력창에 첨부 파일이 있습니다. 비워지면 전송합니다.' }
+    }
+    return $null
+}
+
 function Add-ChatAttachments($window, $composer, $files, $staging, $originalClipboard) {
     $names = @($files | ForEach-Object { $_.name })
     if (@(Get-AttachedFileNames $window $composer $names).Count) {
@@ -471,56 +566,212 @@ function Find-ReplyCopy($turns, $pending, $activeChat) {
     if ($matched.Count -eq 1) { return $matched[0].Reply }
 }
 
-function Test-ChatClipboardOwner([uint32]$owner, [uint32]$appProcess) {
-    for ($level = 0; $owner -and $level -lt 5; $level++) {
-        if ($owner -eq $appProcess) { return $true }
-        $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $owner" -ErrorAction SilentlyContinue
-        if ($null -eq $process) { return $false }
-        $owner = $process.ParentProcessId
+# The reply is read from the accessibility tree, never through its copy button and the clipboard.
+# In the desktop app a reply's blocks are siblings between the hidden 'ChatGPT 답변:' label and the
+# reply's copy button: paragraphs and inline spans (Text, Hyperlink, List), headings (Text whose
+# localized type is heading), tables (Table > row > cell) and code blocks (language label, wrap and
+# 'Copy code' buttons, then the code text). Citation chips are buttons and are left out.
+function Get-ReplyItems($button) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    $element = $walker.GetPreviousSibling($button)
+    for ($count = 0; $null -ne $element -and $count -lt 2000; $count++) {
+        $current = $element.Current
+        $name = [string]$current.Name
+        $type = $current.ControlType
+        if ($type -eq [System.Windows.Automation.ControlType]::Text -and $name.Trim() -cmatch '^(?:ChatGPT\s*(?:답변|said|의 답변)|ChatGPT 응답)\s*:?$') {
+            $items.Reverse()
+            return $items.ToArray()
+        }
+        if ($type -eq [System.Windows.Automation.ControlType]::Button -and
+            $name -in @('Copy prompt', 'Copy message', '메시지 복사', 'Edit message', '메시지 편집')) { return }
+        $kind = 'text'
+        if ($type -eq [System.Windows.Automation.ControlType]::Table) { $kind = 'table' }
+        elseif ($type -eq [System.Windows.Automation.ControlType]::Button) {
+            $kind = if ($name -in @('Copy code', '코드 복사')) { 'codecopy' } else { 'chrome' }
+        } elseif ($type -eq [System.Windows.Automation.ControlType]::Image) { $kind = 'chrome' }
+        elseif ($type -eq [System.Windows.Automation.ControlType]::Text -and
+            ($current.LocalizedControlType -in @('heading', '제목') -or [string]$current.ClassName -match '(?:^|\s)Title-')) { $kind = 'heading' }
+        $items.Add([PSCustomObject]@{ Kind = $kind; Name = $name; Element = $element })
+        $element = $walker.GetPreviousSibling($element)
     }
-    return $false
+}
+
+function ConvertTo-ReplyBlocks($items) {
+    $items = @($items | ForEach-Object { [PSCustomObject]@{ Kind = $_.Kind; Name = $_.Name; Element = $_.Element; Lang = '' } })
+    for ($index = 0; $index -lt $items.Count; $index++) {
+        if ($items[$index].Kind -ne 'codecopy') { continue }
+        if ($index + 1 -lt $items.Count -and $items[$index + 1].Kind -eq 'text') {
+            $items[$index + 1].Kind = 'code'
+            $label = $index - 1
+            while ($label -ge 0 -and $items[$label].Kind -eq 'chrome') { $label-- }
+            if ($label -ge 0 -and $items[$label].Kind -eq 'text' -and $items[$label].Name.Trim().Length -le 30 -and
+                $items[$label].Name -notmatch '[\r\n]') {
+                $items[$label].Kind = 'codelang'
+                $items[$index + 1].Lang = $items[$label].Name.Trim()
+            }
+        }
+    }
+    $run = $null
+    foreach ($item in $items) {
+        if ($item.Kind -in @('text', 'chrome')) {
+            # A citation chip inside a paragraph stays in the run so the paragraph is not split around it.
+            if ($null -eq $run) {
+                if ($item.Kind -eq 'chrome') { continue }
+                $run = New-Object 'System.Collections.Generic.List[object]'
+            }
+            $run.Add($item)
+            continue
+        }
+        if ($null -ne $run) { [PSCustomObject]@{ Kind = 'text'; Items = $run.ToArray(); Lang = '' }; $run = $null }
+        if ($item.Kind -eq 'heading') { [PSCustomObject]@{ Kind = 'heading'; Items = @($item); Lang = '' } }
+        elseif ($item.Kind -eq 'table') { [PSCustomObject]@{ Kind = 'table'; Items = @($item); Lang = '' } }
+        elseif ($item.Kind -eq 'code') { [PSCustomObject]@{ Kind = 'code'; Items = @($item); Lang = $item.Lang } }
+    }
+    if ($null -ne $run) { [PSCustomObject]@{ Kind = 'text'; Items = $run.ToArray(); Lang = '' } }
+}
+
+function ConvertTo-MarkdownTable($rows) {
+    $rows = @($rows | Where-Object { $null -ne $_ })
+    if (-not $rows.Count) { return '' }
+    $width = ($rows | ForEach-Object { @($_).Count } | Measure-Object -Maximum).Maximum
+    $lines = for ($index = 0; $index -lt $rows.Count; $index++) {
+        $cells = @($rows[$index])
+        $line = for ($column = 0; $column -lt $width; $column++) {
+            $cell = if ($column -lt $cells.Count) { [string]$cells[$column] } else { '' }
+            (($cell -replace '\s*[\r\n]+\s*', ' ').Trim() -replace '\|', '\|')
+        }
+        '| ' + ($line -join ' | ') + ' |'
+        if ($index -eq 0) { '| ' + ((@(1..$width) | ForEach-Object { '---' }) -join ' | ') + ' |' }
+    }
+    return ($lines -join "`n")
+}
+
+function Format-ReplyText([string]$text) {
+    $icon = [string][char]0xFFFC
+    # A link's icon ends its line in the text range; punctuation right after the link stays on that line.
+    $text = ($text -replace '\r\n|\r', "`n") -replace ('\n?' + $icon + '[ \t]*\n(?=[,.;:!?)\]])'), ''
+    $lines = foreach ($line in $text -split "`n") {
+        $clean = ($line -replace [string][char]0xFFFC, '').TrimEnd()
+        if (-not $clean.Trim() -and $line.Contains([string][char]0xFFFC)) { continue }   # a line that held only an icon
+        $clean -replace '^(\s*)[•◦▪]\s+', '$1- '
+    }
+    return (((@($lines) -join "`n") -replace "\n{3,}", "`n`n").Trim())
+}
+
+function Format-ReplyMarkdown($pattern, $blocks) {
+    $parts = foreach ($block in $blocks) {
+        switch ($block.Kind) {
+            'heading' { '## ' + (Format-ReplyText $block.Items[0].Name) }
+            'table' { ConvertTo-MarkdownTable (Get-TableRows $block.Items[0].Element) }
+            'code' {
+                $code = ((Get-RunText $pattern $block.Items) -replace '\r\n|\r', "`n") -replace [string][char]0xFFFC, ''
+                $longest = (@([regex]::Matches($code, '`+') | ForEach-Object { $_.Length }) + 2 | Measure-Object -Maximum).Maximum
+                $fence = '`' * ($longest + 1)
+                $info = if ($block.Lang -match '^[A-Za-z0-9_+#.-]+$') { $block.Lang } else { '' }
+                $fence + $info + "`n" + $code.TrimEnd("`n") + "`n" + $fence
+            }
+            default { Format-ReplyText (Get-RunText $pattern $block.Items) }
+        }
+    }
+    return ((@($parts | Where-Object { $_ }) -join "`n`n").Trim())
+}
+
+function Get-TableRows($table) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $row = $walker.GetFirstChild($table)
+    while ($null -ne $row) {
+        $cells = New-Object 'System.Collections.Generic.List[string]'
+        $cell = $walker.GetFirstChild($row)
+        while ($null -ne $cell) { $cells.Add([string]$cell.Current.Name); $cell = $walker.GetNextSibling($cell) }
+        if ($cells.Count) { , $cells.ToArray() }
+        $row = $walker.GetNextSibling($row)
+    }
+}
+
+function Get-RunText($pattern, $items) {
+    # One text range over the run keeps the app's own paragraph and list breaks; chips and other
+    # buttons inside it are cut out.
+    $texts = @($items | Where-Object { $_.Kind -in @('text', 'code') })
+    if (-not $texts.Count) { return '' }
+    $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
+    $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
+    $run = $pattern.RangeFromChild($texts[0].Element)
+    $run.MoveEndpointByRange($end, $pattern.RangeFromChild($texts[-1].Element), $end)
+    $buttons = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $excluded = foreach ($item in $items) {
+        if ($item.Kind -eq 'chrome') { $item.Element }
+        else { $item.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttons) }
+    }
+    $cursor = $run.Clone()
+    $text = New-Object System.Text.StringBuilder
+    foreach ($element in $excluded) {
+        try { $skip = $pattern.RangeFromChild($element) } catch { continue }
+        if ($skip.CompareEndpoints($start, $cursor, $start) -lt 0 -or $skip.CompareEndpoints($start, $run, $end) -ge 0) { continue }
+        $piece = $cursor.Clone()
+        $piece.MoveEndpointByRange($end, $skip, $start)
+        [void]$text.Append($piece.GetText(-1))
+        $cursor.MoveEndpointByRange($start, $skip, $end)
+    }
+    [void]$text.Append($cursor.GetText(-1))
+    return $text.ToString()
+}
+
+function Get-DocumentTextPattern($element) {
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($level = 0; $null -ne $element -and $level -lt 40; $level++) {
+        if ($element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Document) {
+            $pattern = $null
+            if ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) { return $pattern }
+        }
+        $element = $walker.GetParent($element)
+    }
 }
 
 function Read-ChatReply($window, $button) {
-    $invoke = $null
-    if (-not $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) { return }
-    $original = [System.Windows.Forms.Clipboard]::GetDataObject()
-    $before = [JevDesktopInput]::GetClipboardSequenceNumber()
-    $appProcess = [uint32]$window.Current.ProcessId
-    $copied = $null
-    $clipboardProcess = 0
-    try {
-        $invoke.Invoke()
-        for ($attempt = 0; $attempt -lt 10; $attempt++) {
-            Start-Sleep -Milliseconds 125
-            $sequence = [JevDesktopInput]::GetClipboardSequenceNumber()
-            if ($sequence -eq $before) { continue }
-            $clipboardProcess = [JevDesktopInput]::ClipboardOwnerProcessId()
-            if (-not (Test-ChatClipboardOwner $clipboardProcess $appProcess) -or
-                [JevDesktopInput]::GetClipboardSequenceNumber() -ne $sequence) { return }
-            $value = [System.Windows.Forms.Clipboard]::GetText()
-            $copied = [JevDesktopInput]::GetClipboardSequenceNumber()
-            if ($copied -eq $sequence -and [JevDesktopInput]::ClipboardOwnerProcessId() -eq $clipboardProcess) { return $value }
-        }
-    } finally {
-        if ($null -ne $copied -and [JevDesktopInput]::GetClipboardSequenceNumber() -eq $copied -and
-            [JevDesktopInput]::ClipboardOwnerProcessId() -eq $clipboardProcess) {
-            if ($null -eq $original) { [System.Windows.Forms.Clipboard]::Clear() }
-            else { [System.Windows.Forms.Clipboard]::SetDataObject($original, $true) }
-        }
+    $items = @(Get-ReplyItems $button)
+    if (-not $items.Count) { return }
+    $pattern = Get-DocumentTextPattern $button
+    if ($null -eq $pattern) { return }
+    return (Format-ReplyMarkdown $pattern @(ConvertTo-ReplyBlocks $items))
+}
+
+function Sync-PendingReplies($window, [string]$chat, $pendingReplies) {
+    $turns = @(Get-ReplyTurns @(Get-ReplyControls $window))
+    foreach ($pending in $pendingReplies) {
+        try {
+            if ($chat -and $chat -cne $pending.chat) { continue }
+            $copy = Find-ReplyCopy $turns $pending $chat
+            if ($null -eq $copy) { continue }
+            $reply = Read-ChatReply $window $copy
+            if ($reply -and $reply.Length -le 40000) {
+                Control @{action = 'capture_reply'; job = $pending.id; reply = $reply} | Out-Null
+                $script:ReplyUserControls.Remove($pending.id)
+                break
+            }
+        } catch { Write-Warning ('ChatGPT reply capture: ' + $_.Exception.Message) }
     }
 }
 
+function Get-AttachmentDeferral([double]$idleSeconds, [int]$threshold) {
+    # Attachments are pasted, which needs the foreground window and keyboard focus: only when the user is away.
+    if ($idleSeconds -ge $threshold) { return $null }
+    return @{ outcome = 'waiting'; detail = ('첨부 파일은 붙여넣기가 필요해 키보드·마우스 입력이 {0}초 동안 없을 때 전송합니다. 그전에는 창이나 초점을 가져오지 않습니다.' -f $threshold) }
+}
+
 function Send-PlanningJob($job) {
+    # Text-only messages never take the foreground, move focus, send keystrokes or touch the clipboard.
     $window = Find-ChatWindow
     $windowPattern = $null
-    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern)) {
-        if ($windowPattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
-            $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
-        }
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern) -and
+        $windowPattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
+        return @{outcome = 'waiting'; detail = 'ChatGPT 창이 최소화되어 있습니다. 창을 복원하지 않고 다시 표시될 때 전송합니다.'}
     }
-    $shell = New-Object -ComObject WScript.Shell
-    if (-not $shell.AppActivate($window.Current.ProcessId)) { throw 'Could not bring ChatGPT to the foreground.' }
+    if ($job.has_attachments) {
+        $deferral = Get-AttachmentDeferral ([JevDesktopInput]::IdleSeconds()) $AttachmentIdleSeconds
+        if ($null -ne $deferral) { return $deferral }
+    }
     $candidates = @(Get-ChatCandidates $window)
     $active = Select-ActiveChat $candidates
     $opened = $false
@@ -530,14 +781,10 @@ function Send-PlanningJob($job) {
         if ($active -or $targetChat.Count -ne 1) { return @{outcome = 'waiting'; detail = '연결한 대화를 안전하게 열 수 있을 때 전송합니다.'} }
         $item = $targetChat[0]
         if ($item.Action -is [string]) {
-            $item.Element.SetFocus()
-            $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-            if ($null -eq $focused -or -not [System.Windows.Automation.Automation]::Compare($item.Element, $focused)) {
-                throw 'Keyboard focus did not move to the named ChatGPT conversation.'
-            }
-            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        } elseif ($item.Priority -eq 2) { $item.Action.Select() }
-        else { $item.Action.Invoke() }
+            # This item can only be opened with the keyboard, which would take focus from the user.
+            return @{outcome = 'waiting'; detail = 'ChatGPT에서 연결한 대화를 열어 두면 전송합니다. 키보드 입력으로 대화를 열지 않습니다.'}
+        }
+        if ($item.Priority -eq 2) { $item.Action.Select() } else { $item.Action.Invoke() }
         Start-Sleep -Milliseconds 900
         $opened = $true
     }
@@ -547,30 +794,63 @@ function Send-PlanningJob($job) {
     }
     if (Test-ChatIsGenerating $window) { return @{outcome = 'waiting'; detail = 'ChatGPT가 이전 답변을 작성 중입니다.'} }
     $composer = Find-Composer $window $job.chat $confirmedByUser
-    Set-ComposerFocus $window $composer
-    if ((Read-Composer $composer).Trim()) { throw 'The ChatGPT composer already contains a draft.' }
+    $busy = Get-ComposerBusy $window $composer
+    if ($null -ne $busy) { return $busy }
     $message = [string]$job.prompt
     $previousTurns = @()
     try { $previousTurns = @(Get-ReplyControls $window | Where-Object Kind -eq 'user' | ForEach-Object { $_.Element.GetRuntimeId() -join '.' }) }
     catch { $previousTurns = $null }
-    $clipboard = [System.Windows.Forms.Clipboard]::GetDataObject()
-    $files = @()
     if ($job.has_attachments) {
-        $files = @((Control @{action = 'attachments'; job = $job.id}).files | Where-Object { $null -ne $_ })
-        if (-not $files.Count) { throw 'The queued attachments could not be retrieved.' }
+        return Send-AttachmentDraft $job $window $composer $message $opened $confirmedByUser $previousTurns
     }
+    return Send-TextDraft $job $window $composer $message $opened $confirmedByUser $previousTurns
+}
+
+function Resolve-Composer($window, $chat, $confirmedByUser, $fallback) {
+    # Right after its content changes the composer can be missing from the tree for a moment.
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try { return (Find-Composer $window $chat $confirmedByUser) } catch { Start-Sleep -Milliseconds 200 }
+    }
+    return $fallback
+}
+
+function Send-TextDraft($job, $window, $composer, $message, $opened, $confirmedByUser, $previousTurns) {
+    if (-not $message) { throw 'The queued message has no text to send.' }
+    # Read right before writing: never replace a draft the user started or send a file they attached.
+    $busy = Get-ComposerBusy $window $composer
+    if ($null -ne $busy) { return $busy }
+    try { Set-ComposerValue $composer $message }
+    catch {
+        $reason = $_.Exception.Message
+        if (Clear-InsertedDraft $window $composer $message) { throw "The text could not be set in the ChatGPT composer ($reason). The inserted text was cleared." }
+        throw "The text could not be set in the ChatGPT composer ($reason). Check the ChatGPT window."
+    }
+    $composer = Resolve-Composer $window $job.chat $confirmedByUser $composer
+    return Submit-ChatDraft $job $window $composer $message $opened $confirmedByUser @() $previousTurns $false
+}
+
+# Attachments only, and only after Get-AttachmentDeferral: the app accepts files through a paste.
+function Send-AttachmentDraft($job, $window, $composer, $message, $opened, $confirmedByUser, $previousTurns) {
+    $deferral = Get-AttachmentDeferral ([JevDesktopInput]::IdleSeconds()) $AttachmentIdleSeconds
+    if ($null -ne $deferral) { return $deferral }
+    $shell = New-Object -ComObject WScript.Shell
+    if (-not $shell.AppActivate($window.Current.ProcessId)) { throw 'Could not bring ChatGPT to the foreground.' }
+    Set-ComposerFocus $window $composer
+    $busy = Get-ComposerBusy $window $composer
+    if ($null -ne $busy) { return $busy }
+    $clipboard = [System.Windows.Forms.Clipboard]::GetDataObject()
+    $files = @((Control @{action = 'attachments'; job = $job.id}).files | Where-Object { $null -ne $_ })
+    if (-not $files.Count) { throw 'The queued attachments could not be retrieved.' }
     $staging = Join-Path ([IO.Path]::GetTempPath()) ('jev-' + [Guid]::NewGuid().ToString())
     try {
-        if ($files.Count) {
-            Add-ChatAttachments $window $composer $files $staging $clipboard
-            Set-ComposerFocus $window $composer
-        }
+        Add-ChatAttachments $window $composer $files $staging $clipboard
+        Set-ComposerFocus $window $composer
         if ($message) {
             try {
                 [System.Windows.Forms.Clipboard]::SetText($message)
                 if (-not (Test-ComposerFocus $window $composer)) { throw 'The ChatGPT composer lost focus before paste.' }
                 # Checked again here: attaching files takes seconds, and a failed paste may only clear our own text.
-                if ((Read-Composer $composer).Trim()) { throw 'The ChatGPT composer already contains a draft.' }
+                if (-not (Test-ComposerEmpty $composer)) { throw 'The ChatGPT composer already contains a draft.' }
                 [System.Windows.Forms.SendKeys]::SendWait('^v')
                 Start-Sleep -Milliseconds 300
             } finally {
@@ -580,7 +860,7 @@ function Send-PlanningJob($job) {
                 }
             }
         }
-        return Submit-ChatDraft $job $window $composer $message $opened $confirmedByUser $files $previousTurns
+        return Submit-ChatDraft $job $window $composer $message $opened $confirmedByUser $files $previousTurns $true
     } finally {
         if (Test-Path -LiteralPath $staging -PathType Container) {
             Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
@@ -588,34 +868,50 @@ function Send-PlanningJob($job) {
     }
 }
 
-function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirmedByUser, $files, $previousTurns) {
+# Clears our own text (never anything else) and fails the delivery with $reason.
+function Stop-OwnDraft($window, $composer, [string]$message, [string]$reason) {
+    if (Clear-InsertedDraft $window $composer $message) { throw "$reason The inserted text was cleared." }
+    throw "$reason Check the ChatGPT window."
+}
+
+function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirmedByUser, $files, $previousTurns, [bool]$requireFocus = $true) {
     $fileCount = @($files).Count
     $names = @($files | ForEach-Object { $_.name })
     if (-not (Wait-ComposerDraft $composer $message)) {
-        if (Clear-InsertedDraft $window $composer $message) { throw 'The draft did not match the queued text, so the inserted draft was cleared.' }
-        throw 'The draft did not match the queued text. Check the ChatGPT window.'
+        Stop-OwnDraft $window $composer $message 'The draft did not match the queued text, so it was not sent.'
     }
     $active = Get-ActiveChat $window
-    if (($active -and $active -cne $job.chat) -or (-not $active -and -not ($opened -or $confirmedByUser)) -or
-        -not (Test-ComposerFocus $window $composer)) {
-        throw 'The ChatGPT conversation or keyboard focus changed before delivery.'
+    if (($active -and $active -cne $job.chat) -or (-not $active -and -not ($opened -or $confirmedByUser))) {
+        Stop-OwnDraft $window $composer $message 'The ChatGPT conversation changed before delivery.'
     }
-    $invoke = $null
+    if ($requireFocus -and -not (Test-ComposerFocus $window $composer)) {
+        Stop-OwnDraft $window $composer $message 'Keyboard focus left the ChatGPT composer before delivery.'
+    }
     $button = $null
-    $attempts = if ($fileCount) { 24 } else { 1 }
+    # The Send button appears only once the app has taken the new text in, and may need a moment.
+    $attempts = if ($fileCount) { 24 } else { 8 }
     for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
-        try {
-            $button = Find-Send $window
-            [void]$button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)
-            break
-        } catch { if ($fileCount) { Start-Sleep -Milliseconds 300 } }
+        try { $button = Find-Send $window; break } catch { Start-Sleep -Milliseconds 250 }
     }
-    if ($fileCount -and $null -eq $button) { throw 'ChatGPT did not enable Send after attaching files.' }
-    if (-not (Test-ComposerFocus $window $composer)) { throw 'The ChatGPT composer lost focus before sending.' }
-    try {
-        if ($null -ne $invoke) { $invoke.Invoke() }
-        else { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') }
-    } catch {
+    if ($null -eq $button) {
+        $reason = if ($fileCount) { 'ChatGPT did not enable Send after attaching files.' } else { 'An enabled send button could not be identified.' }
+        Stop-OwnDraft $window $composer $message $reason
+    }
+    $invoke = Get-InvokePattern $button
+    if ($null -eq $invoke) { Stop-OwnDraft $window $composer $message 'The ChatGPT Send button does not support UI Automation Invoke.' }
+    if ($requireFocus -and -not (Test-ComposerFocus $window $composer)) {
+        Stop-OwnDraft $window $composer $message 'The ChatGPT composer lost focus before sending.'
+    }
+    # Only this job's own files may be attached: never submit one the user added.
+    if (Test-ForeignAttachment $window $composer $names) {
+        Stop-OwnDraft $window $composer $message 'Another attachment is in the ChatGPT composer, so nothing was sent.'
+    }
+    # The user may have typed while Send was found and attachments scanned: read the draft again last,
+    # with nothing slow between this read and the click.
+    if (-not (Test-DraftBeforeSend $composer $message)) {
+        Stop-OwnDraft $window $composer $message 'The draft changed before sending, so it was not sent.'
+    }
+    try { Invoke-SendControl $invoke } catch {
         return @{ outcome = 'uncertain'; detail = '전송 버튼 호출 결과를 확인하지 못했습니다. 앱에서 메시지를 확인하세요.' }
     }
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
@@ -698,20 +994,7 @@ while ($true) {
         }
         $response = Control @{action = 'next'; chat = [string]$chat; available = $available; visible = $visible; issue = $issue}
         if ($issue -notin @('no-window', 'scan-error') -and $response.pendingReplies -and -not (Test-ChatIsGenerating $window)) {
-            $turns = @(Get-ReplyTurns @(Get-ReplyControls $window))
-            foreach ($pending in $response.pendingReplies) {
-                try {
-                    if ($chat -and $chat -cne $pending.chat) { continue }
-                    $copy = Find-ReplyCopy $turns $pending $chat
-                    if ($null -eq $copy) { continue }
-                    $reply = Read-ChatReply $window $copy
-                    if ($reply -and $reply.Length -le 40000) {
-                        Control @{action = 'capture_reply'; job = $pending.id; reply = $reply} | Out-Null
-                        $script:ReplyUserControls.Remove($pending.id)
-                        break
-                    }
-                } catch { Write-Warning ('ChatGPT reply capture: ' + $_.Exception.Message) }
-            }
+            Sync-PendingReplies $window $chat $response.pendingReplies
         }
         if ($null -ne $response.job) {
             try { $result = Send-PlanningJob $response.job }

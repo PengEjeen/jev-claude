@@ -57,6 +57,15 @@ describe("prompt hook QA gate", () => {
     expect(context).toContain("VERDICT: PASS");
   });
 
+  it("asks for one unit of change per verify, with checks covering only the changed files", () => {
+    const gate = hookContext("Implement a retry in the HTTP client").split("\n").find(line => line.startsWith("QA GATE")) ?? "";
+    expect(gate).toMatch(/one unit of change at a time/i);
+    expect(gate).toContain("--unit");
+    expect(gate).toMatch(/only checks covering the changed files/i);
+    expect(gate).toMatch(/full suite once before commit or merge/i);
+    expect(gate.length).toBeLessThan(500);
+  });
+
   it("drops Codex verification when the user turns QA off", () => {
     const context = hookContext("no qa, implement a retry in the HTTP client");
     expect(context).toContain("skip QA");
@@ -140,6 +149,25 @@ done
 });
 
 describe("prompt hook policy text", () => {
+  it("tells the lead to split work and run several workers of one type", () => {
+    const context = hookContext("Implement a retry in the HTTP client");
+    expect(context).toContain("Split the work before delegating");
+    expect(context).toContain("several of the same agent type at once");
+    expect(context).toContain("not how many to run");
+    expect(context).toContain("Shared files are written once, last");
+    expect(context).not.toContain("independent read-only workers");
+    expect(context).toContain("every ready, non-conflicting piece");
+    expect(context).toContain("Concurrent workers never edit the same file");
+    expect(context).toContain("A large task that splits must be delegated in parallel");
+    expect(context).not.toContain("subtasks to the JEV agents when useful");
+  });
+
+  it("lets a read-only turn fan out several agents of one type", () => {
+    const context = hookContext("캐시는 어떻게 동작해?");
+    expect(context).toContain("read-only");
+    expect(context).toContain("several of the same agent type at once");
+  });
+
   it("keeps a question short: no QA gate, no self-routing", () => {
     const context = hookContext("반갑다 너 이제 ponytail 제대로 쓰냐");
     expect(context).toContain("read-only");

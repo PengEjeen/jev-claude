@@ -55,12 +55,16 @@ Do not mix: GLSL `ShaderMaterial`, `EffectComposer`, drei GLSL materials and Spa
 |---|---|---|
 | Custom shading, GLSL or TSL | `references/shaders.md` | `distortion`, `webgpu-tsl` |
 | GPU particles | `references/particles.md` | `particles` (WebGL2), `webgpu-tsl` |
+| Particle trails | `references/particles.md` | `trails` |
+| Merging blobs (SDF raymarch) among meshes | `references/shaders.md` | `blobs` |
 | Gaussian splats | `references/splats.md` | `splats` |
 | Portals, scene transitions | `references/portals-transitions.md` | `portal-r3f`, `transition` |
 | Scroll-driven, cinematic camera | `references/scroll-camera.md` | `scroll-camera` |
 | Bloom, grain, tone mapping | `references/postprocessing.md` | `postfx` |
 | Geometry from code | `references/procedural.md` | `procedural` |
 | Image and texture warping | `references/distortion.md` | `distortion` |
+| Water surface, floating objects | `references/water.md` | `water` |
+| Images in an HTML layout, scroll bend | `references/scroll-camera.md` | `dom-planes` |
 | Depth-map relighting, dynamic light | `references/relighting.md` | `relight` |
 | Models, textures, Blender, compression | `references/assets.md` | `scripts/blender/make_asset.py` (never run in Blender) |
 | Mobile, GPU, memory, loading | `references/performance.md` | all |

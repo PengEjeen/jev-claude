@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { claudeIntent, hardBan, routerShortcut } from "../src/claude-intent.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 import { record } from "../src/claude-telemetry.ts";
+import { fakeJev } from "./helpers.ts";
 
 vi.mock("../src/claude-telemetry.ts", () => ({ record: vi.fn() }));
 
@@ -32,6 +33,8 @@ interface Reply {
   execution?: number;
   prohibited?: number;
   tools?: readonly string[];
+  /** Answers the reply leaves out. */
+  omit?: readonly string[];
 }
 
 function classifier(reply: Reply = {}) {
@@ -49,7 +52,7 @@ function classifier(reply: Reply = {}) {
         return [id, { choice, confidence: mutability ? reply.confidence ?? 1 : 1, probabilities: { [choice]: 1 } }];
       })),
       scores: Object.fromEntries(input.scores.map(({ id }) => [id, { score: 1, confidence: 1, probabilities: { 1: 1 } }])),
-      nouls: Object.fromEntries(input.nouls.map(({ id }) => [id, { noul:
+      nouls: Object.fromEntries(input.nouls.filter(({ id }) => !reply.omit?.includes(id)).map(({ id }) => [id, { noul:
         id === "turn::execution" ? reply.execution ?? 0 :
         id === "turn::prohibited" ? reply.prohibited ?? 0 :
         reply.tools?.includes(id.replace("tool::", "")) ? 0.99 : 0,
@@ -168,14 +171,64 @@ describe("router shortcut", () => {
     expect(lastEvent()).toMatchObject({ mutability: "UNCERTAIN", mutabilitySource: "qa-toggle" });
   });
 
-  it("skips the router for a hard ban", async () => {
+  it("asks the classifier about a regex ban and follows its answer", async () => {
     const message = "Do not modify any files. Review the parser.";
-    const infer = classifier();
     expect(routerShortcut(message)).toBe("hard-ban");
-    const decision = await route(message);
-    expect(infer).not.toHaveBeenCalled();
-    expect(decision.route.source).toBe("shortcut");
+    const banning = classifier({ prohibited: 0.9 });
+    const banned = await route(message);
+    expect(banning).toHaveBeenCalled();
+    expect(banned.route.source).toBe("shortcut");
+    expect(banned.readOnly).toBe(true);
+    classifier({ prohibited: 0.1 });
+    expect((await route(message)).readOnly).toBe(false);
+  });
+
+  it("bans through the regex when the classifier's reply omits the prohibition answer", async () => {
+    vi.mocked(record).mockClear();
+    vi.stubEnv("JEV_PROVIDER", "typesafe");
+    vi.stubEnv("TYPESAFE_API_KEY", "test-key");
+    const full = fakeJev({ noul: 0.99, answers: { "turn::mutability": { type: "choice", choice: "LOCAL_WRITE", confidence: 1, probabilities: { LOCAL_WRITE: 1 } } } });
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const body = await (await full(input, init)).json() as { answers: Record<string, unknown> };
+      delete body.answers["turn::prohibited"];
+      return Response.json(body, { headers: { "x-typesafe-request-id": "req_test" } });
+    }));
+    const decision = await route("Do not modify any files. Look over the lexer.");
+    expect(decision.route.source).not.toBe("fallback");
     expect(decision.readOnly).toBe(true);
+    expect(decision.route.tools).not.toContain("Edit");
+    expect(lastEvent()).toMatchObject({ mutabilitySource: "hard-ban" });
+    // Recorded as unanswered, so it supersedes an older answer for the same text.
+    expect(lastEvent()).toMatchObject({ banKey: expect.any(String), prohibited: null });
+  });
+
+  it("keeps the classifier's ban when Inference.sh leaves another answer out", async () => {
+    vi.mocked(record).mockClear();
+    classifier({ prohibited: 0.99, tools: ALL, omit: ["turn::execution"] });
+    const decision = await route("Leave the filesystem untouched. Explain the parser.");
+    expect(decision.readOnly).toBe(true);
+    expect(decision.route.tools).not.toContain("Edit");
+    expect(lastEvent()).toMatchObject({ mutabilitySource: "classifier-ban", prohibited: true });
+  });
+
+  it("keeps the classifier's ban when TypeSafe leaves a required answer out", async () => {
+    vi.mocked(record).mockClear();
+    vi.stubEnv("JEV_PROVIDER", "typesafe");
+    vi.stubEnv("TYPESAFE_API_KEY", "test-key");
+    vi.stubGlobal("fetch", fakeJev({ answers: { "turn::difficulty": undefined, "turn::prohibited": { type: "noul", noul: 0.99 } } }));
+    const decision = await route("Leave the filesystem untouched. Explain the parser.");
+    expect(decision.readOnly).toBe(true);
+    expect(decision.route.tools).not.toContain("Edit");
+    expect(lastEvent()).toMatchObject({ failure: "protocol", mutabilitySource: "classifier-ban", prohibited: true });
+  });
+
+  it("bans through the regex when the classifier is unavailable", async () => {
+    vi.mocked(record).mockClear();
+    offline();
+    const decision = await route("Do not modify any files. Review the parser.");
+    expect(decision.readOnly).toBe(true);
+    expect(decision.route.tools).not.toContain("Edit");
+    expect(lastEvent()).toMatchObject({ banKey: expect.any(String), prohibited: null });
   });
 
   it.each(["지금 작업 진행 상황", "이 파일의 목적이 뭐야?", "no qa, implement the retry", "How do I fix the parser?"])(
@@ -207,7 +260,8 @@ describe("mutability telemetry", () => {
   it.each([
     ["classifier", "READ_ONLY", "Walk through the parser", () => classifier({ mutability: "READ_ONLY" })],
     ["fallback", "UNCERTAIN", "Walk through the parser", offline],
-    ["hard-ban", "READ_ONLY", "Do not change anything.", () => classifier()],
+    ["hard-ban", "READ_ONLY", "Do not change anything.", offline],
+    ["classifier-ban", "READ_ONLY", "Do not change anything.", () => classifier({ prohibited: 0.9 })],
     ["router-shortcut", "UNCERTAIN", "/compact", () => classifier()],
   ])("records the source %s", async (mutabilitySource, mutability, message, arrange) => {
     vi.mocked(record).mockClear();

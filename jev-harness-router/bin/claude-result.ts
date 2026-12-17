@@ -14,6 +14,14 @@ async function main() {
 
   const event = String(input.hook_event_name ?? "");
   const tool = input.tool_input ?? {};
+
+  // Which skills are actually invoked, to set against the ones the router recommends.
+  if (input.tool_name === "Skill") {
+    const skill = typeof tool.skill === "string" ? tool.skill.trim() : "";
+    if (event === "PostToolUse" && skill) record("skill_use", { sessionId: input.session_id, skill });
+    return;
+  }
+
   const agent = String(tool.subagent_type ?? "");
 
   if (!agent.startsWith("jev-") && !/^[\w-]+:[\w-]+$/.test(agent)) return;

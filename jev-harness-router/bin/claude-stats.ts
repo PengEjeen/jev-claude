@@ -18,6 +18,10 @@ type Event = {
   inputTokens?: number;
   outputTokens?: number;
   failed?: boolean;
+  stage?: string;
+  skill?: string | null;
+  candidateSkill?: string | null;
+  skillDropReason?: string | null;
 };
 
 const events: Event[] = [];
@@ -84,3 +88,23 @@ console.log(
   "Agent tool failures:",
   results.filter(e => e.failed).length
 );
+
+// Recommended: skills delivered to someone. The prompt hook tells the lead its route's skill, or,
+// when the worker lacks Skill, the candidate. A fork's routing step is preliminary: only the
+// fork event says what reached the worker. Invoked: Skill tool calls that used it.
+const skills: Record<string, { recommended: number; invoked: number }> = {};
+const tally = (skill: unknown, field: "recommended" | "invoked") => {
+  if (typeof skill !== "string" || !skill) return;
+  skills[skill] ??= { recommended: 0, invoked: 0 };
+  skills[skill][field]++;
+};
+const delivered = (e: Event) =>
+  e.event === "fork" ? e.skill :
+  e.event === "route" && e.stage !== "fork" ? e.skill ?? (e.skillDropReason === "agent-lacks-skill-tool" ? e.candidateSkill : null) :
+  null;
+for (const e of events) tally(delivered(e), "recommended");
+for (const e of events) if (e.event === "skill_use") tally(e.skill, "invoked");
+
+console.log("\nSkill follow-through (recommended vs. invoked):");
+if (Object.keys(skills).length) console.table(skills);
+else console.log("No skills recommended or invoked yet.");

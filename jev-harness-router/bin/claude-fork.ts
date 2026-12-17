@@ -1,8 +1,9 @@
 import { exitAfterFlush, loadEnv } from "./util.ts";
-import { routeClaudeTask } from "../src/claude-routing.ts";
-import { checkoutOf, qaFailStreak, record } from "../src/claude-telemetry.ts";
-import { agentTools, readOnlyAgent, roleOf } from "../src/claude-agent-tools.ts";
+import { routeClaudeTask, useSkill } from "../src/claude-routing.ts";
+import { checkoutOf, record, worstQaFail } from "../src/claude-telemetry.ts";
+import { agentTools, isReadOnlyAgent, readOnlyAgent, roleOf } from "../src/claude-agent-tools.ts";
 import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
+import { userBan } from "../src/claude-ban.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 
 loadEnv();
@@ -36,26 +37,7 @@ async function main() {
     tool.subagent_type ?? ""
   );
 
-  // jev-reviewer has a shell, so the tool list cannot enforce the user's ban on changes for it.
-  // Only what the user said counts: a lead that tells the reviewer not to edit is just repeating its role.
-  if (previousAgent === "jev-reviewer") {
-    const said = latestClaudeUserMessage(
-      typeof input.transcript_path === "string" ? input.transcript_path : undefined, input.session_id ?? "unknown");
-    if (hardBan(said ?? "")) deny('Changes are forbidden and jev-reviewer has a shell. jev-architect has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-architect".');
-    return;
-  }
-
-  // Never replace unrelated or specialized agents.
-  const role = roleOf(previousAgent);
-  if (![
-    "jev-explorer",
-    "jev-builder",
-    "jev-architect",
-  ].includes(role)) return;
-
   const task = String(tool.prompt ?? "").trim();
-
-  if (!task) return;
 
   const sessionId = input.session_id ?? "unknown";
   const cwd = input.cwd ?? process.cwd();
@@ -64,23 +46,61 @@ async function main() {
   // never returns updatedInput: it adds context, or denies and says what to send instead.
   const auto = input.permission_mode === "auto";
 
-  // A ban on changes is enforced by the worker's tool list, not by asking it nicely.
+  // A ban on changes is enforced by the worker's tool list, not by asking it nicely. The
+  // user's message counts as the prompt hook's classifier answered it, else by the regex. The
+  // task is classified only on the routed path below; until then the regex stands in.
   const latestUser = latestClaudeUserMessage(transcript, sessionId);
-  const banned = hardBan(task) || hardBan(latestUser ?? "");
-  const restricted = banned ? readOnlyAgent(cwd, [previousAgent,
-    ...(role === "jev-explorer" ? ["jev-explorer", "jev-architect"] : ["jev-architect", "jev-explorer"])]) : undefined;
-  if (banned && !restricted) {
-    deny("Changes are forbidden and neither jev-architect nor jev-explorer is defined with read-only tools.");
+  let banned = userBan(sessionId, latestUser) || hardBan(task);
+
+  // jev-reviewer has a shell, so the tool list cannot enforce the user's ban on changes for it.
+  // Only what the user said counts: a lead that tells the reviewer not to edit is just repeating its role.
+  if (previousAgent === "jev-reviewer") {
+    if (userBan(sessionId, latestUser)) deny('Changes are forbidden and jev-reviewer has a shell. jev-architect has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-architect".');
     return;
   }
 
-  // A resume gets its own refusal below. The retry this asks for passes: it names `restricted`.
-  if (auto && restricted && restricted !== previousAgent && !tool.resume) {
-    deny(`Changes are forbidden and ${previousAgent} is not the read-only worker for this call. Repeat it with subagent_type: "${restricted}".`);
+  // A resumed agent keeps the tools it started with, whatever the call names, so under a ban
+  // no resume goes ahead: the lead starts a fresh read-only worker instead.
+  if (banned && tool.resume) {
+    deny("Changes are forbidden, so no agent may be resumed. Start a new jev-architect or jev-explorer agent instead.");
     return;
   }
 
-  const failStreak = qaFailStreak(checkoutOf(cwd), Date.now());
+  // Unrelated or specialized agents are never routed. Under a ban, one that may have write
+  // tools (a call without subagent_type runs general-purpose) still goes to a read-only worker.
+  const role = roleOf(previousAgent);
+  if (!["jev-explorer", "jev-builder", "jev-architect"].includes(role)) {
+    if (!banned || (previousAgent && isReadOnlyAgent(cwd, previousAgent))) return;
+    const name = previousAgent || "general-purpose";
+    const worker = readOnlyAgent(cwd, ["jev-architect", "jev-explorer"]);
+    if (!worker) deny(`Changes are forbidden and ${name} may have write tools, but neither jev-architect nor jev-explorer is defined with read-only tools.`);
+    else if (auto) deny(`Changes are forbidden and ${name} may have write tools. Repeat it with subagent_type: "${worker}".`);
+    else reply({ updatedInput: { ...tool, subagent_type: worker } });
+    return;
+  }
+
+  if (!task) return;
+  let restricted: string | undefined;
+  // Picks the read-only worker a ban needs. False when the call has been denied instead.
+  const restrict = () => {
+    restricted = banned ? readOnlyAgent(cwd, [previousAgent,
+      ...(role === "jev-explorer" ? ["jev-explorer", "jev-architect"] : ["jev-architect", "jev-explorer"])]) : undefined;
+    if (banned && !restricted) {
+      deny("Changes are forbidden and neither jev-architect nor jev-explorer is defined with read-only tools.");
+      return false;
+    }
+    // The retry this asks for passes: it names `restricted`.
+    if (auto && restricted && restricted !== previousAgent) {
+      deny(`Changes are forbidden and ${previousAgent} is not the read-only worker for this call. Repeat it with subagent_type: "${restricted}".`);
+      return false;
+    }
+    return true;
+  };
+
+  const { streak: failStreak, unit: failUnit } = worstQaFail(checkoutOf(cwd), Date.now());
+  // A named unit's streak holds back that unit only; runs without --unit keep the old wording.
+  const failScope = failUnit ? ` for unit "${failUnit}"` : "";
+  const failOnly = failUnit ? ` This applies to unit "${failUnit}" only: other units may proceed.` : "";
 
   // For the paths that have no classifier verdict to go by. A routing block appended by an
   // earlier hook is not part of the task, and its read-only note already counts as a ban.
@@ -93,7 +113,7 @@ async function main() {
     return {
       escalated,
       context: applies && failStreak >= STOP_AFTER ? {
-        additionalContext: `[JEV] Codex QA has failed ${failStreak} times in a row in this checkout. Do not escalate or retry again: stop and report the open findings to the user.`,
+        additionalContext: `[JEV] Codex QA has failed ${failStreak} times in a row in this checkout${failScope}. Do not escalate or retry again: stop and report the open findings to the user.${failOnly}`,
       } : {},
     };
   };
@@ -110,7 +130,7 @@ async function main() {
   });
 
   const denyForOpus = () => deny(
-    `Codex QA has failed ${failStreak} time(s) in a row in this checkout, so this fix should run on a stronger model. Repeat the same Agent call with model: "opus" added.`
+    `Codex QA has failed ${failStreak} time(s) in a row in this checkout${failScope}, so this fix should run on a stronger model. Repeat the same Agent call with model: "opus" added.${failOnly}`
   );
 
   // The outcome for a call whose only possible change is the model.
@@ -121,10 +141,11 @@ async function main() {
   };
 
   // Preserve routed, resumed and explicitly model-pinned calls, apart from what a ban requires.
+  // A resume under a ban never gets here: it was decided above.
   if (tool.resume || tool.model || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER)) {
+    if (!restrict()) return;
     if (restricted && restricted !== previousAgent) {
-      if (tool.resume) deny(`Changes are forbidden and a resumed ${previousAgent} keeps its write tools. Start a new ${restricted} agent.`);
-      else reply({ updatedInput: { ...tool, subagent_type: restricted } });
+      reply({ updatedInput: { ...tool, subagent_type: restricted } });
       return;
     }
     // A resumed agent is left entirely alone.
@@ -145,13 +166,17 @@ async function main() {
 
   if (!claimFork(sessionId, input.tool_use_id)) return;
 
-  const { route, agent, candidateTools, candidateSkill, skillDropReason, readOnly, disableQa, statusQuery } = await routeClaudeTask(
+  const routed = await routeClaudeTask(
     task,
     cwd,
     sessionId,
     "fork",
     transcript,
   );
+  const { route, agent, candidateTools, candidateSkill, skillDropReason, readOnly, disableQa, statusQuery } = routed;
+  // The classifier has now read the task: its answer on a ban replaces the regex's guess.
+  banned = routed.banned;
+  if (!restrict()) return;
 
   // Do not rewrite execution based on failed inference. A ban does not depend on it, and
   // neither does escalation, which changes the model and nothing else.
@@ -181,7 +206,8 @@ async function main() {
   const allowed = agentTools(cwd, selectedAgent);
   const canWrite = roleOf(selectedAgent) === "jev-builder" && !readOnly;
   const writeSkill = /(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(candidateSkill ?? "");
-  const skill = allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
+  // Auto mode leaves the delegated prompt as written, so no skill reaches the worker.
+  const skill = !auto && allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
   const tools = candidateTools.filter(tool => allowed.has(tool));
   if (skill && !tools.includes("Skill")) tools.push("Skill");
   const { escalated, context } = escalation(selectedAgent, readOnly);
@@ -200,6 +226,7 @@ async function main() {
     skillDropReason:
       skill ? null :
       !candidateSkill ? skillDropReason :
+      auto ? "auto-mode-prompt-unchanged" :
       !allowed.has("Skill") ? "agent-lacks-skill-tool" : "write-skill-on-read-only-worker",
   });
 
@@ -229,6 +256,7 @@ async function main() {
       ROUTING_MARKER,
       `Recommended tools: ${tools.join(", ") || "none"}`,
       `Recommended skill: ${skill ?? "none"}`,
+      ...(skill ? [`Required: before other work, ${useSkill(skill)}`] : []),
       ...notes,
       `Reasoning effort: ${route.effort}`,
       "Respect your assigned role and permissions.",

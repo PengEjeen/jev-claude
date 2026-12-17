@@ -105,15 +105,41 @@ MOCK=1 npm run route
 The workspace's `../install.sh` registers the Claude Code hooks. With the Codex CLI
 installed and signed in, JEV can recommend Codex for independent verification, bug
 reproduction, and focused repairs. Claude launches the task from the target checkout
-using `bin/codex-task.sh`, passing the requirements, relevant changes, and known test
-commands on stdin. The `verify` mode uses a read-only sandbox. The `fix` mode uses a
-workspace-write sandbox. After Claude changes code, the prompt hook adds a QA gate: the
+using `bin/codex-task.sh`, passing the requirements and relevant changes on stdin;
+`verify` also takes the test commands as `--check` arguments. The `verify` mode uses a
+read-only sandbox. The `fix` mode uses a workspace-write sandbox. After Claude changes code, the prompt hook adds a QA gate: the
 work is done only when `codex-task.sh verify` passes, with at most two fix-and-rerun
 rounds. Turning QA off ("no qa") removes the gate. Set `JEV_CODEX_DISABLED=1` in the
 Claude Code environment to disable this integration.
 
-`verify` asks Codex to print `TESTS: ran` or `TESTS: not run (<reason>)` just before the verdict, because the read-only sandbox may stop tests that write files; the lead pastes fresh test output into the task and reports when Codex did not run them. The task is passed on stdin with the delimiter `JEV_TASK_EOF`, and its text must not contain that line. `verify` exits 0 when Codex's reply ends with `VERDICT: PASS`, 3 on `VERDICT: FAIL` and
-4 when there is no verdict. Both modes exit 124 after `JEV_CODEX_TIMEOUT` seconds
+Codex's read-only sandbox cannot run tests, so pass them to `verify` as repeatable
+`--check` arguments:
+
+```bash
+bin/codex-task.sh verify --check 'npm test' --check 'npm run lint' <<'JEV_TASK_EOF'
+<original requirements, diff scope>
+JEV_TASK_EOF
+```
+
+The wrapper runs each check with `bash -c` from the current directory before Codex starts,
+outside the sandbox, and stops it after `JEV_CODEX_CHECK_TIMEOUT` seconds (default 600).
+Codex sees each command, its exit code and the last 60 lines of its output, in a block with
+a random delimiter so the task text cannot fake it. Checks are only taken from the
+arguments, never from stdin. Codex still reviews when a check fails, so one round reports
+every finding, but a failed or timed-out check makes the verdict FAIL whatever Codex says.
+
+After a `FAIL`, the findings (Codex's reply and any failed checks) are kept in
+`jev-router/qa-findings/` in Claude Code's configuration directory, private to the user.
+The next `verify` in the same checkout within 30 minutes receives them and is told to
+confirm each one is fixed and to review the changes made since, against the full
+requirements. A `PASS` deletes them; a run without a verdict leaves them.
+
+The task is passed on stdin with the delimiter `JEV_TASK_EOF`, and its text must not contain
+that line. Codex also prints `TESTS: ran` or `TESTS: not run (<reason>)` just before the
+verdict, saying whether it ran any tests itself beyond the wrapper's checks.
+
+`verify` exits 0 when Codex's reply ends with `VERDICT: PASS`, 3 on `VERDICT: FAIL` (or a
+failed check) and 4 when there is no verdict. Both modes exit 124 after `JEV_CODEX_TIMEOUT` seconds
 (default 900). Stopping Codex also stops the processes it started; this needs Linux and
 `python3`, and `bin/codex-tree.py` describes the limits.
 

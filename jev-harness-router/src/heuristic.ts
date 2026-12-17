@@ -79,7 +79,7 @@ export function shortcutRoute<C extends CatalogSpec = DefaultCatalogSpec>(
 }
 
 /** Keywords cannot tell what a turn will change, so nothing here ever restricts it. */
-const UNJUDGED = { mutability: "UNCERTAIN", execution: false, prohibited: false } as const;
+const UNJUDGED = { mutability: "UNCERTAIN", execution: false, prohibited: false, prohibitionAnswered: false } as const;
 
 /** Takes the card, not its hints, so a card that declares none is still assignable. */
 const matches = (card: { readonly hints?: readonly RegExp[] }, text: string): boolean =>

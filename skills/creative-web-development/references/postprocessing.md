@@ -24,3 +24,9 @@ Bloom, ACES, vignette, grain, lens fringing. Runnable: `kit/examples/postfx/main
 - Three's `EffectComposer.dispose()` does not dispose your added passes; dispose them yourself. With `RenderPipeline`, dispose pass and effect nodes yourself.
 
 Sources: `three:examples/jsm/postprocessing/EffectComposer.js`, `three:src/renderers/common/RenderPipeline.js`, `three:src/nodes/display/PassNode.js`.
+
+## Display-space passes on WebGPURenderer
+Edge detection and antialiasing expect tone-mapped sRGB input: set `outputColorTransform = false`, wrap the scene pass in `renderOutput()`, then apply the node. Not run in this kit.
+
+## Beyond the kit pass
+`postprocessing` 6.39.6 already exports `DepthOfFieldEffect`; use it before writing one (not run here). Accumulate-when-still, motion blur, TAA and floor fade notes: `prior-art.md`, "Temporal effects and post".

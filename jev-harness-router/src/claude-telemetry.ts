@@ -1,18 +1,14 @@
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
-  closeSync,
-  fstatSync,
   mkdirSync,
-  openSync,
-  readSync,
   realpathSync,
 } from "node:fs";
 
 import { join, resolve } from "node:path";
 import { claudeConfigDir } from "./claude-plugins.ts";
+import { linesBackwards } from "./lines-backwards.ts";
 
-const CHUNK_BYTES = 64 * 1024;
 // Bounds the hooks' work if the log holds a burst of events or rows without a timestamp.
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
 // One verify can take 900 s, so three rounds can outlive a shorter window.
@@ -60,57 +56,50 @@ export function checkoutOf(cwd: string): string {
   }
 }
 
-/** The log's lines, newest first, read backwards a chunk at a time and never more than `limit` bytes. */
-function* linesBackwards(path: string, limit: number): Generator<string> {
-  const fd = openSync(path, "r");
-  try {
-    let position = fstatSync(fd).size;
-    const floor = Math.max(0, position - limit);
-    let carry = Buffer.alloc(0);
-    while (position > floor) {
-      const length = Math.min(CHUNK_BYTES, position - floor);
-      position -= length;
-      const chunk = Buffer.alloc(length);
-      const count = readSync(fd, chunk, 0, length, position);
-      // Split on bytes, so that a multibyte character cut by a chunk boundary stays whole.
-      const joined = Buffer.concat([chunk.subarray(0, count), carry]);
-      let end = joined.length;
-      for (let index = end - 1; index >= 0; index--) {
-        if (joined[index] !== 0x0a) continue;
-        yield joined.toString("utf8", index + 1, end);
-        end = index;
-      }
-      carry = joined.subarray(0, end);
-    }
-    // At the cap this is a line cut in half; it does not parse and is skipped like any bad line.
-    yield carry.toString("utf8");
-  } finally { closeSync(fd); }
-}
+// The unit names `bin/codex-task.sh verify --unit` accepts. Anything else counts as no unit.
+const UNIT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /**
- * How many Codex QA runs have failed in `checkout` in the last 2 hours, counting only
- * those after its latest pass. A run without a verdict neither adds to this nor resets it.
- * Rows are appended in time order, so the scan stops at the first row older than the window.
+ * The worst current Codex QA failure streak in `checkout` over the last 2 hours. Each unit
+ * (`--unit NAME`, or "" for runs without one) has its own streak: its failures after its own
+ * latest pass. A pass in one unit does not clear another's, and a run without a verdict neither
+ * adds nor resets. On a tie the unit that failed most recently wins. Rows are appended in time
+ * order, so the scan stops at the first row older than the window.
  * Never throws: a broken log counts as no failures.
  */
-export function qaFailStreak(checkout: string, now: number): number {
-  let streak = 0;
+export function worstQaFail(checkout: string, now: number): { streak: number; unit: string } {
+  // Per unit, in order of each unit's latest verdict; `done` once its latest pass is reached.
+  const units = new Map<string, { streak: number; done: boolean }>();
   try {
     for (const line of linesBackwards(join(logDir(), "events.jsonl"), MAX_SCAN_BYTES)) {
       let row: unknown;
       try { row = JSON.parse(line); } catch { continue; }
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-      const { event, checkout: rowCheckout, verdict, timestamp } = row as Record<string, unknown>;
+      const { event, checkout: rowCheckout, unit: rowUnit, verdict, timestamp } = row as Record<string, unknown>;
       const time = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
       // A row that cannot be placed in time is corrupt: it neither ends the scan nor counts.
       if (Number.isNaN(time)) continue;
       if (now - time > STREAK_WINDOW) break;
       if (event !== "qa_verdict" || rowCheckout !== checkout) continue;
-      if (verdict === "PASS") break;
-      if (verdict === "FAIL") streak++;
+      if (verdict !== "PASS" && verdict !== "FAIL") continue;
+      const name = typeof rowUnit === "string" && UNIT_NAME.test(rowUnit) ? rowUnit : "";
+      let state = units.get(name);
+      if (!state) units.set(name, state = { streak: 0, done: false });
+      if (state.done) continue;
+      if (verdict === "PASS") state.done = true;
+      else state.streak++;
     }
   } catch {
     // An unreadable log, like a missing one, must not stop the hooks.
   }
-  return streak;
+  let worst = { streak: 0, unit: "" };
+  for (const [unit, { streak }] of units) {
+    if (streak > worst.streak) worst = { streak, unit };
+  }
+  return worst;
+}
+
+/** The streak of {@link worstQaFail}, for callers that do not name the unit. */
+export function qaFailStreak(checkout: string, now: number): number {
+  return worstQaFail(checkout, now).streak;
 }

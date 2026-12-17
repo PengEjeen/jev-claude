@@ -4,6 +4,8 @@ set -euo pipefail
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$BASE_DIR/jev-harness-router"
 ACTION="${1:-install}"
+# Set below from the plugin step only; never taken from the caller's environment.
+unset JEV_SUPERPOWERS_STATUS
 
 if [[ ! -f "$ROOT/package.json" ]]; then
     echo "jev-harness-router not found: $ROOT"
@@ -12,112 +14,25 @@ fi
 
 cd "$ROOT"
 
-case "$ACTION" in
-    install|update)
-        command -v node >/dev/null || {
-            echo "Node.js is required."
-            exit 1
-        }
-
-        command -v npm >/dev/null || {
-            echo "npm is required."
-            exit 1
-        }
-
-        command -v python3 >/dev/null || {
-            echo "Python 3 is required."
-            exit 1
-        }
-
-        if [[ "$ACTION" == "update" || ! -d node_modules ]]; then
-            npm ci
-        fi
-
-        if [[ ! -f .env ]]; then
-            echo "Missing .env"
-            exit 1
-        fi
-
-        env -u INFERENCE_API_KEY \
-            node --env-file=.env -e '
-            if (!process.env.INFERENCE_API_KEY) {
-                console.error("INFERENCE_API_KEY is missing");
-                process.exit(1);
-            }
-            '
-
-        chmod 600 .env
-
-        echo "[JEV] Checking TypeScript..."
-        npm run typecheck
-
-        echo "[JEV] Running tests..."
-        npm test
-
-        # Optional: set JEV_SUPERPOWERS=0 or JEV_PONYTAIL=0 to skip one. A failure does not stop the install.
-        for entry in \
-            "superpowers@claude-plugins-official|anthropics/claude-plugins-official|${JEV_SUPERPOWERS:-1}" \
-            "ponytail@ponytail|DietrichGebert/ponytail|${JEV_PONYTAIL:-1}"; do
-            IFS='|' read -r plugin marketplace enabled <<<"$entry"
-            [[ "$enabled" != "0" ]] || continue
-            installed_now=0
-            if ! command -v claude >/dev/null; then
-                echo "[JEV] Claude CLI not found; skipped $plugin"
-            elif claude plugin list --json 2>/dev/null | python3 -c '
-import json, sys
-sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p in json.load(sys.stdin)))
-' "$plugin" 2>/dev/null; then
-                echo "[JEV] Already installed: $plugin"
-            elif claude plugin install "$plugin" --scope user ||
-                { claude plugin marketplace add "$marketplace" &&
-                    claude plugin install "$plugin" --scope user; }; then
-                echo "[JEV] Installed: $plugin"
-                installed_now=1
-            else
-                echo "[JEV] Could not install $plugin; install it from /plugin"
-            fi
-
-            # A fresh Ponytail install starts in `off` so it only runs when asked. An existing install
-            # is left alone, and so is any config the user already has.
-            if [[ "$plugin" == "ponytail@ponytail" && "$installed_now" == "1" ]]; then
-                ponytail_config="${XDG_CONFIG_HOME:-$HOME/.config}/ponytail/config.json"
-                if [[ ! -e "$ponytail_config" ]]; then
-                    if mkdir -p "$(dirname "$ponytail_config")" && printf '{"defaultMode": "off"}\n' > "$ponytail_config"; then
-                        echo "[JEV] Ponytail default mode set to off: $ponytail_config"
-                    else
-                        echo "[JEV] Could not write $ponytail_config; run /ponytail off to turn the mode off"
-                    fi
-                fi
-            fi
-        done
-        ;;
-
-    sync-agents|uninstall|status)
-        ;;
-
-    stats)
-        exec ./node_modules/.bin/tsx bin/claude-stats.ts
-        ;;
-
-    *)
-        echo "Usage: $0 [install|update|sync-agents|uninstall|status|stats]"
-        exit 1
-        ;;
-esac
-
-python3 - "$ROOT" "$ACTION" <<'PY'
+# The embedded Python. Its optional second argument "preflight" runs only the checks that
+# precede any change, so a conflict is reported before anything is installed.
+jev_python() {
+python3 - "$ROOT" "$ACTION" "$@" <<'PY'
 import json
 import os
 import sys
+import errno
 import shlex
 import shutil
 import hashlib
 import tempfile
 from pathlib import Path
 from datetime import datetime
+from stat import S_ISREG
 
 root = Path(sys.argv[1])
 action = sys.argv[2]
+preflight = sys.argv[3:] == ["preflight"]
 
 home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
 settings_path = home / "settings.json"
@@ -181,7 +96,57 @@ scripts = [
     ("PostToolUse", "SubagentHandback", "claude-handoff.ts"),
     ("SubagentStop", None, "claude-handoff.ts"),
     ("SubagentStart", "jev-.*", "claude-handoff.ts"),
+    ("PostToolUse", "Skill", "claude-result.ts"),
 ]
+
+# The rule is read, written and removed only through a descriptor of its directory that was
+# opened without following a symlink, so a symlink swapped in after the checks is not followed
+# either. The config directory itself may be a symlink.
+def open_rules_dir(create, conflict):
+    """The rules directory as a descriptor, or None when it does not exist."""
+    if create:
+        home.mkdir(parents=True, exist_ok=True)
+    try:
+        home_fd = os.open(str(home), os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None
+    try:
+        if create:
+            try:
+                os.mkdir(rule_path.parent.name, 0o777, dir_fd=home_fd)
+            except FileExistsError:
+                pass
+        try:
+            return os.open(rule_path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"Rule conflict: {rule_path.parent} is a symlink or not a directory. {conflict}")
+            raise
+    finally:
+        os.close(home_fd)
+
+def read_rule(rules_fd):
+    """("missing" | "symlink" | "other" | "file", contents, stat) of the rule in `rules_fd`."""
+    if rules_fd is None:
+        return "missing", None, None
+    try:
+        fd = os.open(rule_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=rules_fd)
+    except FileNotFoundError:
+        return "missing", None, None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return "symlink", None, None
+        return "other", None, None
+    with os.fdopen(fd, "rb") as stream:
+        stat = os.fstat(stream.fileno())
+        if not S_ISREG(stat.st_mode):
+            return "other", None, stat
+        return "file", stream.read(), stat
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
 
 def load_json(path):
     if not path.exists():
@@ -313,15 +278,16 @@ if action == "status":
     print(f"Codex CLI: {'OK' if shutil.which('codex') else 'MISSING (optional)'}")
     print()
 
-    for event, _, script in scripts:
+    for event, matcher, script in scripts:
         installed = any(
             is_managed(h)
             and script in h.get("command", "")
             for group in settings.get("hooks", {}).get(event, [])
+            if group.get("matcher") == matcher
             for h in group.get("hooks", [])
         )
 
-        print(f"{event}: {'OK' if installed else 'MISSING'}")
+        print(f"{event}{f' ({matcher})' if matcher else ''}: {'OK' if installed else 'MISSING'}")
 
     for name in agents:
         source = root / ".claude/agents" / f"{name}.md"
@@ -341,6 +307,12 @@ if action == "status":
     sys.exit(0)
 
 if action == "uninstall":
+    # Deleting through a symlink could remove a file outside the config directory.
+    rules_fd = open_rules_dir(False, "No changes made.") if owned_rule else None
+    rule_kind, rule_found, rule_stat = read_rule(rules_fd)
+    if rule_kind == "symlink":
+        raise SystemExit(f"Rule conflict: {rule_path} is a symlink. No changes made.")
+
     if settings_path.exists():
         backup(settings_path)
         save_json(settings_path, remove_managed(settings))
@@ -360,9 +332,11 @@ if action == "uninstall":
 
     remove_renamed(owned)
 
-    if owned_rule and rule_path.is_file():
-        if digest(rule_path) == owned_rule:
-            rule_path.unlink()
+    if rule_kind == "file":
+        current = os.stat(rule_path.name, dir_fd=rules_fd, follow_symlinks=False)
+        # Removed only if it is still the file whose contents were checked.
+        if sha(rule_found) == owned_rule and (current.st_dev, current.st_ino) == (rule_stat.st_dev, rule_stat.st_ino):
+            os.unlink(rule_path.name, dir_fd=rules_fd)
             print("Removed rule: superpowers")
         else:
             print("Preserved modified rule: superpowers")
@@ -417,10 +391,13 @@ if not rule_source.is_file():
 
 rule = render_rule()
 
-rule_current = rule_path.is_file() and rule_path.read_bytes() == rule
+# A symlink, at the rule or at its directory, is never written through or adopted: it could
+# point outside the config directory, and an adopted rule is deleted on uninstall.
+rules_fd = open_rules_dir(False, "No changes made.")
+rule_kind, rule_found, rule_stat = read_rule(rules_fd)
+rule_current = rule_kind == "file" and rule_found == rule
 
-# A symlink is never written through: it could point outside the config directory.
-if not rule_current and (rule_path.is_symlink() or rule_path.exists() and digest(rule_path) != owned_rule):
+if not rule_current and rule_kind != "missing" and (rule_kind != "file" or sha(rule_found) != owned_rule):
     raise SystemExit(f"Rule conflict: {rule_path}. No changes made.")
 
 if not (skill_source / "SKILL.md").is_file():
@@ -457,6 +434,11 @@ for name, src in skill_files.items():
     elif dst.is_file() and digest(dst) not in (digest(src), owned_skill.get(name)):
         skill_conflict(dst)
 
+if preflight:
+    if rules_fd is not None:
+        os.close(rules_fd)
+    sys.exit(0)
+
 local = {} if action == "sync-agents" else load_json(local_settings)
 try:
     agents_dir.mkdir(parents=True, exist_ok=True)
@@ -482,14 +464,49 @@ try:
     remove_renamed(owned)
 
     if rule_current:
+        # As for a written rule: the directory read through may no longer be the one at the
+        # intended path, so the file there must still be the one whose contents were checked.
+        try:
+            placed = os.lstat(str(rule_path))
+        except OSError:
+            placed = None
+        if placed is None or (placed.st_dev, placed.st_ino) != (rule_stat.st_dev, rule_stat.st_ino):
+            raise SystemExit(
+                f"Rule conflict: {rule_path} is not the rule just checked; its directory changed during the install. "
+                "Agent definitions may have been updated; the rule was not recorded."
+            )
         print("Current rule: superpowers")
     else:
-        rule_path.parent.mkdir(parents=True, exist_ok=True)
-        rule_path.write_bytes(rule)
+        if rules_fd is None:
+            rules_fd = open_rules_dir(True, "Agent definitions may have been updated; the rule was not.")
+        # Written beside the rule and renamed over it: a rename replaces a symlink, never follows it.
+        temporary = f".{rule_path.name}-{os.urandom(8).hex()}"
+        stream_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=rules_fd)
+        try:
+            with os.fdopen(stream_fd, "wb") as stream:
+                stream.write(rule)
+                written = os.fstat(stream.fileno())
+            os.rename(temporary, rule_path.name, src_dir_fd=rules_fd, dst_dir_fd=rules_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=rules_fd)
+            except FileNotFoundError:
+                pass
+            raise
+        # The directory written through may no longer be the one at the intended path.
+        try:
+            placed = os.lstat(str(rule_path))
+        except OSError:
+            placed = None
+        if placed is None or (placed.st_dev, placed.st_ino) != (written.st_dev, written.st_ino):
+            raise SystemExit(
+                f"Rule conflict: {rule_path} is not the rule just written; its directory changed during the install. "
+                "Agent definitions may have been updated; the rule was not recorded."
+            )
         print("Installed rule: superpowers")
     # An identical file is adopted, so that later updates can replace it.
-    rule_changed = owned_rule != digest(rule_path)
-    owned_rule = digest(rule_path)
+    rule_changed = owned_rule != sha(rule)
+    owned_rule = sha(rule)
 
     skill_updated = bool(removable)
     for path in removable:
@@ -579,5 +596,114 @@ print("Agents:", agents_dir)
 print("Skill:", skill_dir)
 print("Provider: Inference.sh")
 print("Model: autotrust/jev-27b-vl")
+if os.environ.get("JEV_SUPERPOWERS_STATUS"):
+    print("Superpowers plugin:", os.environ["JEV_SUPERPOWERS_STATUS"])
 print("Restart Claude Code to apply changes.")
 PY
+}
+
+case "$ACTION" in
+    install|update)
+        command -v node >/dev/null || {
+            echo "Node.js is required."
+            exit 1
+        }
+
+        command -v npm >/dev/null || {
+            echo "npm is required."
+            exit 1
+        }
+
+        command -v python3 >/dev/null || {
+            echo "Python 3 is required."
+            exit 1
+        }
+
+        if [[ "$ACTION" == "update" || ! -d node_modules ]]; then
+            npm ci
+        fi
+
+        if [[ ! -f .env ]]; then
+            echo "Missing .env"
+            exit 1
+        fi
+
+        env -u INFERENCE_API_KEY \
+            node --env-file=.env -e '
+            if (!process.env.INFERENCE_API_KEY) {
+                console.error("INFERENCE_API_KEY is missing");
+                process.exit(1);
+            }
+            '
+
+        chmod 600 .env
+
+        echo "[JEV] Checking TypeScript..."
+        npm run typecheck
+
+        echo "[JEV] Running tests..."
+        npm test
+
+        # Settings, agent and rule conflicts are found before the plugin is installed.
+        jev_python preflight
+
+        # Optional: set JEV_SUPERPOWERS=0 or JEV_PONYTAIL=0 to skip one. A failure does not stop
+        # the install; the final summary reports the Superpowers outcome.
+        for entry in \
+            "superpowers@claude-plugins-official|anthropics/claude-plugins-official|${JEV_SUPERPOWERS:-1}" \
+            "ponytail@ponytail|DietrichGebert/ponytail|${JEV_PONYTAIL:-1}"; do
+            IFS='|' read -r plugin marketplace enabled <<<"$entry"
+            [[ "$enabled" != "0" ]] || continue
+            installed_now=0
+            if ! command -v claude >/dev/null; then
+                echo "[JEV] Claude CLI not found; skipped $plugin"
+                plugin_status="not installed (Claude CLI not found); install $plugin from /plugin"
+            elif claude plugin list --json 2>/dev/null | python3 -c '
+import json, sys
+sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p in json.load(sys.stdin)))
+' "$plugin" 2>/dev/null; then
+                echo "[JEV] Already installed: $plugin"
+                plugin_status="installed"
+            elif claude plugin install "$plugin" --scope user ||
+                { claude plugin marketplace add "$marketplace" &&
+                    claude plugin install "$plugin" --scope user; }; then
+                echo "[JEV] Installed: $plugin"
+                plugin_status="installed"
+                installed_now=1
+            else
+                echo "[JEV] Could not install $plugin; install it from /plugin"
+                plugin_status="not installed (plugin install failed); install $plugin from /plugin"
+            fi
+            if [[ "$plugin" == superpowers@* ]]; then
+                export JEV_SUPERPOWERS_STATUS="$plugin_status"
+            fi
+
+            # A fresh Ponytail install starts in `off` so it only runs when asked. An existing install
+            # is left alone, and so is any config the user already has.
+            if [[ "$plugin" == "ponytail@ponytail" && "$installed_now" == "1" ]]; then
+                ponytail_config="${XDG_CONFIG_HOME:-$HOME/.config}/ponytail/config.json"
+                if [[ ! -e "$ponytail_config" ]]; then
+                    if mkdir -p "$(dirname "$ponytail_config")" && printf '{"defaultMode": "off"}\n' > "$ponytail_config"; then
+                        echo "[JEV] Ponytail default mode set to off: $ponytail_config"
+                    else
+                        echo "[JEV] Could not write $ponytail_config; run /ponytail off to turn the mode off"
+                    fi
+                fi
+            fi
+        done
+        ;;
+
+    sync-agents|uninstall|status)
+        ;;
+
+    stats)
+        exec ./node_modules/.bin/tsx bin/claude-stats.ts
+        ;;
+
+    *)
+        echo "Usage: $0 [install|update|sync-agents|uninstall|status|stats]"
+        exit 1
+        ;;
+esac
+
+jev_python

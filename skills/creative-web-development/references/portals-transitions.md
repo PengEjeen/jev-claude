@@ -23,3 +23,8 @@ Runnable: `kit/examples/portal-r3f/main.jsx`.
 Runnable: `kit/examples/transition/main.js`.
 
 Variations: replace the noise front with a depth, mesh silhouette or directional wipe. Sources: `drei:src/core/MeshPortalMaterial.tsx`, `three:examples/webgl_portal.html`.
+
+## Other ways to open a window
+- Scissor and viewport set to a DOM element's rect draw several scenes with one context; restore both before the next full-screen pass.
+- Frosted glass over another scene: render that scene to a target with the glass hidden and pass it to drei `MeshTransmissionMaterial` as `buffer`. Costs an extra full render per frame.
+- A displacement image can replace the noise front; scale the threshold so progress 1 finishes every pixel: `smoothstep(map, map + edge, progress * (1.0 + edge))`.

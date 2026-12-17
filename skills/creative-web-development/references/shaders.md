@@ -15,3 +15,13 @@ Runnable: `kit/examples/distortion/main.js`, `kit/examples/relight/main.js`, `ki
 Runnable: `kit/src/modules/tsl-particles.js` with `kit/examples/webgpu-tsl/main.js`.
 
 Sources: `three:src/nodes/accessors/Arrays.js`, `three:src/renderers/webgl-fallback/WebGLBackend.js`, `three:examples/webgpu_compute_particles.html`.
+
+## SDF raymarching inside a mesh scene
+```js
+const blobs = createBlobs({ balls: [{ center: [0, 0, 0], radius: 1 }], blend: 0.6, steps: 64 }); // kit/src/modules/sdf-blobs.js
+scene.add(blobs.object);
+blobs.balls[0].set(x, y, z, radius);
+blobs.update();         // refits the proxy box
+blobs.dispose();
+```
+Marches only inside the blobs' bounding box, at most `steps` times, and writes `gl_FragDepth`, so meshes and blobs occlude each other with no extra pass. `blobDistance(point, balls, blend)` is the CPU twin. Limits: perspective camera, no logarithmic depth buffer, leave the object's transform to the module, own lighting (ignores scene lights), MSAA does not smooth the silhouette. Cost grows with covered pixels times balls times steps: cap DPR (the example uses 1.5). Runnable: `kit/examples/blobs/main.js`.

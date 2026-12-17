@@ -27,3 +27,20 @@ Runnable: `kit/examples/particles/main.js`, `kit/examples/webgpu-tsl/main.js`.
 - `GPUComputationRenderer.dispose()` leaves its internal copy shader undisposed.
 
 Source: `three:examples/jsm/misc/GPUComputationRenderer.js`.
+
+## Beyond springs
+- Cloth: keep neighbour indices and rest lengths in textures and relax them several substeps per frame; give shadows the same displaced positions.
+- Half-float only: split a position into integer and fraction textures to recover precision.
+- Curl noise: sample each partial derivative at two different points, or the field is not divergence-free and particles clump.
+- Fluids: `water.md`. Sources: `prior-art.md`.
+
+## Trails (position history)
+```js
+const trails = createTrails({ renderer, count: 1200, length: 48, rate: 60 }); // kit/src/modules/trails.js
+scene.add(trails.object);
+trails.update(dt);      // history advances at `rate` per second, not per frame
+trails.dispose();
+```
+WebGL2. One texture holds the history (column = trail, row = age): row 0 follows a flow field, other rows copy the row above, instanced ribbons read it. A trail lasts `length / rate` seconds. `count` up to 4096, `length` up to 256. Options: `radius`, `speed`, `width` (world units), `head`, `tail`, `seed`. Heads never teleport; if you add respawn, break the ribbon there or it streaks. Runnable: `kit/examples/trails/main.js`.
+
+Screen-space blob particles, density volumes and other trail builds: `prior-art.md`.

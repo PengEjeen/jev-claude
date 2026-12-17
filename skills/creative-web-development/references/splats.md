@@ -24,3 +24,6 @@ iPhone 1-3M, Android 1-2M, Quest 3 up to 1M, desktop 1-5M. Cap DPR (the example 
 - Capture files need their own licence check.
 
 Sources: `spark:README.md`, `spark:src/SparkRenderer.ts`, `spark:src/SplatMesh.ts`, `spark:docs/docs/performance.md`, `spark:docs/docs/procedural-splats.md`. Effect ideas: `spark:examples/splat-portal`, `spark:examples/splat-transitions`.
+
+## If you write your own renderer
+Spark already sorts for you. A hand-written one needs a depth sort off the main thread (a 16-bit counting sort is enough) and can skip it while the camera barely turns, but must also re-sort on translation.

@@ -16,7 +16,7 @@ afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
 describe("packaged agent definitions", () => {
   it("jev-researcher is a read-only worker", () => {
-    expect([...agentTools(cwd, "jev-researcher")].sort()).toEqual(["Glob", "Grep", "Read", "Skill", "WebFetch", "WebSearch"]);
+    expect([...agentTools(cwd, "jev-researcher")].sort()).toEqual(["Glob", "Grep", "Read", "Skill", "WebFetch", "WebSearch", "mcp__rea"]);
     expect(readOnlyAgent(cwd, ["jev-researcher"])).toBe("jev-researcher");
   });
 

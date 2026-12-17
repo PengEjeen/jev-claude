@@ -1,16 +1,68 @@
+# Distribution and Repo default to the WSL distribution and repository this launcher was started from:
+# start-desktop-control.sh passes them as JEV_WSL_DISTRO / JEV_WSL_REPO, and a launcher opened from a
+# \\wsl.localhost\<distro>\... path derives them from its own location. Explicit parameters always win.
+# -NoDashboard skips opening the dashboard tab in the browser; everything else runs as usual.
 param(
-    [ValidatePattern('^[A-Za-z0-9._-]+$')][string]$Distribution = 'Ubuntu-22.04',
-    [ValidatePattern('^/[^"\r\n]+$')][string]$Repo = '/home/pengejeen/jev-claude',
+    [string]$Distribution = '',
+    [string]$Repo = '',
     [ValidateRange(1,65535)][int]$Port = 8765,
     [string]$ComposerId = '',
     [string]$SendId = '',
     [string]$Projects = '',
-    [switch]$Inspect
+    [switch]$Inspect,
+    [switch]$NoDashboard
 )
+
+# Precedence: explicit parameter ($null when not given; an explicit empty value is rejected), then the
+# launcher's own \\wsl.localhost\<distro>\... location, then the environment set by start-desktop-control.sh.
+function Resolve-LaunchTarget($Distribution, $Repo, [string]$ScriptRoot, [string]$EnvDistribution, [string]$EnvRepo) {
+    $uncDistribution = ''
+    $uncRepo = ''
+    if ($ScriptRoot -match '^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)((?:\\[^\\]+)*)\\agent-monitor\\?\z') {
+        $uncDistribution = $Matches[1]
+        $uncRepo = $Matches[2].Replace('\', '/')
+        if (-not $uncRepo) { $uncRepo = '/' }
+    }
+    $resolvedDistribution = if ($null -ne $Distribution) { [string]$Distribution } elseif ($uncDistribution) { $uncDistribution } else { $EnvDistribution }
+    $resolvedRepo = if ($null -ne $Repo) { [string]$Repo } elseif ($uncRepo) { $uncRepo } else { $EnvRepo }
+    if (-not $resolvedDistribution) { throw 'Could not tell which WSL distribution to use. Run start-desktop-control.sh from WSL or pass -Distribution.' }
+    if (-not $resolvedRepo) { throw 'Could not tell where the repository is. Run start-desktop-control.sh from WSL or pass -Repo /path/to/repo.' }
+    if ($resolvedDistribution -cnotmatch '^[A-Za-z0-9._-]+\z') { throw "Invalid WSL distribution name: $resolvedDistribution" }
+    # \p{Cc} covers CR, LF, tab and U+0085; U+2028/U+2029 are the remaining Unicode line breaks.
+    if ($resolvedRepo -notmatch '^/[^"''\p{Cc}\u2028\u2029]*\z') { throw "Repo must be an absolute WSL path without quotes, control characters or line breaks: $resolvedRepo" }
+    return @{ Distribution = $resolvedDistribution; Repo = $resolvedRepo }
+}
+
+function Join-RepoPath([string]$Repo, [string]$Child) {
+    return $Repo.TrimEnd('/') + '/' + $Child
+}
+
+function Get-WslUncPath([string]$Distribution, [string]$Path) {
+    return '\\wsl.localhost\' + $Distribution + $Path.Replace('/', '\')
+}
+
+function Get-MonitorArguments([string]$Distribution, [string]$Repo, [int]$Port, [string]$Projects) {
+    $server = Join-RepoPath -Repo $Repo -Child 'agent-monitor/server.py'
+    $arguments = "--distribution $Distribution --exec python3 `"$server`" --port $Port --control --control-key-stdin"
+    foreach ($project in @($Projects -split ';' | Where-Object { $_ })) {
+        if ($project -notmatch '^[a-zA-Z0-9_-]+=/[^"\r\n]+$') { throw 'Use -Projects with entries in ALIAS=/project/path form.' }
+        $arguments += " --project `"$project`""
+    }
+    return $arguments
+}
 
 $ErrorActionPreference = 'Stop'
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Start this launcher with powershell.exe -STA.'
+}
+
+$envDistribution = [string]$env:JEV_WSL_DISTRO
+if (-not $envDistribution) { $envDistribution = [string]$env:WSL_DISTRO_NAME }
+if (-not $Inspect) {  # -Inspect only talks to the ChatGPT window and needs neither
+    $target = Resolve-LaunchTarget -Distribution $PSBoundParameters['Distribution'] -Repo $PSBoundParameters['Repo'] -ScriptRoot $PSScriptRoot `
+        -EnvDistribution $envDistribution -EnvRepo ([string]$env:JEV_WSL_REPO)
+    $Distribution = $target.Distribution
+    $Repo = $target.Repo
 }
 
 if (-not (Get-Process -Name ChatGPT -ErrorAction SilentlyContinue)) {
@@ -31,19 +83,7 @@ $token = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replac
 
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo.FileName = Join-Path $env:WINDIR 'System32\wsl.exe'
-$arguments = "--distribution $Distribution --exec python3 `"$Repo/agent-monitor/server.py`" --port $Port --control --control-key-stdin"
-$precon = '/home/pengejeen/p6-ai-precon'
-$wslRoot = '\\wsl.localhost\' + $Distribution
-$extraProjects = @($Projects -split ';' | Where-Object { $_ })
-foreach ($project in $extraProjects) {
-    if ($project -notmatch '^[a-zA-Z0-9_-]+=/[^"\r\n]+$') { throw 'Use -Projects with entries in ALIAS=/project/path form.' }
-    $arguments += " --project `"$project`""
-}
-if (-not ($extraProjects -like 'p6-ai-precon=*') -and
-    (Test-Path ($wslRoot + $precon.Replace('/', '\')) -PathType Container)) {
-    $arguments += " --project p6-ai-precon=$precon"
-}
-$process.StartInfo.Arguments = $arguments
+$process.StartInfo.Arguments = Get-MonitorArguments -Distribution $Distribution -Repo $Repo -Port $Port -Projects $Projects
 $process.StartInfo.UseShellExecute = $false
 $process.StartInfo.RedirectStandardInput = $true
 $started = $false
@@ -65,9 +105,11 @@ try {
     }
     if (-not $ready) { throw "Agent Monitor could not start on port $Port. An existing monitor may already be using it." }
 
-    Start-Process "$url/#control=$token"
+    if (-not $NoDashboard) {
+        Start-Process "$url/#control=$token"
+    }
     $secureKey = ConvertTo-SecureString -String $token -AsPlainText -Force
-    $inbox = $wslRoot + ($Repo + '/agent-monitor/inbox').Replace('/', '\')
+    $inbox = Get-WslUncPath -Distribution $Distribution -Path (Join-RepoPath -Repo $Repo -Child 'agent-monitor/inbox')
     & (Join-Path $PSScriptRoot 'windows-bridge.ps1') -Url $url -Inbox $inbox `
         -ControlKey $secureKey -ComposerId $ComposerId -SendId $SendId
 } finally {

@@ -4,6 +4,7 @@ import { Lru, cacheKey } from "./cache.ts";
 import {
   Catalog,
   DEFAULT_CATALOG,
+  NO_SKILL,
   type CatalogSpec,
   type DefaultCatalogSpec,
 } from "./catalog/index.ts";
@@ -13,6 +14,7 @@ import {
   DEFAULT_THRESHOLDS,
   applyRerank,
   decide,
+  readProhibition,
   topSkills,
   type PolicyResult,
   type Thresholds,
@@ -147,7 +149,7 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
       result = decide(first.answers, tools, thresholds, catalog);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      return this.fallback(input, new JevError("protocol", reason), since());
+      return this.fallback(input, new JevError("protocol", reason), since(), first.answers);
     }
     let hops = 1;
     let jevMs = first.jevMs;
@@ -200,11 +202,24 @@ export class Router<C extends CatalogSpec = DefaultCatalogSpec> {
     );
   }
 
-  /** The heuristic's route, labelled with why Jev's was not used. */
-  private fallback(input: TurnInput, error: unknown, elapsedMs: number): RouteDecision<C> {
+  /**
+   * The heuristic's route, labelled with why Jev's was not used. An incomplete reply's
+   * prohibition answer still stands: a ban must not be lost to an unrelated missing answer.
+   */
+  private fallback(input: TurnInput, error: unknown, elapsedMs: number, answers?: object): RouteDecision<C> {
     const failure = error instanceof JevError ? error.failure : "network";
     const reason = error instanceof Error ? error.message : String(error);
-    const fallback = heuristicRoute(input, this.catalog);
+    let fallback = heuristicRoute(input, this.catalog);
+    const prohibition = answers ? readProhibition(answers) : null;
+    if (prohibition?.prohibitionAnswered) {
+      fallback = { ...fallback, ...prohibition };
+      if (prohibition.prohibited) {
+        const { catalog } = this;
+        // As in the policy: a read-only route carries no way to write.
+        fallback = { ...fallback, mutability: "READ_ONLY",
+          tools: fallback.tools.filter((id) => catalog.toolCard(id).risk === "read") };
+      }
+    }
     return {
       ...finish<C>(
         { ...fallback, why: [`jev ${failure}: ${reason}`, ...fallback.why] },
@@ -301,7 +316,11 @@ function finish<C extends CatalogSpec>(
     mutability: result.mutability,
     execution: result.execution,
     prohibited: result.prohibited,
+    prohibitionAnswered: result.prohibitionAnswered,
     mutabilityAnswer: result.mutabilityAnswer,
+    // Only a classifier answer has a confidence, and only a named skill one worth reporting.
+    ...((source === "jev" || source === "cache") && result.diagnostics.skillTop && result.diagnostics.skillTop !== NO_SKILL
+      ? { skillConfidence: result.diagnostics.skillConfidence } : {}),
     source,
     why: result.why,
     telemetry,

@@ -13,3 +13,6 @@ Runnable: `kit/examples/procedural/main.js` (regrow button disposes the previous
 - Recompute normals after moving vertices. Spend segments only where the silhouette curves.
 - For textures, draw to a canvas or fill a `DataTexture` (see `distortion` and `relight` examples); no external files needed.
 - For baked, reusable meshes export from Blender (`assets.md`).
+
+## Surfaces from volumes
+For blobs and metaballs that merge, extract an isosurface. three ships a CPU `MarchingCubes` addon; a WebGPU version marks active voxels, prefix-sums them, compacts, writes vertices and draws indirectly (not run here; sources in `prior-art.md`).

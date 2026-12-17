@@ -26,7 +26,7 @@ function write(path: string, data: string) {
 const card = (description: string) => `---\ndescription: ${description}\n---\n`;
 
 /** Answers like Inference.sh and picks `skill` whenever it was offered. Self-contained so it can be preloaded into a hook. */
-function stubRouter(skill: string) {
+function stubRouter(skill: string, prohibited = 0) {
   return async (_url: unknown, request: { body: string }) => {
     const { input } = JSON.parse(request.body);
     return Response.json({ data: { status: 10, output: {
@@ -36,7 +36,7 @@ function stubRouter(skill: string) {
       })),
       scores: Object.fromEntries(input.scores.map(({ id }: { id: string }) => [id, { score: 1, confidence: 1, probabilities: { 1: 1 } }])),
       nouls: Object.fromEntries(input.nouls.map(({ id }: { id: string }) => [
-        id, { noul: id.startsWith("gate::") && id !== "gate::prose_suffices" ? 0.99 : 0 },
+        id, { noul: id === "turn::prohibited" ? prohibited : id.startsWith("gate::") && id !== "gate::prose_suffices" ? 0.99 : 0 },
       ])),
     } } });
   };
@@ -152,7 +152,7 @@ describe("S2: read-only turns", () => {
   const task = "Explain how test-driven development would apply when implementing this feature. Do not modify any files.";
 
   it("still gives a forked subtask a skill from its own text, with read-only tools", async () => {
-    useRouter(stubRouter(SKILL));
+    useRouter(stubRouter(SKILL, 0.9));
     const decision = await routeClaudeTask(task, project, "test", "fork", transcript("지금 작업 진행 상황"));
     expect(decision.readOnly).toBe(true);
     expect(decision.route.skill).toBe(SKILL);
@@ -168,12 +168,14 @@ describe("S2: read-only turns", () => {
     expect(decision.route.tools).not.toContain("Edit");
   });
 
-  it("leaves a banned user prompt without a skill or an inference call", async () => {
-    const infer = vi.fn(stubRouter(SKILL));
+  it("leaves a banned user prompt without a skill", async () => {
+    // The classifier is asked: its answer on the ban decides.
+    const infer = vi.fn(stubRouter(SKILL, 0.9));
     useRouter(infer);
     const decision = await routeClaudeTask("Do not change anything.", project, "test", "prompt");
+    expect(infer).toHaveBeenCalled();
+    expect(decision.readOnly).toBe(true);
     expect(decision.route.skill).toBeNull();
-    expect(infer).not.toHaveBeenCalled();
   });
 });
 
@@ -265,7 +267,7 @@ describe("S4: skill telemetry", () => {
   });
 
   it.each([
-    ["read-only-shortcut", "Do not change anything.", () => useRouter(stubRouter(SKILL))],
+    ["read-only-shortcut", "Do not change anything.", () => useRouter(stubRouter(SKILL, 0.9))],
     ["router-selected-none", PROMPT, () => useRouter(stubRouter("none"))],
     ["no-strong-fallback-match", "Rename the variable in the parser", offline],
   ])("says why there was no candidate: %s", async (reason, message, arrange) => {

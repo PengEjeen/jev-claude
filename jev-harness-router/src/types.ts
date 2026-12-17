@@ -81,8 +81,12 @@ export interface RouteDecision<C extends CatalogSpec = DefaultCatalogSpec> {
   readonly execution: boolean;
   /** The message forbids all changes. */
   readonly prohibited: boolean;
+  /** The classifier answered whether the message forbids all changes. False or absent: `prohibited` is no answer. */
+  readonly prohibitionAnswered?: boolean;
   /** Absent when no classifier answered. For measurement: decisions use `mutability`. */
   readonly mutabilityAnswer?: MutabilityAnswer | undefined;
+  /** The classifier's confidence in its top skill, even one below the bar. Absent without a classifier answer naming a skill. */
+  readonly skillConfidence?: number | undefined;
   readonly source: DecisionSource;
   /** Short, human-readable notes on why this route came out the way it did. */
   readonly why: readonly string[];

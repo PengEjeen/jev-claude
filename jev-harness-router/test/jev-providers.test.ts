@@ -112,6 +112,15 @@ describe("failure classes", () => {
     expect((await failureOf(ask())).failure).toBe("protocol");
   });
 
+  it("keeps the answers Inference.sh gave when it leaves one out", async () => {
+    stub("inference", { inference: async () => Response.json({
+      data: { status: 10, output: { nouls: { q: { noul: 0.99 } } } },
+    }) });
+    const both = { q: noul("Is this a test?"), r: noul("Is this another?") };
+    const outcome = await new Jev({ deadlineMs: 400 }).ask({} as never, both);
+    expect(outcome.answers).toEqual({ q: { type: "noul", noul: 0.99 } });
+  });
+
   it("calls a TypeSafe response without answers a protocol error", async () => {
     stub("typesafe", { typesafe: async () => Response.json({ unexpected: true }) });
     expect((await failureOf(ask())).failure).toBe("protocol");

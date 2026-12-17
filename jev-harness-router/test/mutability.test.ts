@@ -78,6 +78,11 @@ describe("decide", () => {
   it("is uncertain when the answers are absent", () => {
     expect(decide(answers(), TOOL_IDS)).toMatchObject({ mutability: "UNCERTAIN", execution: false, prohibited: false });
   });
+
+  it("says whether the prohibition question was answered, so an omission is not a 'no'", () => {
+    expect(decide(answers(), TOOL_IDS).prohibitionAnswered).toBe(false);
+    expect(decide(withIntent(0, "LOCAL_WRITE"), TOOL_IDS).prohibitionAnswered).toBe(true);
+  });
 });
 
 describe("router", () => {
@@ -118,6 +123,20 @@ describe("router", () => {
     expect(await router.route(message)).toMatchObject({ source: "cache", ...expected });
   });
 
+  it("reports an omitted prohibition answer as unanswered, from jev and from cache", async () => {
+    const full = fakeJev({ answers: { [Q.mutability]: choice("LOCAL_WRITE") } });
+    const router = createRouter({
+      fetch: async (input, init) => {
+        const response = await full(input, init);
+        const body = await response.json() as { answers: Record<string, unknown> };
+        delete body.answers[Q.prohibited];
+        return Response.json(body);
+      },
+    });
+    expect(await router.route(message)).toMatchObject({ source: "jev", prohibited: false, prohibitionAnswered: false });
+    expect(await router.route(message)).toMatchObject({ source: "cache", prohibitionAnswered: false });
+  });
+
   it("exposes the raw mutability answer, so a low-confidence call can be examined", async () => {
     const raw = choice("READ_ONLY", 0.3);
     const router = createRouter({ fetch: fakeJev({ answers: { [Q.mutability]: raw } }) });
@@ -136,6 +155,18 @@ describe("router", () => {
   it("falls back instead of throwing when an answer is missing", async () => {
     const router = createRouter({ fetch: fakeJev({ answers: { [Q.difficulty]: undefined } }) });
     expect(await router.route(message)).toMatchObject({ source: "fallback", failure: "protocol", mutability: "UNCERTAIN" });
+  });
+
+  it("keeps an answered prohibition when another answer is missing", async () => {
+    const router = createRouter({ fetch: fakeJev({ answers: { [Q.difficulty]: undefined, [Q.prohibited]: yes(0.99) } }) });
+    const route = await router.route(message);
+    expect(route).toMatchObject({ source: "fallback", failure: "protocol", prohibited: true, prohibitionAnswered: true, mutability: "READ_ONLY" });
+    for (const tool of WRITERS) expect(route.tools).not.toContain(tool);
+  });
+
+  it("keeps an answered clearance when another answer is missing", async () => {
+    const router = createRouter({ fetch: fakeJev({ answers: { [Q.difficulty]: undefined, [Q.prohibited]: yes(0.01) } }) });
+    expect(await router.route(message)).toMatchObject({ source: "fallback", prohibited: false, prohibitionAnswered: true });
   });
 
   it("survives a late answer with something missing", async () => {

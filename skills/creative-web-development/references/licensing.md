@@ -4,6 +4,7 @@ Check each item before using it; record assets in `ASSETS.json`.
 
 ## Rules
 - A public repository without a licence file is all rights reserved. Read it for ideas; copy no code or assets. A README saying "MIT" with no licence file is not enough to rely on.
+- A `package.json` `license` field is not a licence file either. For a fork, the upstream repository is the source: cite it and keep its notice.
 - A code licence does not cover models, textures, HDRIs, fonts or splat captures inside or beside the repository.
 - Sites you were shown as references are not licensed to you.
 - Keep notices for MIT and Zlib code.
@@ -23,6 +24,6 @@ Check each item before using it; record assets in `ASSETS.json`.
 | ambientCG | CC0 https://docs.ambientcg.com/license/ |
 | Kenney | CC0 https://kenney.nl/support |
 | Codrops | demos MIT unless stated otherwise; articles not to be republished whole; freebies not redistributable https://tympanus.net/codrops/licensing/ |
-| DGFX codrops-* repos | no licence file: ideas only |
+| DGFX repos and forks | differs per repo, several have no licence file (ideas only): see the tables in `prior-art.md` |
 
 Terms change; recheck at the source. For Gaussian splat captures no established CC0 library was found: require a per-file record.

@@ -20,6 +20,24 @@ if [[ ! -x $powershell ]]; then
     exit 1
 fi
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Paths are taken apart with parameter expansion, and the trailing "x" keeps command substitution from
+# dropping trailing newlines of the directory name. CDPATH is cleared because it makes cd print the path.
+source_path=${BASH_SOURCE[0]}
+if [[ $source_path == */* ]]; then source_dir=${source_path%/*}; else source_dir=.; fi
+script_dir=$(CDPATH='' cd -- "${source_dir:-/}" && pwd && printf x)
+script_dir=${script_dir%$'\nx'}
 launcher=$(wslpath -w "$script_dir/start-desktop-control.ps1")
+
+# Tell the Windows side which distribution and repository it was started from. These are defaults only:
+# -Distribution / -Repo given on the command line still win. WSLENV forwards them to Windows unchanged
+# (no /u flag: some WSL builds then drop the variable instead of forwarding it).
+export JEV_WSL_REPO=${script_dir%/*}
+JEV_WSL_REPO=${JEV_WSL_REPO:-/}
+wslenv=JEV_WSL_REPO
+JEV_WSL_DISTRO=${JEV_WSL_DISTRO:-${WSL_DISTRO_NAME:-}}
+if [[ -n $JEV_WSL_DISTRO ]]; then
+    export JEV_WSL_DISTRO
+    wslenv+=:JEV_WSL_DISTRO
+fi
+export WSLENV=${WSLENV:+$WSLENV:}$wslenv
 exec "$powershell" -NoProfile -STA -ExecutionPolicy Bypass -File "$launcher" "$@"

@@ -124,6 +124,21 @@ describe("auto mode escalation", () => {
     expect(fork({ ...input, model: "opus" }, { preload })).toBeNull();
   }, 30_000);
 
+  it("names the unit when asking for opus, and says other units may proceed", () => {
+    const row = JSON.stringify({ event: "qa_verdict", checkout: project, unit: "alpha", verdict: "FAIL", timestamp: new Date().toISOString() });
+    writeFileSync(join(config, "jev-router", "events.jsonl"), `${row}\n`);
+    const output = fork(builder);
+    expect(denied(output)).toBe(true);
+    expect(output.permissionDecisionReason).toMatch(/unit "alpha"/);
+    expect(output.permissionDecisionReason).toMatch(/applies to unit "alpha" only.*other units may proceed/i);
+    expect(output.permissionDecisionReason).toContain('model: "opus"');
+  }, 15_000);
+
+  it("keeps the opus request unscoped for runs without --unit", () => {
+    failures(1);
+    expect(fork(builder).permissionDecisionReason).not.toMatch(/unit|other units/i);
+  }, 15_000);
+
   it("denies the same task only once, so a caller that cannot set a model is not stuck", () => {
     failures(1);
     expect(denied(fork(builder))).toBe(true);

@@ -1,5 +1,6 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { linesBackwards } from "./lines-backwards.ts";
 
 const qaOff = /\bqa\b\s*(?:는|를|도)?\s*(?:꺼(?:\s*줘)?|끄기|빼(?:\s*줘)?|제외(?:\s*해\s*줘)?|(?:실행\s*)?하지\s*마|안\s*해|off\b|disabled\b)|\b(?:disable|skip|turn\s+off|no)\s+qa\b/i;
 // QA is switched off only by a plain instruction. A question, a request for advice or a
@@ -30,17 +31,33 @@ const unnarrowed = String.raw`${exception}(?=\s*(?:$|[.!?,;:)—]|(?:and|but|jus
 // Everything, or files or code as a whole. "the test files" and "the file header" are narrower.
 const everything = String.raw`(?:anything|any\s+(?:source\s+)?file|(?:(?:any\s+(?:of\s+the\s+)?|the\s+)?(?:source\s+)?(?:files|code(?:base)?)))`;
 const target = String.raw`${everything}(?:\s+(?:or|and)\s+${everything})?`;
-// The narrowing can also come first: "Except for README.md, ...", "In vendor/, ...".
-const noScopeBefore = String.raw`(?<!\b(?:except|other than|apart from|aside from)\b(?:[^.!?\n]|\.(?=\w)){0,60},\s*|\b(?:in|under|inside|outside|within)\s+[\w.-]*/[\w./-]*,\s*)`;
-const koreanVerb = String.raw`(?:(?:수정|변경|편집)하지|고치지|바꾸지|건드리지|건들지|손대지)\s*(?:는\s*)?(?:마|말)(?![^\n]{0,40}(?<!qa\s*)(?:빼고|빼곤|제외하고|말고는))`;
+// The narrowing can also come first: "Except for README.md, ...", "In vendor/, ...", "In the
+// tests, ...". "In this task, ..." and "In general, ..." name no part of the code.
+const notAPlace = String.raw`(?!(?:this|the|any|each|every)\s+(?:task|turn|session|conversation|chat|meantime|case|step|phase|review|investigation|analysis|pass|run)\b|(?:general|short|particular|summary|principle|practice|any case|the meantime)\b)`;
+const noScopeBefore = String.raw`(?<!\b(?:except|other than|apart from|aside from)\b(?:[^.!?\n]|\.(?=\w)){0,60},\s*|\b(?:in|under|inside|outside|within)\s+(?:[\w.-]*/[\w./-]*|${notAPlace}[\w.-]+(?:\s+[\w.-]+){0,3}),\s*)`;
+// A list of verbs bans all changes when one of them does on its own: "create, edit, or delete",
+// "생성, 수정, 삭제". "Do not delete or create files" still allows editing them.
+const changeVerbs = (general: string, other: string) => {
+  const verb = String.raw`(?:${general}|${other})`;
+  const item = String.raw`${verb}(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)`;
+  return String.raw`(?=(?:${item})*(?:${general})\b)(?:${item})*${verb}`;
+};
+const verbs = changeVerbs("change|modify|edit|touch|write", "create|delete|remove|rename|add|move|overwrite");
+const verbsIng = changeVerbs("changing|modifying|editing", "creating|deleting|removing|renaming|adding|moving|overwriting");
+const koreanGeneral = "수정|변경|편집";
+const koreanAll = String.raw`(?:${koreanGeneral}|생성|추가|삭제|제거|작성)`;
+const koreanSep = String.raw`(?:하거나|하고|이나|나)?\s*(?:[,/·]|또는|및|혹은)?\s*`;
+const koreanItem = String.raw`${koreanAll}${koreanSep}`;
+const koreanVerb = String.raw`(?:(?:${koreanItem})*(?:(?:${koreanGeneral})하지|고치지|바꾸지|건드리지|건들지|손대지)|(?:${koreanItem})*(?:${koreanGeneral})${koreanSep}(?:${koreanItem})*${koreanAll}하지)\s*(?:는\s*)?(?:마|말)(?![^\n]{0,40}(?<!qa\s*)(?:빼고|빼곤|제외하고|말고는))`;
 const noChanges = new RegExp([
-  String.raw`${noScopeBefore}\b(?:do not|don't|dont|never)\s+(?:(?:change|modify|edit|touch|write)\s+${target}|make\s+(?:any\s+)?changes(?:\s+to\s+${target})?)\b${unnarrowed}`,
-  String.raw`${noScopeBefore}\bwithout\s+(?:(?:changing|modifying|editing)\s+${target}|making\s+(?:any\s+)?changes)\b${unnarrowed}`,
+  String.raw`${noScopeBefore}\b(?:do not|don't|dont|never)\s+(?:${verbs}\s+(?:(?:to|into|in)\s+)?${target}|make\s+(?:any\s+)?(?:(?:file|code)\s+)?changes(?:\s+to\s+${target})?)\b${unnarrowed}`,
+  String.raw`${noScopeBefore}\bwithout\s+(?:${verbsIng}\s+${target}|making\s+(?:any\s+)?changes)\b${unnarrowed}`,
   // "No file changes." as a sentence of its own, not "there are no changes in the diff".
   String.raw`(?:^|[.!?,;:—])\s*no\s+(?:(?:file|code)\s+(?:changes|edits|modifications)|edits|modifications)\b${exception}(?=\s*(?:$|[.!?,;:)—]|(?:please|at all|for now)\b))`,
   String.raw`^\s*read[- ]only\b|\bread[- ]only\s+(?:task|review|investigation|analysis|research|exploration)\b`,
   // Korean puts the scope before the verb: only words meaning "all of it" may precede it in the clause.
-  String.raw`(?:^|[.!?,;]|(?:하고|보고|해서)(?=\s))\s*(?:(?:절대|일단|지금은|아직|그냥|우선|제발|전혀|일절|하나도|아무\s*것도|(?:아무|어떤)\s*(?:코드|파일)도|(?:소스\s*)?(?:코드|파일)(?:들)?(?:는|은|를|을|도)?)\s*)*${koreanVerb}`,
+  // A comma or "하고" inside a verb list ("생성, 수정", "생성하고 수정") does not start a clause.
+  String.raw`(?:^|[.!?;]|(?<!${koreanAll}\s*),|(?<!${koreanAll})하고(?=\s)|(?:보고|해서)(?=\s))\s*(?:(?:절대|일단|지금은|아직|그냥|우선|제발|전혀|일절|하나도|아무\s*것도|(?:아무|어떤)\s*(?:코드|파일)도|(?:소스\s*)?(?:코드|파일)(?:들)?(?:는|은|를|을|도)?)\s*)*${koreanVerb}`,
   String.raw`읽기\s*전용으로`,
 ].join("|"), "im");
 // "Don't merge, only check": one action is ruled out and all that is asked for is a look.
@@ -104,7 +121,6 @@ export function isQaCapability(id: string): boolean {
 // It wraps them in tags like <agent-message>, <teammate-message> or <task-notification>.
 const harnessTag = /<(\/?)((?:[a-z]+[-_])+(?:message|notification|reminder))(\s[^>]*)?>/g;
 const harnessNotice = /^\[SYSTEM NOTIFICATION - NOT USER INPUT\][\s\S]*/m;
-const peerMessage = /^\s*Another Claude session sent a message:/;
 // Any XML-like tag, the harness banner, or a harness tag too broken to close.
 const markup = /<\/?[a-z][\w:.-]*(?:\s[^<>]*)?\/?>|<\/?[\w-]*[-_](?:message|notification|reminder)|NOT USER INPUT/i;
 
@@ -119,8 +135,10 @@ function dropHarnessBlocks(text: string): string {
     start: match.index, end: match.index + match[0].length,
   }));
   const closed = new Set(all.filter(tag => tag.closing).map(tag => tag.name));
-  // A bare tag in running text that nothing closes is the user mentioning it by name.
+  // A bare tag in running text that nothing closes is the user mentioning it by name. One that
+  // opens the message is how the harness starts it.
   const tags = all.filter(tag => tag.closing || tag.attributes || closed.has(tag.name) ||
+    /^\s*$/.test(text.slice(0, tag.start)) ||
     (/(?:^|\n)[ \t]*$/.test(text.slice(0, tag.start)) && /^[ \t]*(?:\r?\n|$)/.test(text.slice(tag.end))));
   let rest = "";
   let kept = 0;
@@ -138,11 +156,20 @@ function dropHarnessBlocks(text: string): string {
   return rest + text.slice(kept);
 }
 
+// Harness messages that carry no closing tag: the whole message is the harness's. Only at the
+// very start: a user may quote one of these mid-text.
+const harnessWhole = /^\s*(?:\[Subagent hand-back\]|Another Claude session sent a message:)/;
+
+/** Whether the harness, not the user, submitted all of this prompt. */
+export function isHarnessPrompt(prompt: string): boolean {
+  return !userText(prompt);
+}
+
 /** The part of a prompt the user typed. Empty when the harness delivered all of it. */
 export function userText(text: string): string {
-  if (peerMessage.test(text)) return "";
+  if (harnessWhole.test(text)) return "";
   const rest = dropHarnessBlocks(text).replace(harnessNotice, "").trim();
-  return peerMessage.test(rest) ? "" : rest;
+  return harnessWhole.test(rest) ? "" : rest;
 }
 
 /**
@@ -185,20 +212,15 @@ export function claudeForkIntent(task: string, cwd: string, latestUser?: string)
   };
 }
 
+// Tool results after the user's message can be large; how far back to look for it at most.
+const TRANSCRIPT_SCAN_BYTES = 64 * 1024 * 1024;
+
 export function latestClaudeUserMessage(path: string | undefined, sessionId: string): string | undefined {
   if (!path?.endsWith(".jsonl")) return;
   try {
-    const fd = openSync(path, "r");
-    let lines: string[];
-    try {
-      const size = fstatSync(fd).size;
-      const buffer = Buffer.alloc(Math.min(size, 256 * 1024));
-      const start = size - buffer.length;
-      const count = readSync(fd, buffer, 0, buffer.length, start);
-      lines = buffer.toString("utf8", 0, count).split("\n");
-      if (start) lines.shift();
-    } finally { closeSync(fd); }
-    for (const line of lines.reverse()) {
+    for (const line of linesBackwards(path, TRANSCRIPT_SCAN_BYTES)) {
+      // Only a user row can be the answer. Skipping the rest unparsed keeps large replies cheap.
+      if (!line.includes('"user"')) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (!row || row.type !== "user" || row.isMeta || row.isCompactSummary || (row.sessionId && row.sessionId !== sessionId)) continue;
