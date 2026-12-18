@@ -294,6 +294,56 @@ class TestResultShape(Base):
         self.assertEqual(names, ["t1__r0", "t1__r1"])
 
 
+class TestParallelTeam(Base):
+    def test_shared_task_prompt_and_separate_execution_instructions(self):
+        code, _, _ = self.go("--parallel-team", "--runs", "1", *self.cfg(("stock", "jev-on")))
+        self.assertEqual(code, 0)
+        solo, team = [call["argv"] for call in self.calls()]
+        self.assertEqual(solo[1], team[1])
+        self.assertEqual(solo[1], "Fix f")
+        self.assertIn("--disallowedTools", solo)
+        self.assertIn("Agent", solo[solo.index("--disallowedTools") + 1])
+        self.assertNotIn("--append-system-prompt", team)
+        self.assertNotIn("--disallowedTools", team)
+        self.assertTrue(self.read("stock", "t1__r0", "jev.json")["parallel_team"]["execution_format_met"])
+        team_result = self.read("jev-on", "t1__r0", "jev.json")["parallel_team"]
+        self.assertFalse(team_result["execution_format_met"])
+        self.assertEqual(team_result["peak_parallel_builders"], 0)
+        self.assertGreaterEqual(team_result["end_to_end_s"], 0)
+
+    def test_integration_metric_comes_from_the_verifier(self):
+        with open(os.path.join(self.tasks, "t1", "hidden", "test_hidden.py"), "a") as f:
+            f.write('\nprint("JEV_INTEGRATION_TESTS=2/3")\n')
+        _, output, _ = self.go("--parallel-team", "--runs", "1", *self.cfg(("stock", "jev-on")))
+        for arm in ("stock", "jev-on"):
+            meta = self.read(arm, "t1__r0", "jev.json")["parallel_team"]
+            self.assertEqual(meta["integration_tests"], {"passed": 2, "total": 3})
+        self.assertIn("integration=2/3", output)
+
+    def test_parallelism_requires_overlapping_builder_lifetimes(self):
+        def call(i, agent="jev-builder"):
+            return {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Agent", "id": "tool" + str(i),
+                 "input": {"subagent_type": agent, "run_in_background": True}}
+            ]}}
+
+        def event(i, start):
+            return {"type": "system", "subtype": "task_started" if start else "task_notification",
+                    "task_type": "local_agent", "task_id": str(i), "tool_use_id": "tool" + str(i),
+                    "status": "running" if start else "completed"}
+
+        calls = [call(i) for i in range(3)] + [call(9, "jev-reviewer")]
+        sequential = [event(i, start) for i in range(3) for start in (True, False)]
+        overlapping = [event(i, True) for i in (0, 1, 9, 2)] + [event(i, False) for i in (0, 1, 2, 9)]
+        for events, started, expected in ((sequential, 3, 1), (overlapping, 3, 3),
+                                          (overlapping[:-3], 3, 1), ([], 0, 0)):
+            with self.subTest(expected=expected):
+                stream = "\n".join(map(json.dumps, calls + events))
+                parsed = trial.parse_stream(stream)
+                self.assertEqual(parsed["builders_started"], started)
+                self.assertEqual(parsed["peak_parallel_builders"], expected)
+
+
 class TestErrors(Base):
     def run_case(self, sc, *extra):
         out = self.last_out = tempfile.mkdtemp(dir=self.tmp)
@@ -339,11 +389,33 @@ class TestErrors(Base):
         self.assert_errored(res, jev)
 
     def test_numbers_and_agent_text_do_not_look_like_rate_limits(self):
-        res, jev = self.run_case({"result": dict(GOOD_RESULT, duration_ms=429, total_cost_usd=0.401),
+        res, jev = self.run_case({"result": dict(GOOD_RESULT, duration_ms=429, total_cost_usd=0.401,
+                                                usage={"cache_read_input_tokens": 401}),
                                   "assistant": [[{"type": "text", "text": "handle the rate limit 429"}]],
                                   "session_id": "s", "write": SOLUTION})
         self.assertFalse(jev["errored"])
         self.assertEqual(res["verifier_result"]["rewards"]["reward"], 1)
+
+
+    def test_subagent_task_lines_are_not_scanned(self):
+        started = json.dumps({"type": "system", "subtype": "task_started",
+                              "description": "Review the admin code that answers 401 on a rate limit"})
+        res, jev = self.run_case({"result": GOOD_RESULT, "session_id": "s", "write": SOLUTION,
+                                  "raw_before": [started]})
+        self.assertFalse(jev["errored"])
+        self.assertEqual(res["verifier_result"]["rewards"]["reward"], 1)
+
+    def test_an_allowed_rate_limit_event_is_not_an_error(self):
+        allowed = json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "rateLimitType": "five_hour", "overageDisabledReason": "out_of_credits"}})
+        res, jev = self.run_case({"result": GOOD_RESULT, "session_id": "s", "write": SOLUTION,
+                                  "raw_before": [allowed]})
+        self.assertFalse(jev["errored"])
+        self.assertEqual(res["verifier_result"]["rewards"]["reward"], 1)
+        rejected = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}})
+        res, jev = self.run_case({"result": GOOD_RESULT, "session_id": "s", "write": SOLUTION,
+                                  "raw_before": [rejected]})
+        self.assert_errored(res, jev)
 
 
 class TestToolCounts(Base):

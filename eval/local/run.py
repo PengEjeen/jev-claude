@@ -6,6 +6,7 @@ import fnmatch
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 sys.dont_write_bytecode = True
@@ -48,7 +50,9 @@ def parse_args(argv):
     p.add_argument("--tasks", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--model", required=True, help="full model id; bare aliases are rejected")
-    p.add_argument("--arms", default=",".join(trial.DEFAULT_ARMS))
+    p.add_argument("--arms")
+    p.add_argument("--parallel-team", action="store_true",
+                   help="compare stock solo execution with JEV's normal delegation")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--only", action="append", default=[], metavar="GLOB")
     p.add_argument("--max-turns", type=int, default=60)
@@ -64,6 +68,8 @@ def parse_args(argv):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--resume", action="store_true")
     a = p.parse_args(argv)
+    if a.arms is None:
+        a.arms = ",".join(trial.PARALLEL_ARMS if a.parallel_team else trial.DEFAULT_ARMS)
     for name in ("tasks", "out", "model", "arms", "claude_bin", "permission_mode", "allowed_tools"):
         if "\x00" in getattr(a, name):
             p.error("--%s must not contain a NUL character" % name.replace("_", "-"))
@@ -95,6 +101,8 @@ def parse_args(argv):
             p.error("unknown arm %r (known: %s)" % (arm, ", ".join(trial.ARM_ENV)))
     if len(set(a.arms)) != len(a.arms) or not a.arms:
         p.error("--arms must be a non-empty list without duplicates")
+    if a.parallel_team and set(a.arms) != set(trial.PARALLEL_ARMS):
+        p.error("--parallel-team requires arms stock,jev-on")
     if a.runs < 1:
         p.error("--runs must be >= 1")
     cfg = {}
@@ -502,7 +510,16 @@ def build_arm_argv(args, prompt, arm):
                             args.permission_mode, args.allowed_tools, arm=arm,
                             max_budget_usd=args.max_budget_usd,
                             strict_mcp_config=args.strict_mcp_config,
-                            no_session_persistence=args.no_session_persistence)
+                            no_session_persistence=args.no_session_persistence,
+                            parallel_team=args.parallel_team)
+
+
+def integration_counts(stdout):
+    matches = re.findall(r"^JEV_INTEGRATION_TESTS=([0-9]{1,9})/([0-9]{1,9})$", stdout, re.MULTILINE)
+    if len(matches) != 1:
+        return None
+    passed, total = map(int, matches[0])
+    return {"passed": passed, "total": total} if 0 < total and passed <= total else None
 
 
 def run_trial(args, task, step, version):
@@ -515,6 +532,7 @@ def run_trial(args, task, step, version):
     env = trial.build_env(os.environ, arm, config_dir)
     argv = build_arm_argv(args, task["prompt"], arm)
     started = trial.now_iso()
+    clock_start = time.monotonic()
     work = tempfile.mkdtemp(prefix="jev-local-")
     real_work = os.path.realpath(work)
     tb = ""
@@ -529,7 +547,7 @@ def run_trial(args, task, step, version):
             reason = "launch_failed (%s)" % launch_error
         else:
             reason = trial.classify_errored(parsed, timed_out, rc, decode(stderr))
-        reward, test_output = None, "not run: trial errored\n"
+        reward, test_output, integration = None, "not run: trial errored\n", None
         if not reason:
             # Everything below touches what the agent left behind: any failure is recorded
             # on this trial, never allowed to abort the run.
@@ -542,6 +560,8 @@ def run_trial(args, task, step, version):
                     raise RuntimeError(terr_launch)
                 tout, terr = decode(tout), decode(terr)
                 reward = 1 if (trc == 0 and not tto) else 0
+                if args.parallel_team and not tto:
+                    integration = integration_counts(tout)
                 test_output = "exit code: %s%s\n--- stdout ---\n%s\n--- stderr ---\n%s\n" % (
                     trc, " (timed out)" if tto else "", tout, terr)
             except Exception:
@@ -549,6 +569,7 @@ def run_trial(args, task, step, version):
                 reward, reason = None, VERIFIER_SETUP_FAILED
                 test_output = "not run: verifier setup failed\n" + tb
         finished = trial.now_iso()
+        end_to_end_s = round(time.monotonic() - clock_start, 3)
 
         result = trial.build_result(task["id"], r, started, finished, agent_started, agent_finished,
                                     parsed, reward, reason, tb)
@@ -579,6 +600,16 @@ def run_trial(args, task, step, version):
             "session_id": parsed["session_id"],
             "removed_links": removed_links, "cleanup_error": None,
         }
+        if args.parallel_team:
+            peak = parsed["peak_parallel_builders"]
+            jev["parallel_team"] = {
+                "end_to_end_s": end_to_end_s,
+                "integration_tests": integration,
+                "builders_started": parsed["builders_started"],
+                "peak_parallel_builders": peak,
+                "execution_format_met": (peak > 1 if arm == "jev-on"
+                                         else parsed["result"] is not None and parsed["agent_calls"] == 0),
+            }
         jev.update(trial.route_fields(events_path(config_dir), parsed["session_id"]))
         # Values copied from the stream may hold non-finite floats, nest arbitrarily deep or
         # hold unprintable integers: unsafe fields become null and are named in metadata_dropped.
@@ -612,23 +643,42 @@ def valid_result(path):
 def summarize(args, plan):
     lines = []
     for arm in args.arms:
-        n = solved = errored = 0
+        n = solved = errored = format_met = solved_with_format = 0
         for step in plan:
             if step["arm"] != arm:
                 continue
-            res = valid_result(os.path.join(args.out, arm, "%s__r%d" % (step["task"], step["run"]), "result.json"))
+            tdir = os.path.join(args.out, arm, "%s__r%d" % (step["task"], step["run"]))
+            res = valid_result(os.path.join(tdir, "result.json"))
             if res is None:
                 continue
             n += 1
+            met = False
+            if args.parallel_team:
+                detail = valid_metadata(os.path.join(tdir, "jev.json")).get("parallel_team")
+                met = isinstance(detail, dict) and detail.get("execution_format_met") is True
+                format_met += met
             vr = res.get("verifier_result")
             rewards = vr.get("rewards") if isinstance(vr, dict) else None
             reward = rewards.get("reward") if isinstance(rewards, dict) else None
             if is_number(reward) and reward == 1:
                 solved += 1
+                solved_with_format += met
             elif isinstance(res.get("exception_info"), dict) and not isinstance(rewards, dict):
                 errored += 1
-        lines.append("%s: trials=%d solved=%d errored=%d" % (arm, n, solved, errored))
+        line = "%s: trials=%d solved=%d errored=%d" % (arm, n, solved, errored)
+        if args.parallel_team:
+            line += " execution_format_met=%d/%d solved_with_format=%d" % (format_met, n, solved_with_format)
+        lines.append(line)
     return lines
+
+
+def valid_metadata(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = trial.strict_loads(f.read())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def scoring_commands(args):
@@ -675,16 +725,29 @@ def main(argv=None):
     os.makedirs(args.out, exist_ok=True)
     for step in plan:
         path = os.path.join(args.out, step["arm"], "%s__r%d" % (step["task"], step["run"]), "result.json")
-        if args.resume and valid_result(path) is not None:
+        done = valid_result(path) if args.resume else None
+        if done is not None and (not args.parallel_team or
+                                 "parallel_team" in valid_metadata(os.path.join(os.path.dirname(path), "jev.json"))):
             print("[%d/%d] skip (resume) %s %s r%d" % (step["index"] + 1, len(plan), step["arm"], step["task"], step["run"]))
             continue
         print("[%d/%d] %s %s r%d" % (step["index"] + 1, len(plan), step["arm"], step["task"], step["run"]), flush=True)
         res = run_trial(args, tasks[step["task"]], step, version)
         status = "ERRORED: " + res["exception_info"]["exception_message"] if res["exception_info"] else \
             "reward=%s" % res["verifier_result"]["rewards"]["reward"]
+        if args.parallel_team:
+            detail = valid_metadata(os.path.join(os.path.dirname(path), "jev.json"))["parallel_team"]
+            counts = detail["integration_tests"]
+            cost = (res["agent_result"] or {}).get("cost_usd")
+            status += " | end_to_end=%.3fs cost=%s integration=%s builders_started=%d peak_parallel_builders=%d format=%s" % (
+                detail["end_to_end_s"], "$%.4f" % cost if cost is not None else "unavailable",
+                "%(passed)d/%(total)d" % counts if counts else "unavailable",
+                detail["builders_started"], detail["peak_parallel_builders"],
+                "met" if detail["execution_format_met"] else "unverified")
         print("    " + status, flush=True)
     for line in summarize(args, plan):
         print(line)
+    if args.parallel_team:
+        return 0
     cmds = scoring_commands(args)
     if not cmds:
         print("score with: needs two arms")

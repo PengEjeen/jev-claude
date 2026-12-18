@@ -37,6 +37,13 @@ and in the `command` recorded in `jev.json`.
 Arm order rotates: for run `r` and task index `t` (sorted ids) the arms start at
 `(t + r) mod len(arms)`, so no arm always goes first.
 
+## Solo Opus versus a parallel JEV team
+
+Use `--parallel-team` with the [Bookshop pickup task](tasks-pickup/README.md). Both arms receive
+the same task prompt. The stock session works solo and the JEV lead follows its usual
+delegation rules. The runner records the number of implementation workers, evidence of their overlap,
+wall time through verification, integration tests passed and reported session cost.
+
 ## Why isolated config directories matter
 
 `JEV_DISABLED=1` only switches off the hooks. Without an isolated `CLAUDE_CONFIG_DIR`,

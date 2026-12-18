@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 
 DEFAULT_ARMS = ["jev-off", "jev-on", "jev-on-noqa"]
+PARALLEL_ARMS = ["stock", "jev-on"]
 
 # Extra environment per arm. Names are fixed; the values are what the harness reads.
 ARM_ENV = {
@@ -72,7 +73,8 @@ def plan_order(task_ids, arms, runs):
 
 
 def build_argv(claude_bin, prompt, model, max_turns, permission_mode, allowed_tools,
-               arm=None, max_budget_usd=None, strict_mcp_config=False, no_session_persistence=False):
+               arm=None, max_budget_usd=None, strict_mcp_config=False, no_session_persistence=False,
+               parallel_team=False):
     argv = [claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", model, "--max-turns", str(max_turns),
             "--permission-mode", permission_mode, "--allowedTools", allowed_tools]
@@ -82,7 +84,11 @@ def build_argv(claude_bin, prompt, model, max_turns, permission_mode, allowed_to
         argv.append("--strict-mcp-config")
     if no_session_persistence:
         argv.append("--no-session-persistence")
-    return argv + list(ARM_ARGS.get(arm, []))
+    argv += ARM_ARGS.get(arm, [])
+    if parallel_team and arm == "stock":
+        argv += ["--append-system-prompt", "Implement and verify the task yourself. Work as a single agent.",
+                 "--disallowedTools", "Agent,Task,TeamCreate"]
+    return argv
 
 
 def recorded_command(argv):
@@ -158,6 +164,9 @@ def _scannable(obj):
     t = obj.get("type")
     if t in ("assistant", "user"):
         return []
+    if t == "system" and str(obj.get("subtype") or "").startswith("task_"):
+        # task_started/progress/notification carry the lead's prompt and subagent text.
+        return []
     if t == "result" and obj.get("subtype") == "success" and obj.get("is_error") is not True:
         obj = {k: v for k, v in obj.items() if k != "result"}
     return list(_strings(obj))
@@ -203,12 +212,31 @@ def init_record(obj):
     return rec
 
 
+def builder_activity(events, builder_calls):
+    """Count overlapping lifetimes with both a start and a terminal event in this stream."""
+    starts, started, boundaries = {}, set(), []
+    for index, (subtype, task_id, tool_id, status) in enumerate(events):
+        if subtype == "task_started" and tool_id in builder_calls:
+            starts.setdefault(task_id, index)
+            started.add(task_id)
+        elif subtype == "task_notification" and status in ("completed", "failed", "stopped"):
+            start = starts.pop(task_id, None)
+            if start is not None:
+                boundaries.extend(((start, 1), (index, -1)))
+    peak = running = 0
+    for _, change in sorted(boundaries):
+        running += change
+        peak = max(peak, running)
+    return len(started), peak
+
+
 def parse_stream(text):
     """Parse stream-json stdout. Lines are split on "\n" only (U+2028 and friends may
     appear raw inside JSON strings). Non-JSON lines, including lines with NaN/Infinity,
     are ignored for counting but kept for error scanning."""
     out = {"result": None, "agent_calls": 0, "agent_types": [], "skill_calls": 0, "skills": [],
            "codex_calls": 0, "session_id": None, "scan_text": [], "init": None}
+    builder_calls, task_events = set(), []
     for line in (text or "").split("\n"):
         line = line.strip()
         if not line:
@@ -218,14 +246,29 @@ def parse_stream(text):
         except (ValueError, RecursionError):
             out["scan_text"].append(line)
             continue
+        if isinstance(obj, dict) and obj.get("type") == "rate_limit_event":
+            # Claude Code emits this informational line on every run; only a refused request is an error.
+            info = obj.get("rate_limit_info")
+            status = info.get("status") if isinstance(info, dict) else None
+            if status not in ("allowed", "allowed_warning"):
+                out["scan_text"].append("rate_limit status %s" % status)
+            continue
         out["scan_text"].extend(_scannable(obj))
         if not isinstance(obj, dict):
             continue
         if obj.get("session_id") and not out["session_id"]:
             out["session_id"] = obj["session_id"]
         t = obj.get("type")
-        if t == "system" and obj.get("subtype") == "init" and out["init"] is None:
-            out["init"] = init_record(obj)
+        if t == "system":
+            subtype = obj.get("subtype")
+            if subtype == "init" and out["init"] is None:
+                out["init"] = init_record(obj)
+            task_id, tool_id = obj.get("task_id"), obj.get("tool_use_id")
+            if (subtype in ("task_started", "task_notification")
+                    and isinstance(task_id, str)
+                    and (subtype == "task_notification"
+                         or obj.get("task_type") == "local_agent" and isinstance(tool_id, str))):
+                task_events.append((subtype, task_id, tool_id, obj.get("status")))
         if t == "result":
             out["result"] = obj
         elif t == "assistant":
@@ -240,6 +283,8 @@ def parse_stream(text):
                     out["agent_calls"] += 1
                     if inp.get("subagent_type"):
                         out["agent_types"].append(inp["subagent_type"])
+                    if inp.get("subagent_type") == "jev-builder" and isinstance(b.get("id"), str):
+                        builder_calls.add(b["id"])
                 elif name == "Skill":
                     out["skill_calls"] += 1
                     if inp.get("skill"):
@@ -248,6 +293,7 @@ def parse_stream(text):
                     out["codex_calls"] += 1
     if out["result"] and out["result"].get("session_id"):
         out["session_id"] = out["result"]["session_id"]
+    out["builders_started"], out["peak_parallel_builders"] = builder_activity(task_events, builder_calls)
     return out
 
 
