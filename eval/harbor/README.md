@@ -29,14 +29,23 @@ lead to run Codex QA and to treat the work as done only on `VERDICT: PASS`. It i
 because changing the rule would change what is being evaluated; but the lead in `jev-on` may try to
 run Codex, fail, and report that QA could not run. Read the pilot transcripts for this.
 
-The hook command (including `JEV_PROVIDER=inference`) is the one the current `install.sh` generates,
+The hook command (including `JEV_PROVIDER=none`) is the one the current `install.sh` generates,
 the source of truth for a fresh install. An existing installation may have been made by an older
 installer with a different `JEV_PROVIDER` value, so a container result describes a fresh install.
 
+Both arms start from the same clean container config, so `jev-off` vs `jev-on` isolates JEV's hooks,
+agents and rule; the user's own plugins and skills are in neither.
+
+## Dataset
+
+Terminal-Bench 2.1 (`-d terminal-bench/terminal-bench-2-1`, 89 CPU-only tasks). A first comparison
+uses a subset where solo agents often fail; see `tasks-tb21.txt`.
+
 ## Status: untested
 
-Nothing here has been run against Harbor. The machine this was written on has no Docker, no uv and
-Python 3.9 (Harbor needs >= 3.12).
+Smoke-tested on 2026-12-20 (db-wal-recovery, both arms). Harbor installs with `pip install --user uv && uv tool install --python 3.12 harbor`;
+`eval.harbor.jev_agent` imports under that Harbor (checked 2026-12-20). Running needs Docker reachable
+from WSL and a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`.
 
 - `jev_arm.py` (pure builders) is unit-tested: `python3 -m unittest eval/harbor/test_jev_arm.py -v`.
   The tests parse `install.sh` (the `scripts = [...]` list and the expression that builds each hook
@@ -71,6 +80,9 @@ Python 3.9 (Harbor needs >= 3.12).
 - For `jev-on` only: a non-empty `INFERENCE_API_KEY` (required, see `.env.example`; `jev_arm.REQUIRED_ENV`),
   optionally `TYPESAFE_DEFAULT_MODEL`, in the host environment or through `--ae`. A non-empty `--ae` value wins over the host's;
   an empty `--ae` value is ignored. `final_env` fails before any container starts if no non-empty key is found.
+- Optional `JEV_APT_MIRROR` (e.g. `http://mirror.kakao.com`) in the harbor process environment: both arms move
+  Debian's main archive to that mirror before Claude Code's apt install, and fall back to the original sources if
+  `apt-get update --error-on=any` fails. Parallel trials failed on deb.debian.org fetches without it (2026-12-20).
 - `--ae` cannot change the arm: `--ae JEV_DISABLED=...` or `--ae JEV_CODEX_DISABLED=...` with a value other than
   the arm's is rejected (`jev_arm.final_env`).
 - The Claude config directory is fixed by the wrapper: `--ae CLAUDE_CONFIG_DIR=...` is rejected for both arms, whatever

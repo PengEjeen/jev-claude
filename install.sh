@@ -553,7 +553,7 @@ for event, matcher, script in scripts:
         'if [ "${JEV_DISABLED:-0}" = "1" ]; '
         'then exit 0; fi; '
         f"cd {shlex.quote(str(root))} && "
-        "JEV_PROVIDER=inference "
+        "JEV_PROVIDER=none "
         "MOCK=0 "
         f"exec ./node_modules/.bin/tsx bin/{script}"
     )

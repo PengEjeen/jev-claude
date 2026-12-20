@@ -33,6 +33,17 @@ afterEach(() => {
 });
 
 describe("provider chain", () => {
+  it("never calls a provider when the classifier is off (JEV_PROVIDER=none)", async () => {
+    const fetch = stub("none", { typesafe: typesafeOk, inference: inferenceOk });
+    const error = await failureOf(ask());
+    expect(error).toBeInstanceOf(JevError);
+    expect(error.failure).toBe("config");
+    expect(error.message).toContain("JEV classifier is off");
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(new Jev({ deadlineMs: 400 }).prewarm()).resolves.toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("gives the fallback part of the deadline when the first provider is silent", async () => {
     stub("typesafe,inference", { inference: inferenceOk });
     await expect(ask()).resolves.toMatchObject({ model: "jev-inference" });

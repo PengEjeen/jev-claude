@@ -18,6 +18,16 @@ ARM_ENV = {
     "stock": {"JEV_DISABLED": "1"},
 }
 
+# The solo arm's execution instructions. The review step matches the one the JEV lead gets from
+# its policy (review the change, fix "Must fix" findings, run the tests); here the agent does it
+# itself because delegation tools are disabled. Neither arm runs Codex QA.
+SOLO_INSTRUCTIONS = (
+    "Implement and verify the task yourself. Work as a single agent. "
+    "Before you report done, review your own diff as a code reviewer would: correctness against "
+    "the requirements, security, concurrency and missing tests. Then fix every real problem you "
+    "find and run the tests again."
+)
+
 # Extra command-line arguments per arm (appended to the command line).
 ARM_ARGS = {
     "stock": ["--setting-sources", "project,local"],
@@ -27,7 +37,12 @@ ARM_ARGS = {
 # arbitrary shell. Rule syntax is passed to `claude --allowedTools` unchanged.
 DEFAULT_ALLOWED_TOOLS = ",".join([
     "Bash(python3:*)", "Bash(node:*)", "Bash(npm test:*)", "Bash(ls:*)", "Bash(cat:*)",
-    "Bash(git status:*)", "Bash(git diff:*)",
+    "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+    # Seen denied in benchmark runs (compound commands are checked per part): navigation,
+    # read-only search/inspection, and scratch-copy helpers.
+    "Bash(cd:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
+    "Bash(grep:*)", "Bash(find:*)", "Bash(sort:*)", "Bash(diff:*)", "Bash(sed:*)",
+    "Bash(mkdir:*)", "Bash(cp:*)", "Bash(python:*)", "Bash(pytest:*)",
     "Agent", "Task", "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ])
 
@@ -86,7 +101,7 @@ def build_argv(claude_bin, prompt, model, max_turns, permission_mode, allowed_to
         argv.append("--no-session-persistence")
     argv += ARM_ARGS.get(arm, [])
     if parallel_team and arm == "stock":
-        argv += ["--append-system-prompt", "Implement and verify the task yourself. Work as a single agent.",
+        argv += ["--append-system-prompt", SOLO_INSTRUCTIONS,
                  "--disallowedTools", "Agent,Task,TeamCreate"]
     return argv
 
@@ -96,8 +111,16 @@ def recorded_command(argv):
     return argv[:2] + ["<prompt>"] + argv[3:]
 
 
-def arm_env_names(arm, config_dir):
-    names = sorted(ARM_ENV.get(arm, {}))
+def arm_env(arm, parallel_team=False):
+    """Arm variables; a parallel-team comparison runs no Codex QA in either arm."""
+    env = dict(ARM_ENV.get(arm, {}))
+    if parallel_team and arm == "jev-on":
+        env["JEV_CODEX_DISABLED"] = "1"
+    return env
+
+
+def arm_env_names(arm, config_dir, parallel_team=False):
+    names = sorted(arm_env(arm, parallel_team))
     if config_dir:
         names.append("CLAUDE_CONFIG_DIR")
     names.append("DISABLE_AUTOUPDATER")
@@ -125,9 +148,9 @@ def verifier_env(base_env):
     return env
 
 
-def build_env(base_env, arm, config_dir):
+def build_env(base_env, arm, config_dir, parallel_team=False):
     env = base_env_without_switches(base_env)
-    env.update(ARM_ENV.get(arm, {}))
+    env.update(arm_env(arm, parallel_team))
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = config_dir
     env["DISABLE_AUTOUPDATER"] = "1"
@@ -166,6 +189,9 @@ def _scannable(obj):
         return []
     if t == "system" and str(obj.get("subtype") or "").startswith("task_"):
         # task_started/progress/notification carry the lead's prompt and subagent text.
+        return []
+    if t == "system" and obj.get("subtype") == "init":
+        # The session's inventory (tool, skill, MCP names such as show_usage_limits), not an error.
         return []
     if t == "result" and obj.get("subtype") == "success" and obj.get("is_error") is not True:
         obj = {k: v for k, v in obj.items() if k != "result"}
@@ -230,13 +256,29 @@ def builder_activity(events, builder_calls):
     return len(started), peak
 
 
+def _context_tokens(message):
+    """Prompt size of one assistant message: input + cache read + cache creation, or None."""
+    usage = message.get("usage") if isinstance(message, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    total = 0
+    for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        total += value
+    return total
+
+
 def parse_stream(text):
     """Parse stream-json stdout. Lines are split on "\n" only (U+2028 and friends may
     appear raw inside JSON strings). Non-JSON lines, including lines with NaN/Infinity,
     are ignored for counting but kept for error scanning."""
     out = {"result": None, "agent_calls": 0, "agent_types": [], "skill_calls": 0, "skills": [],
-           "codex_calls": 0, "session_id": None, "scan_text": [], "init": None}
+           "codex_calls": 0, "permission_denied": 0, "permission_denied_async": 0,
+           "session_id": None, "scan_text": [], "init": None}
     builder_calls, task_events = set(), []
+    lead_turns, last_lead_id, sub_peaks = [], None, {}
     for line in (text or "").split("\n"):
         line = line.strip()
         if not line:
@@ -261,6 +303,9 @@ def parse_stream(text):
         t = obj.get("type")
         if t == "system":
             subtype = obj.get("subtype")
+            if subtype == "permission_denied":
+                out["permission_denied"] += 1
+                out["permission_denied_async"] += obj.get("decision_reason_type") == "asyncAgent"
             if subtype == "init" and out["init"] is None:
                 out["init"] = init_record(obj)
             task_id, tool_id = obj.get("task_id"), obj.get("tool_use_id")
@@ -273,6 +318,15 @@ def parse_stream(text):
             out["result"] = obj
         elif t == "assistant":
             msg = obj.get("message")
+            size = _context_tokens(msg)
+            parent = obj.get("parent_tool_use_id")
+            if size is not None and isinstance(parent, str):
+                sub_peaks[parent] = max(sub_peaks.get(parent, 0), size)
+            elif size is not None and not parent:
+                mid = msg.get("id")
+                if mid is None or mid != last_lead_id:
+                    lead_turns.append(size)
+                last_lead_id = mid
             content = msg.get("content") if isinstance(msg, dict) else None
             for b in content if isinstance(content, list) else []:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
@@ -294,6 +348,15 @@ def parse_stream(text):
     if out["result"] and out["result"].get("session_id"):
         out["session_id"] = out["result"]["session_id"]
     out["builders_started"], out["peak_parallel_builders"] = builder_activity(task_events, builder_calls)
+    # Prompt size per lead turn (one turn may span several stream lines with the same message id)
+    # and the largest prompt each sub-agent reached: where the context actually fills up.
+    out["context"] = {
+        "lead_turns": len(lead_turns),
+        "lead_start": lead_turns[0] if lead_turns else None,
+        "lead_peak": max(lead_turns) if lead_turns else None,
+        "lead_total": sum(lead_turns),
+        "subagent_peaks": sorted(sub_peaks.values()),
+    }
     return out
 
 

@@ -15,7 +15,7 @@ python3 eval/local/run.py \
 
 Dry-run prints both commands without starting Claude or creating trials. To run the benchmark, use separate authenticated Claude Code configurations and install the JEV harness in the JEV configuration. Use a fresh output directory for each comparison. Omit `--dry-run` when ready to start the model calls. The runner alternates which arm goes first and runs trials one at a time. Parallelism occurs within each JEV trial.
 
-The `stock` arm excludes user-level settings and disables the agent delegation tools. The `jev-on` arm uses the installed harness's ordinary delegation rules. The JEV lead decides how to split the work and how many workers to call. The lead runs Opus 5.5 in both arms. JEV workers use the model configuration and routing of the installed harness. Use the same trial timeout and optional budget for both arms.
+The `stock` arm excludes user-level settings and disables the agent delegation tools. It is told to review its own diff and fix what it finds before reporting done, matching the review step the JEV lead gets from its policy. Neither arm runs Codex QA. The `jev-on` arm uses the installed harness's ordinary delegation rules. The JEV lead decides how to split the work and how many workers to call. The lead runs Opus 5.5 in both arms. JEV workers use the model configuration and routing of the installed harness. Use the same trial timeout and optional budget for both arms.
 
 ## Read the results
 

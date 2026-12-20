@@ -158,6 +158,7 @@ export class Jev {
    * at harness startup and throw the result away.
    */
   async prewarm(): Promise<boolean> {
+    if (classifierOff(Boolean(this.options.fetch))) return true;
     if (providerOrder(Boolean(this.options.fetch))[0] === "inference") return true;
     try {
       // Two calls, not one, and this is the whole reason the method exists in this shape.
@@ -190,6 +191,9 @@ export class Jev {
     signal?: AbortSignal,
     onLate?: LateHandler<Q>,
   ): Promise<JevOutcome<Q>> {
+    if (classifierOff(Boolean(this.options.fetch))) {
+      throw new JevError("config", "JEV classifier is off (JEV_PROVIDER=none)");
+    }
     const gate = this.options.gate;
     const configured = providerOrder(Boolean(this.options.fetch));
     const held = configured.flatMap((provider) => {
@@ -361,6 +365,11 @@ function chainDeadline(order: readonly Provider[], { started, failures }: Chain)
     return `${provider}: ${started.has(provider) ? "no answer" : "not tried"}`;
   });
   return new JevError("deadline", `Jev missed the router deadline (${report.join("; ")})`, undefined, [...failures]);
+}
+
+/** JEV_PROVIDER=none turns the classifier off: no provider is called and the lead routes itself. */
+export function classifierOff(customFetch = false): boolean {
+  return !customFetch && (process.env.JEV_PROVIDER ?? "").trim() === "none";
 }
 
 /** JEV_PROVIDER is a comma list, tried in order. Tests (custom fetch) always use TypeSafe. */

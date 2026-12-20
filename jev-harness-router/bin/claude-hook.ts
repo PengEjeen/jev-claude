@@ -3,6 +3,7 @@ import { routeClaudeTask, useSkill } from "../src/claude-routing.ts";
 import { checkoutOf, worstQaFail } from "../src/claude-telemetry.ts";
 import { isHarnessPrompt } from "../src/claude-intent.ts";
 import { fileURLToPath } from "node:url";
+import { classifierOff } from "../src/jev.ts";
 
 loadEnv();
 
@@ -59,8 +60,10 @@ async function main() {
     ] : []),
     `Tools: ${selfRouting ? "all available (lead decides)" : route.tools.join(", ") || "default"}`,
     ...(selfRouting ? [
-      `JEV routing is unavailable on every configured provider${reason ? ` (${reason})` : ""}. The keyword fallback in this policy is only a hint.`,
-    ] : reason ? [
+      classifierOff()
+        ? "The JEV classifier is off. The keyword routing in this policy is only a hint."
+        : `JEV routing is unavailable on every configured provider${reason ? ` (${reason})` : ""}. The keyword fallback in this policy is only a hint.`,
+    ] : reason && !classifierOff() ? [
       `JEV routing fell back (${reason}).`,
     ] : []),
     ...(selfRouting ? [
@@ -76,7 +79,7 @@ async function main() {
     ] : []),
     ...(disableQa ? ["Honor the latest user instruction to skip QA. Do not recommend, invoke or delegate QA."] : []),
     ...(mcpServers.length ? [`MCP servers: ${mcpServers.join(", ")}. Use Claude's ToolSearch to find their live tools when available.`] : []),
-    ...(!readOnly && fallbackPlugins?.skills.length ? [`JEV did not complete selection. Consider these installed plugin skills if relevant: ${fallbackPlugins.skills.join(", ")}.`] : []),
+    ...(!readOnly && fallbackPlugins?.skills.length ? [`${classifierOff() ? "Keyword-matched installed plugin skills" : "JEV did not complete selection. Consider these installed plugin skills"} if relevant: ${fallbackPlugins.skills.join(", ")}.`] : []),
     ...(!readOnly && fallbackPlugins?.agents.length ? [`Installed plugin subagents to consider if needed: ${fallbackPlugins.agents.join(", ")}.`] : []),
     ...(!readOnly && fallbackPlugins?.mcpServers.length ? [`Installed MCP servers to look up through ToolSearch if relevant: ${fallbackPlugins.mcpServers.join(", ")}.`] : []),
     ...(!readOnly && fallbackPlugins?.tools.length ? [`Previously observed MCP tools in this project: ${fallbackPlugins.tools.join(", ")}. Check availability before using them.`] : []),

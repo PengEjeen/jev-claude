@@ -215,7 +215,7 @@ class HookSettingsTest(unittest.TestCase):
                 self.assertTrue(
                     cmd.startswith('if [ "${JEV_DISABLED:-0}" = "1" ]; then exit 0; fi; cd /opt/jev-harness-router && ')
                 )
-                self.assertIn("JEV_PROVIDER=inference MOCK=0 exec ./node_modules/.bin/tsx bin/", cmd)
+                self.assertIn("JEV_PROVIDER=none MOCK=0 exec ./node_modules/.bin/tsx bin/", cmd)
                 self.assertEqual(hook["type"], "command")
                 self.assertEqual(hook["timeout"], 12)
 
@@ -282,7 +282,7 @@ class HookSettingsTest(unittest.TestCase):
         text = _read(os.path.join(REPO, "install.sh"))
         guard = text.replace('\'if [ "${JEV_DISABLED:-0}" = "1" ]; \'', '\'if [ "${JEV_DISABLED:-0}" != "0" ]; \'')
         cd = text.replace('f"cd {shlex.quote(str(root))} && "', 'f"cd {shlex.quote(str(root))}/sub && "')
-        provider = text.replace('"JEV_PROVIDER=inference "', '"JEV_PROVIDER=other "')
+        provider = text.replace('"JEV_PROVIDER=none "', '"JEV_PROVIDER=other "')
         for mutated in (guard, cd, provider):
             self.assertNotEqual(mutated, text)
             self.assertNotEqual(
@@ -376,7 +376,8 @@ class ArmEnvTest(unittest.TestCase):
         """D1 relies on these exact guards in the router; fail if they are renamed or removed."""
         hook = _read(os.path.join(REPO, "jev-harness-router/bin/claude-hook.ts"))
         routing = _read(os.path.join(REPO, "jev-harness-router/src/claude-routing.ts"))
-        self.assertIn('!disableQa && process.env.JEV_CODEX_DISABLED !== "1" ? [', hook)
+        self.assertIn('!disableQa && process.env.JEV_CODEX_DISABLED !== "1")', hook)
+        self.assertIn(': hasQaGate ? [', hook)
         self.assertIn('QA GATE:', hook)
         self.assertIn(
             'const includeCodex = stage === "prompt" && !intent.djangoReview && process.env.JEV_CODEX_DISABLED !== "1";',
@@ -417,7 +418,7 @@ class ArmEnvTest(unittest.TestCase):
 
     def test_error_message_never_contains_values(self):
         try:
-            jev_arm.arm_env("jev-on", {"TYPESAFE_DEFAULT_MODEL": "topsecretvalue"})
+            jev_arm.final_env("jev-on", {}, {"JEV_DISABLED": "topsecretvalue"})
         except ValueError as exc:
             self.assertNotIn("topsecretvalue", str(exc))
         else:
@@ -826,3 +827,57 @@ class ReadmeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AptMirrorCommandTest(unittest.TestCase):
+    """apt_mirror_command: move the main Debian archive to a mirror (both list formats), keep security."""
+
+    def test_no_mirror_means_no_command(self):
+        self.assertIsNone(jev_arm.apt_mirror_command(""))
+        self.assertIsNone(jev_arm.apt_mirror_command(None))
+
+    def test_rewrites_main_archive_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "sources.list.d"))
+            legacy = os.path.join(root, "sources.list")
+            deb822 = os.path.join(root, "sources.list.d", "debian.sources")
+            with open(legacy, "w") as s:
+                s.write("deb http://deb.debian.org/debian bookworm main\n")
+            with open(deb822, "w") as s:
+                s.write("URIs: http://deb.debian.org/debian\nURIs: http://deb.debian.org/debian-security\n"
+                        "URIs: https://security.debian.org/debian-security\n")
+            command = jev_arm.apt_mirror_command("http://mirror.example", apt_dir=root, check="true")
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(_read(legacy), "deb http://mirror.example/debian bookworm main\n")
+            self.assertEqual(_read(deb822), "URIs: http://mirror.example/debian\n"
+                             "URIs: http://deb.debian.org/debian-security\n"
+                             "URIs: https://security.debian.org/debian-security\n")
+
+    def _sources(self, root):
+        os.makedirs(os.path.join(root, "sources.list.d"))
+        path = os.path.join(root, "sources.list.d", "debian.sources")
+        with open(path, "w") as s:
+            s.write("URIs: http://deb.debian.org/debian\n")
+        return path
+
+    def test_restores_sources_when_mirror_check_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._sources(root)
+            command = jev_arm.apt_mirror_command("http://mirror.example", apt_dir=root, check="false")
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(_read(path), "URIs: http://deb.debian.org/debian\n")
+
+    def test_keeps_mirror_when_check_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._sources(root)
+            command = jev_arm.apt_mirror_command("http://mirror.example", apt_dir=root, check="true")
+            subprocess.run(["bash", "-c", command], check=True, timeout=20)
+            self.assertEqual(_read(path), "URIs: http://mirror.example/debian\n")
+
+    def test_succeeds_without_debian_sources(self):
+        with tempfile.TemporaryDirectory() as root:
+            command = jev_arm.apt_mirror_command("http://mirror.example", apt_dir=root, check="true")
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)

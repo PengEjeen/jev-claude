@@ -51,6 +51,15 @@ function hookContext(prompt: string, cwd = temp, env: Record<string, string> = {
 }
 
 describe("prompt hook QA gate", () => {
+  it("with the classifier off, tells the lead to route itself", () => {
+    const context = hookContext("Implement a retry in the HTTP client", temp, { JEV_PROVIDER: "none" });
+    expect(context).toContain("The JEV classifier is off");
+    expect(context).toContain("SELF-ROUTING: you are the orchestrator");
+    expect(context).not.toContain("fell back");
+    expect(context).not.toContain("unavailable on every configured provider");
+    expect(context).not.toContain("did not complete selection");
+  });
+
   it("requires a Codex verdict after code changes", () => {
     const context = hookContext("Implement a retry in the HTTP client");
     expect(context).toContain("QA GATE");

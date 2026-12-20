@@ -17,12 +17,17 @@ import posixpath
 import shlex
 from pathlib import Path
 
-from harbor.agents.installed.claude_code import ClaudeCode
+from typing import Literal
+
+from pydantic import Field
+
+from harbor.agents.installed.claude_code import ClaudeCode, ClaudeCodeOptions
 
 from .jev_arm import (
     ARMS,
     REMOTE_CONFIG_DIR,
     REMOTE_ROUTER_DIR,
+    apt_mirror_command,
     final_env,
     hook_settings,
     merge_settings,
@@ -41,7 +46,14 @@ def _load_config(config):
     return json.loads(Path(config).read_text())
 
 
+class JevClaudeCodeOptions(ClaudeCodeOptions):
+    """Claude Code's options plus the arm, so `--ak arm=...` passes Harbor's kwargs validation."""
+    arm: Literal["jev-off", "jev-on"] = Field(default="jev-on", description="JEV arm to run.")
+
+
 class JevClaudeCode(ClaudeCode):
+    options_model = JevClaudeCodeOptions
+
     def __init__(self, logs_dir, *args, arm: str = "jev-on", **kwargs):
         if arm not in ARMS:
             raise ValueError("arm must be one of %s, got %r" % (", ".join(ARMS), arm))
@@ -75,6 +87,10 @@ class JevClaudeCode(ClaudeCode):
     async def install(self, environment) -> None:
         # ClaudeCode.install() returns early when the requested Claude version is already
         # present, so JEV setup must run after it, unconditionally.
+        # Both arms: optional apt mirror before Claude Code's own apt install (JEV_APT_MIRROR).
+        mirror = apt_mirror_command(os.environ.get("JEV_APT_MIRROR"))
+        if mirror:
+            await self.exec_as_root(environment, command=mirror)
         await super().install(environment)
         if self._arm != "jev-on":
             return

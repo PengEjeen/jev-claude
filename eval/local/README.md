@@ -27,6 +27,8 @@ The model id must be a full pinned id (`claude-sonnet-5-5`); bare aliases such a
 | `jev-on-noqa` | `JEV_CODEX_DISABLED=1` | harness on, Codex QA gate disabled |
 | `stock` | `JEV_DISABLED=1` | like `jev-off`, plus `--setting-sources project,local` |
 
+Under `--parallel-team`, `jev-on` also gets `JEV_CODEX_DISABLED=1`, so neither arm runs Codex QA.
+
 `stock` is not in the default `--arms`; ask for it explicitly (`--arms jev-off,stock`). Per
 the Claude Code documentation, `--setting-sources project,local` leaves out user
 `settings.json` (hooks), `~/.claude/rules` and user agents, skills and commands, and keeps
@@ -74,7 +76,7 @@ This runs on your real machine, not in a container. The default is
 `--permission-mode acceptEdits` with a conservative `--allowed-tools` list:
 
 ```
-Bash(python3:*),Bash(node:*),Bash(npm test:*),Bash(ls:*),Bash(cat:*),Bash(git status:*),Bash(git diff:*),Agent,Task,Read,Edit,Write,Glob,Grep,Skill
+Bash(python3:*),Bash(node:*),Bash(npm test:*),Bash(ls:*),Bash(cat:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cd:*),Bash(pwd:*),Bash(echo:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(grep:*),Bash(find:*),Bash(sort:*),Bash(diff:*),Bash(sed:*),Bash(mkdir:*),Bash(cp:*),Bash(python:*),Bash(pytest:*),Agent,Task,Read,Edit,Write,Glob,Grep,Skill
 ```
 
 Edits happen in a temporary copy of the workspace. The allowlist narrows what the agent
@@ -199,7 +201,7 @@ null when missing or not an integer) plus the `usage_raw` object, Agent call cou
 `hook_fired`, `route_source`, `route_model`, `route_agent`, `route_skill`, `mutability`,
 `route_latency_ms`, `failure`, plus `tool_route_rows`, the number of the session's route
 rows whose stage is not `prompt`, and `prompt_route_rows`, the number whose stage is
-`prompt`; both null when the session has no route rows), `removed_links` and
+`prompt`; both null when the session has no route rows), `context` (prompt tokens per lead turn, input + cache read + cache creation: `lead_turns`, `lead_start`, `lead_peak`, `lead_total` (the sum over all lead turns) and `subagent_peaks`, the largest prompt each sub-agent reached, sorted), `removed_links` and
 `cleanup_error` (see Hidden tests). `hook_fired` is true only when a prompt-stage row matches the session;
 otherwise it is null (treat null like false).
 
@@ -214,7 +216,8 @@ unchanged; it counts only the top-level agent loop, so sub-agent work is then mi
 `model_usage_raw` (the `modelUsage` object as received, or null), `models_used` (its sorted
 keys, `[]` if none), `subagent_tokens_missing` (true when the source is `usage` and the
 stream has at least one Agent/Task call) and keeps `usage_raw`. `jev.json` also has
-`command` (the command line with the prompt replaced by `<prompt>`) and `init`: from the
+`permission_denied` and `permission_denied_async` (count of `system`/`permission_denied` events, and those
+inside background agents, `decision_reason_type` `asyncAgent`), and `command` (the command line with the prompt replaced by `<prompt>`) and `init`: from the
 first `system` line with subtype `init`, only `model`, `permissionMode`,
 `claude_code_version`, `agents`, `skills`, `plugins`, `mcp_servers` (when present) and
 `tools_count` (length of `tools` when it is a list); null without such a line. If several
@@ -273,7 +276,7 @@ first pilot output (`agent/stdout.jsonl`) before trusting a full run:
   strings). A line with `NaN`/`Infinity` literals counts as non-JSON.
 - Error text is looked for in: stderr; stdout lines that are not JSON; JSON lines that
   are a top-level string or array (their string values); and, for JSON object lines
-  whose type is neither `assistant` nor `user`, every string value anywhere in the
+  whose type is neither `assistant` nor `user` (nor a `system` line with subtype `init` or `task_*`), every string value anywhere in the
   object (for example `result`, `error`, `errors[]`, `message`), never numbers and never
   key names. Exception: on a successful `result` line (`subtype` `"success"` and
   `is_error` not true) the agent's own `result` summary text is not scanned; any other

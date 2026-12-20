@@ -221,6 +221,11 @@ class TestArgv(Base):
         argv = [c for c in self.calls() if "-p" in c["argv"]][0]["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
         self.assertEqual(argv[argv.index("--allowedTools") + 1], trial.DEFAULT_ALLOWED_TOOLS)
+        rules = trial.DEFAULT_ALLOWED_TOOLS.split(",")
+        for r in ("Bash(cd:*)", "Bash(grep:*)", "Bash(cp:*)", "Bash(mkdir:*)", "Bash(git log:*)"):
+            self.assertIn(r, rules)
+        self.assertNotIn("Bash", rules)
+        self.assertNotIn("Bash(*)", rules)
         self.assertNotIn("bypassPermissions", " ".join(argv))
         self.assertNotIn("--dangerously-skip-permissions", argv)
         self.assertEqual(argv[argv.index("-p") + 1], "Fix f")
@@ -304,12 +309,28 @@ class TestParallelTeam(Base):
         self.assertIn("--disallowedTools", solo)
         self.assertIn("Agent", solo[solo.index("--disallowedTools") + 1])
         self.assertNotIn("--append-system-prompt", team)
+        # The solo arm gets the same review step the JEV lead gets from its policy, done by itself.
+        solo_prompt = solo[solo.index("--append-system-prompt") + 1]
+        self.assertIn("review your own diff", solo_prompt)
+        self.assertIn("fix every real problem", solo_prompt)
         self.assertNotIn("--disallowedTools", team)
         self.assertTrue(self.read("stock", "t1__r0", "jev.json")["parallel_team"]["execution_format_met"])
         team_result = self.read("jev-on", "t1__r0", "jev.json")["parallel_team"]
         self.assertFalse(team_result["execution_format_met"])
         self.assertEqual(team_result["peak_parallel_builders"], 0)
         self.assertGreaterEqual(team_result["end_to_end_s"], 0)
+
+    def test_parallel_team_disables_codex_qa_for_jev_on_only(self):
+        def codex_flags():
+            self.go("--parallel-team", "--runs", "1", *self.cfg(("stock", "jev-on")))
+            return {("jev-on" if "--append-system-prompt" not in c["argv"] else "stock"): c["env"]["JEV_CODEX_DISABLED"]
+                    for c in self.calls() if "-p" in c["argv"]}
+        self.assertEqual(codex_flags(), {"jev-on": "1", "stock": None})
+        _, out, _ = self.go("--parallel-team", "--runs", "1", "--dry-run", *self.cfg(("stock", "jev-on")))
+        self.assertIn("JEV_CODEX_DISABLED", out.split("arm=jev-on")[1].split("env (extra names)")[1])
+        os.remove(os.path.join(self.fakedir, "calls.jsonl"))
+        self.go("--runs", "1", "--arms", "jev-on", *self.cfg(("jev-on",)))
+        self.assertIsNone([c for c in self.calls() if "-p" in c["argv"]][0]["env"]["JEV_CODEX_DISABLED"])
 
     def test_integration_metric_comes_from_the_verifier(self):
         with open(os.path.join(self.tasks, "t1", "hidden", "test_hidden.py"), "a") as f:
@@ -405,6 +426,15 @@ class TestErrors(Base):
         self.assertFalse(jev["errored"])
         self.assertEqual(res["verifier_result"]["rewards"]["reward"], 1)
 
+    def test_the_init_line_is_not_scanned(self):
+        # Real pilot: an MCP tool named show_usage_limits in the init tool list matched usage_limit.
+        init = json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5",
+                           "tools": ["Bash", "mcp__x__show_usage_limits", "mcp__y__authentication"]})
+        res, jev = self.run_case({"result": GOOD_RESULT, "session_id": "s", "write": SOLUTION,
+                                  "raw_before": [init]})
+        self.assertFalse(jev["errored"])
+        self.assertEqual(res["verifier_result"]["rewards"]["reward"], 1)
+
     def test_an_allowed_rate_limit_event_is_not_an_error(self):
         allowed = json.dumps({"type": "rate_limit_event", "rate_limit_info": {
             "status": "allowed", "rateLimitType": "five_hour", "overageDisabledReason": "out_of_credits"}})
@@ -436,6 +466,19 @@ class TestToolCounts(Base):
         self.assertEqual(jev["skill_calls"], 1)
         self.assertEqual(jev["skills"], ["superpowers:test-driven-development"])
         self.assertEqual(jev["codex_calls"], 1)
+
+
+class TestPermissionDenied(unittest.TestCase):
+    def test_denials_are_counted_total_and_async(self):
+        def ev(reason):
+            return json.dumps({"type": "system", "subtype": "permission_denied", "tool_name": "Bash",
+                               "decision_reason_type": reason})
+        text = "\n".join([ev("asyncAgent"), ev("other"), ev("asyncAgent"), ev(None),
+                          json.dumps({"type": "system", "subtype": "init"})])
+        out = trial.parse_stream(text)
+        self.assertEqual((out["permission_denied"], out["permission_denied_async"]), (4, 2))
+        out = trial.parse_stream("")
+        self.assertEqual((out["permission_denied"], out["permission_denied_async"]), (0, 0))
 
 
 class TestTelemetry(Base):
@@ -688,6 +731,12 @@ class QaRound1(Base):
             self.assertEqual(self.read("jev-on", "t1__r0", "result.json")["task_name"], "t1")
         self.go("--runs", "1", "--arms", "jev-on", "--resume", *cfg)
         self.assertEqual(len([c for c in self.calls() if "-p" in c["argv"]]), n)
+
+    def test_parallel_team_accepts_one_of_its_arms(self):
+        a = run.parse_args(["--tasks", "t", "--out", "o", "--model", "claude-sonnet-5-5", "--parallel-team", "--arms", "jev-on"])
+        self.assertEqual(a.arms, ["jev-on"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            run.parse_args(["--tasks", "t", "--out", "o", "--model", "claude-sonnet-5-5", "--parallel-team", "--arms", "jev-off"])
 
     def test_f3_claude_bin_with_a_separator_is_made_absolute_once_a_bare_name_is_not(self):
         cwd = os.getcwd()
@@ -1846,6 +1895,21 @@ class TestMetadataBounds(Base):
             self.assertEqual(trial.bounded_json([1]), (None, False))
         with mock.patch.object(trial, "_json_text", side_effect=OverflowError("x")):
             self.assertEqual(trial.bounded_json([1]), (None, False))
+
+    def test_context_per_turn_for_lead_and_subagents(self):
+        def msg(mid, tokens, parent=None):
+            return json.dumps({"type": "assistant", "parent_tool_use_id": parent, "message": {
+                "id": mid, "content": [], "usage": {"input_tokens": tokens[0],
+                "cache_read_input_tokens": tokens[1], "cache_creation_input_tokens": tokens[2]}}})
+        lines = [msg("a", (10, 100, 0)), msg("a", (10, 100, 0)),  # one turn split over two lines
+                 msg("b", (5, 200, 50)), msg("s1", (1, 30, 0), "t1"), msg("s2", (1, 60, 0), "t1"),
+                 msg("s3", (1, 40, 0), "t2"), "not json"]
+        ctx = trial.parse_stream("\n".join(lines) + "\n")["context"]
+        self.assertEqual(ctx, {"lead_turns": 2, "lead_start": 110, "lead_peak": 255, "lead_total": 365,
+                               "subagent_peaks": [41, 61]})
+        self.assertEqual(trial.parse_stream("")["context"],
+                         {"lead_turns": 0, "lead_start": None, "lead_peak": None, "lead_total": 0,
+                          "subagent_peaks": []})
 
     def test_error_scanning_never_recurses_on_deep_values(self):
         deep = "rate limit"

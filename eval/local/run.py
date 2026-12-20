@@ -101,8 +101,8 @@ def parse_args(argv):
             p.error("unknown arm %r (known: %s)" % (arm, ", ".join(trial.ARM_ENV)))
     if len(set(a.arms)) != len(a.arms) or not a.arms:
         p.error("--arms must be a non-empty list without duplicates")
-    if a.parallel_team and set(a.arms) != set(trial.PARALLEL_ARMS):
-        p.error("--parallel-team requires arms stock,jev-on")
+    if a.parallel_team and not set(a.arms) <= set(trial.PARALLEL_ARMS):
+        p.error("--parallel-team takes only the arms stock and jev-on")
     if a.runs < 1:
         p.error("--runs must be >= 1")
     cfg = {}
@@ -529,7 +529,7 @@ def run_trial(args, task, step, version):
     check_trial_parent(args, arm)
     remove_path(tdir)
     config_dir = args.config_dirs.get(arm)
-    env = trial.build_env(os.environ, arm, config_dir)
+    env = trial.build_env(os.environ, arm, config_dir, args.parallel_team)
     argv = build_arm_argv(args, task["prompt"], arm)
     started = trial.now_iso()
     clock_start = time.monotonic()
@@ -597,7 +597,9 @@ def run_trial(args, task, step, version):
             "init": parsed["init"],
             "agent_calls": parsed["agent_calls"], "agent_types": parsed["agent_types"],
             "skill_calls": parsed["skill_calls"], "skills": parsed["skills"], "codex_calls": parsed["codex_calls"],
-            "session_id": parsed["session_id"],
+            "permission_denied": parsed["permission_denied"],
+            "permission_denied_async": parsed["permission_denied_async"],
+            "session_id": parsed["session_id"], "context": parsed["context"],
             "removed_links": removed_links, "cleanup_error": None,
         }
         if args.parallel_team:
@@ -717,7 +719,7 @@ def main(argv=None):
             argv_ = build_arm_argv(args, t["prompt"], step["arm"])
             print("#%d arm=%s task=%s run=%d" % (step["index"], step["arm"], step["task"], step["run"]))
             print("  argv: %s" % shlex.join(argv_))
-            print("  env (extra names): %s" % ", ".join(trial.arm_env_names(step["arm"], cfg)))
+            print("  env (extra names): %s" % ", ".join(trial.arm_env_names(step["arm"], cfg, args.parallel_team)))
         return 0
 
     check_arm_aliases(args)

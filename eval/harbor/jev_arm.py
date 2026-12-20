@@ -27,7 +27,7 @@ REMOTE_CONFIG_DIR = "/opt/jev-claude-config"
 ARMS = ("jev-on", "jev-off")
 
 # Names from jev-harness-router/.env.example. install.sh calls INFERENCE_API_KEY required (the
-# hooks run with JEV_PROVIDER=inference); TYPESAFE_DEFAULT_MODEL is an optional pin. The other
+# hooks run with JEV_PROVIDER=none, the classifier off, which needs no key; install.sh still checks it); TYPESAFE_DEFAULT_MODEL is an optional pin. The other
 # two names in that file (TYPESAFE_API_KEY, ANTHROPIC_API_KEY) are for other entry points.
 REQUIRED_ENV = ("INFERENCE_API_KEY",)
 OPTIONAL_ENV = ("TYPESAFE_DEFAULT_MODEL",)
@@ -38,6 +38,9 @@ HOOK_SCRIPTS = (
     ("PreToolUse", "Agent|Task", "claude-fork.ts"),
     ("PostToolUse", "Agent|Task", "claude-result.ts"),
     ("PostToolUseFailure", "Agent|Task", "claude-result.ts"),
+    ("PostToolUse", "SubagentHandback", "claude-handoff.ts"),
+    ("SubagentStop", None, "claude-handoff.ts"),
+    ("SubagentStart", "jev-.*", "claude-handoff.ts"),
     ("PostToolUse", "Skill", "claude-result.ts"),
 )
 HOOK_TIMEOUT_SECONDS = 12
@@ -51,7 +54,7 @@ def hook_command(router_dir: str, script: str) -> str:
     """The command install.sh writes for one hook, with `router_dir` as the install root."""
     return (
         'if [ "${JEV_DISABLED:-0}" = "1" ]; then exit 0; fi; '
-        "cd %s && JEV_PROVIDER=inference MOCK=0 exec ./node_modules/.bin/tsx bin/%s"
+        "cd %s && JEV_PROVIDER=none MOCK=0 exec ./node_modules/.bin/tsx bin/%s"
         % (shlex.quote(router_dir), script)
     )
 
@@ -100,7 +103,7 @@ CONTROL_NAMES = ("JEV_DISABLED", "JEV_CODEX_DISABLED")
 #     highest precedence, so an --ae value would send Claude Code (and the hooks, which read it in
 #     src/claude-plugins.ts) to a directory without them.
 # Checked and not listed: JEV_PROVIDER and MOCK are assigned inline in the hook command
-# (`JEV_PROVIDER=inference MOCK=0 exec ...`), which overrides any environment value. PATH also
+# (`JEV_PROVIDER=none MOCK=0 exec ...`), which overrides any environment value. PATH also
 # decides which `node` runs the hooks, but extra_env applies to setup as well, so the setup's node
 # re-check sees the same PATH; rejecting it would also block legitimate use.
 WRAPPER_OWNED_ENV = ("CLAUDE_CONFIG_DIR",)
@@ -252,6 +255,28 @@ _NODE_RECHECK = (
     'if ! [ "${major:-0}" -ge 22 ] 2>/dev/null; then '
     'echo "node on PATH ($(command -v node || echo none)) is not >= 22 after the Node install step" >&2; exit 1; fi'
 )
+
+
+def apt_mirror_command(mirror: Optional[str], apt_dir: str = "/etc/apt",
+                       check: str = "apt-get update -qq --error-on=any") -> Optional[str]:
+    """Shell command that points Debian apt sources at `mirror`, or None when no mirror is given.
+
+    Claude Code setup apt-installs Node (hundreds of packages) in images that lack it; with several
+    trials at once, fetches from deb.debian.org (Fastly) fail with "Unable to connect" (2026-12-20).
+    Rewrites only the main archive (deb.debian.org/debian) in sources.list and deb822 .sources files:
+    mirror.kakao.com served a bad debian-security InRelease on 2026-12-20, and security holds few of
+    the packages. Then runs `check`; if it fails, the original sources come back.
+    """
+    if not mirror:
+        return None
+    d = shlex.quote(apt_dir.rstrip("/"))
+    files = "%s/sources.list %s/sources.list.d/*.sources %s/sources.list.d/*.list" % (d, d, d)
+    expr = "s#https\\?://deb\\.debian\\.org/debian\\($\\|[ /]\\)#%s/debian\\1#g" % mirror.rstrip("/")
+    return (
+        'for f in %s; do [ -f "$f" ] && cp "$f" "$f.jev-orig" && sed -i %s "$f"; done; '
+        'if ! %s; then for f in %s; do [ -f "$f.jev-orig" ] && cp "$f.jev-orig" "$f"; done; fi; true'
+        % (files, shlex.quote(expr), check, files)
+    )
 
 
 def setup_commands(router_dir: str, package_json: Optional[str] = None) -> List[str]:
