@@ -94,7 +94,7 @@ export function taskMeans(trials: Trial[]): Map<string, number> {
 }
 
 /** 95% percentile interval of the mean of `xs`, resampling entries with replacement. */
-function bootstrapMean(xs: number[], resamples: number, seed: number): Interval {
+export function bootstrapMean(xs: number[], resamples: number, seed: number): Interval {
   const value = avg(xs);
   if (xs.length === 0) return { value, low: NaN, high: NaN };
   const rand = mulberry32(seed);

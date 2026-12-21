@@ -1,0 +1,20 @@
+{
+  "prompt_file": "prompt.md",
+  "test_cmd": [
+    "env",
+    "-u",
+    "PYTHONPATH",
+    "TZ=UTC",
+    "python3",
+    "-m",
+    "pytest",
+    "-q",
+    "--continue-on-collection-errors",
+    "-p",
+    "no:cacheprovider",
+    "-W",
+    "ignore:datetime.datetime.utcnow:DeprecationWarning",
+    "tests"
+  ],
+  "test_timeout_s": 180
+}

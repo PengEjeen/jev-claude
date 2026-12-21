@@ -1,3 +1,4 @@
+import { newerUserMessage, readTurn } from "./claude-turn.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { linesBackwards } from "./lines-backwards.ts";
@@ -216,6 +217,10 @@ export function claudeForkIntent(task: string, cwd: string, latestUser?: string)
 const TRANSCRIPT_SCAN_BYTES = 64 * 1024 * 1024;
 
 export function latestClaudeUserMessage(path: string | undefined, sessionId: string): string | undefined {
+  // The prompt hook's turn names the message; only a typed row written after it can supersede it.
+  const turn = readTurn(sessionId);
+  const newer = turn && path?.endsWith(".jsonl") ? newerUserMessage(path, turn, sessionId) : undefined;
+  if (turn && newer !== null) return newer ?? turn.userMessage;
   if (!path?.endsWith(".jsonl")) return;
   try {
     for (const line of linesBackwards(path, TRANSCRIPT_SCAN_BYTES)) {

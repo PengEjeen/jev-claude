@@ -1,0 +1,10 @@
+{
+  "prompt": "Three things are wrong in this planning tool, all around calendar weeks (weeks run Monday to Sunday, as the README says). (1) Weekly hour totals count hours that were logged on a Sunday in the following week, and each week is keyed by the wrong day. (2) On a Sunday, the list of tasks due this week shows next week's tasks instead of the week that is just ending. (3) The number of calendar weeks from a Sunday to the Monday right after it comes out as 0 instead of 1. Find the cause and fix it with a small change; do not change the documented behaviour in the README. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

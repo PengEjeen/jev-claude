@@ -1,0 +1,10 @@
+{
+  "prompt": "The event bus in this project only supports exact event names. Extend Dispatcher.subscribe(pattern, handler, priority=0) and the registry behind it. (1) Patterns: besides an exact name, a pattern may be 'prefix.*', which matches every event name that starts with 'prefix.' followed by at least one more character (so 'user.*' matches 'user.created' and 'user.profile.updated' but not 'user', 'user.' or 'users.created'), or the single pattern '*', which matches every name. Any other use of '*' (such as 'a*b', '*.x', 'a.*.b', 'user.**') and the empty pattern raise ValueError when subscribing. Registry.handlers_for(name) must honour patterns too. (2) Priority: handlers run highest priority first; equal priorities run in subscription order; this ordering applies across exact and wildcard subscriptions together. A handler subscribed twice runs twice. (3) subscribe now returns a token: a non-None hashable value that is different for every subscription ever made (across all dispatchers). It can be called with the keywords subscribe(pattern=..., handler=..., priority=...) as well as positionally; the old keyword name= keeps working as an alias for pattern=, and passing both pattern and name raises TypeError. Dispatcher.unsubscribe(token) removes that one subscription and returns True, or False if the token is unknown, already removed, or was issued by a different Dispatcher (a token only works on the dispatcher that issued it). publish still returns the number of handlers it ran, and the set of handlers to run is fixed when publish starts (a handler that unsubscribes or subscribes during the publish does not change that publish). The existing behaviour and the existing Registry.add / remove / handlers_for usage must keep working. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

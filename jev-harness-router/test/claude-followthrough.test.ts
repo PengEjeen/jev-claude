@@ -86,6 +86,17 @@ function events(): Record<string, unknown>[] {
   return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 }
 
+describe("the prompt hook with a router answer", () => {
+  it("gives the same strategy paragraph without self-routing, and logs the injected size", () => {
+    const { output } = prompt("Implement a retry in the HTTP client");
+    expect(output.additionalContext).toContain("Probe first");
+    expect(output.additionalContext).toContain("Parallel: 2+ independent pieces");
+    expect(output.additionalContext).not.toContain("SELF-ROUTING");
+    const row = events().filter(event => event.event === "route_context").at(-1);
+    expect(row?.injectedChars).toBe(output.additionalContext.length);
+  }, 15_000);
+});
+
 describe("the prompt hook leaves harness messages alone", () => {
   it.each([
     "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>",

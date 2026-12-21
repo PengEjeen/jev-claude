@@ -53,8 +53,8 @@ function hookContext(prompt: string, cwd = temp, env: Record<string, string> = {
 describe("prompt hook QA gate", () => {
   it("with the classifier off, tells the lead to route itself", () => {
     const context = hookContext("Implement a retry in the HTTP client", temp, { JEV_PROVIDER: "none" });
-    expect(context).toContain("The JEV classifier is off");
-    expect(context).toContain("SELF-ROUTING: you are the orchestrator");
+    expect(context).toContain("Classifier off");
+    expect(context).toContain("SELF-ROUTING by task");
     expect(context).not.toContain("fell back");
     expect(context).not.toContain("unavailable on every configured provider");
     expect(context).not.toContain("did not complete selection");
@@ -84,26 +84,28 @@ describe("prompt hook QA gate", () => {
 
   it("points a writable turn at the reviewer and the researcher", () => {
     const context = hookContext("로그인 기능 추가해줘");
-    expect(context).toContain("Use jev-reviewer to review the change before the QA gate");
-    expect(context).toContain("Agent jev-researcher");
+    expect(context).toContain("jev-reviewer when risk is high");
+    expect(context).toContain("(before the QA gate)");
+    expect(context).toContain("research before planning jev-researcher");
     expect(context).toContain("QA GATE");
   });
 
   it("lists the researcher and the reviewer when the router is unavailable", () => {
     const context = hookContext("로그인 기능 추가해줘");
-    expect(context).toContain("External research (libraries, APIs, products, prior art, anything not in this repo): Agent jev-researcher");
-    expect(context).toContain("Review of a finished change: Agent jev-reviewer.");
+    expect(context).toContain("research before planning jev-researcher");
+    expect(context).toContain("review jev-reviewer");
   });
 
   it("asks for a report on the change when QA is disabled by the environment", () => {
     const context = hookContext("로그인 기능 추가해줘", temp, { JEV_CODEX_DISABLED: "1" });
-    expect(context).toContain("before you report it done");
+    expect(context).toContain("jev-reviewer when risk is high");
+    expect(context).not.toContain("(before the QA gate)");
     expect(context).not.toContain("QA GATE");
   });
 
   it("keeps the reviewer line without naming a QA gate when QA is turned off", () => {
     const context = hookContext("QA 꺼줘. 로그인 기능 추가해줘");
-    expect(context).toContain("Use jev-reviewer to review the change before you report it done");
+    expect(context).toContain("jev-reviewer when risk is high");
     expect(context).not.toContain("before the QA gate");
     expect(context).not.toContain("QA GATE");
   });
@@ -117,7 +119,7 @@ describe("prompt hook QA gate", () => {
   it("gives a Django review turn no extra reviewer line", () => {
     const dir = mkdtempSync(join(temp, "django-"));
     writeFileSync(join(dir, "manage.py"), "");
-    expect(hookContext("이 뷰 리뷰해줘", dir)).not.toContain("Use jev-reviewer to review the change");
+    expect(hookContext("이 뷰 리뷰해줘", dir)).not.toContain("jev-reviewer when risk is high");
   });
 });
 
@@ -160,21 +162,18 @@ done
 describe("prompt hook policy text", () => {
   it("tells the lead to split work and run several workers of one type", () => {
     const context = hookContext("Implement a retry in the HTTP client");
-    expect(context).toContain("Split the work before delegating");
-    expect(context).toContain("several of the same agent type at once");
-    expect(context).toContain("not how many to run");
-    expect(context).toContain("Shared files are written once, last");
-    expect(context).not.toContain("independent read-only workers");
-    expect(context).toContain("every ready, non-conflicting piece");
-    expect(context).toContain("Concurrent workers never edit the same file");
-    expect(context).toContain("A large task that splits must be delegated in parallel");
-    expect(context).not.toContain("subtasks to the JEV agents when useful");
+    expect(context).toContain("Probe first");
+    expect(context).toContain("Parallel: 2+ independent pieces");
+    expect(context).toContain("one jev-builder each");
+    expect(context).toContain("you write shared files (exports, indexes) last");
+    expect(context).toContain("Workers must not share files");
+    expect(context).not.toContain("must be delegated in parallel");
   });
 
   it("lets a read-only turn fan out several agents of one type", () => {
     const context = hookContext("캐시는 어떻게 동작해?");
     expect(context).toContain("read-only");
-    expect(context).toContain("several of the same agent type at once");
+    expect(context).toContain("one read-only agent per piece in one message");
   });
 
   it("keeps a question short: no QA gate, no self-routing", () => {

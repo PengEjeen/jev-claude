@@ -16,12 +16,12 @@ afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
 describe("packaged agent definitions", () => {
   it("jev-researcher is a read-only worker", () => {
-    expect([...agentTools(cwd, "jev-researcher")].sort()).toEqual(["Glob", "Grep", "Read", "Skill", "WebFetch", "WebSearch", "mcp__rea"]);
+    expect([...agentTools(cwd, "jev-researcher")].sort()).toEqual(["Glob", "Grep", "Read", "SendMessage", "Skill", "WebFetch", "WebSearch", "mcp__rea"]);
     expect(readOnlyAgent(cwd, ["jev-researcher"])).toBe("jev-researcher");
   });
 
   it("jev-reviewer can read the diff but cannot edit", () => {
-    expect([...agentTools(cwd, "jev-reviewer")].sort()).toEqual(["Bash", "Glob", "Grep", "Read", "Skill"]);
+    expect([...agentTools(cwd, "jev-reviewer")].sort()).toEqual(["Bash", "Glob", "Grep", "Read", "SendMessage", "Skill"]);
   });
 
   it("jev-reviewer names the Ponytail skill and its fallback", () => {
@@ -57,9 +57,56 @@ describe.each(["jev-explorer", "jev-architect", "jev-researcher", "jev-reviewer"
     if (!["jev-builder", "jev-reviewer"].includes(name)) lacks("Bash");
   });
 
+  it("can message main; the board text comes only from the roster", () => {
+    expect(tools).toContain("SendMessage");
+    expect(text).not.toContain("Session board:");
+    expect(text).not.toContain("QUESTION:");
+  });
+
   it("has the team block", () => {
     expect(text).toMatch(/^Team \(/m);
     expect(text).toContain("Needs:");
     expect(text).toContain("Handoff:");
+  });
+});
+
+describe("lean rules and unchanged tiers", () => {
+  const rules = readFileSync(new URL("../rules/superpowers.md", import.meta.url));
+  const text = rules.toString("utf8");
+  // Fixed ceiling: about 75% of the old 4904 bytes, leaving room for safety rules.
+  it("rules file stays under 3700 bytes", () => {
+    expect(rules.length).toBeLessThanOrEqual(3700);
+  });
+
+  it("keeps the QA, mapping and forbidden-changes review rules", () => {
+    expect(text).toContain("Codex QA only when the policy block shows 'QA GATE'");
+    expect(text).toContain("When a skill names general-purpose or another agent, use these jev-* agents instead");
+    expect(text).toMatch(/jev-architect if the user forbids changes.*diff/);
+  });
+
+  it("keeps the safety limits", () => {
+    expect(text).toMatch(/Never create a git worktree.*without asking/);
+    expect(text).toContain("Do not commit unless asked");
+    expect(text).toContain("Never run desktop automation");
+    expect(text).toContain("jev-* agents do not delegate further");
+  });
+
+  it("lists the strategies and a selective reviewer rule", () => {
+    for (const s of ["Direct:", "One worker:", "Parallel:", "Pipeline:"]) expect(text).toContain(s);
+    expect(text).toContain("starting heuristics");
+    expect(text).toContain("review skipped: <reason>");
+  });
+
+  const TIERS: Record<string, [string, string | null]> = {
+    "jev-architect": ["opus", null],
+    "jev-builder": ["sonnet", null],
+    "jev-explorer": ["claude-haiku-5-5", "medium"],
+    "jev-researcher": ["sonnet", "high"],
+    "jev-reviewer": ["opus", null],
+  };
+  it.each(Object.entries(TIERS))("%s keeps model and effort", (name, [model, effort]) => {
+    const def = readFileSync(new URL(`../.claude/agents/${name}.md`, import.meta.url), "utf8");
+    expect(def.match(/^model:[ \t]*(.*)$/m)?.[1]).toBe(model);
+    expect(def.match(/^effort:[ \t]*(.*)$/m)?.[1] ?? null).toBe(effort);
   });
 });

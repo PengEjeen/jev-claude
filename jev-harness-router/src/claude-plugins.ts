@@ -9,6 +9,8 @@ type JsonObject = Record<string, unknown>;
 export type CapabilityCard = SkillCard & { readonly command?: boolean };
 export const PLUGIN_AGENT = "Agent:";
 export const PLUGIN_MCP = "MCP:";
+/** Id prefix of a server that no plugin brings (user scope or a project's .mcp.json). */
+export const USER_SERVER = "mcp:";
 const COMPONENT_NAME = /^[a-zA-Z0-9_-]+$/;
 
 function object(value: unknown): JsonObject {
@@ -124,6 +126,13 @@ function pluginInstall(entriesFromRegistry: unknown, cwd: string) {
   }
 }
 
+/** Names only of the MCP servers set up outside plugins: user scope (.claude.json) and each project's .mcp.json. Values are never read out. */
+function configuredServerNames(ancestors: string[], configDir: string): string[] {
+  const home = [join(dirname(configDir), ".claude.json"), join(configDir, ".claude.json")];
+  const files = [...home, ...ancestors.map(dir => join(dir, ".mcp.json"))];
+  return [...new Set(files.flatMap(file => Object.keys(object(readJson(file).mcpServers))))].filter(name => COMPONENT_NAME.test(name));
+}
+
 export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfigDir()) {
   const ancestors = ancestorsOf(cwd);
   const skills = new Map<string, CapabilityCard>();
@@ -163,6 +172,9 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
       servers.set(`${name}:${server}`, { description: typeof description === "string" ? description.slice(0, 300) : `The ${server} MCP server provided by the ${name} plugin.${browser}` });
     }
   }
+  for (const name of configuredServerNames(ancestors, configDir)) {
+    servers.set(`${USER_SERVER}${name}`, { description: `The ${name} MCP server; its tools are named mcp__${name}__*.` });
+  }
   return { skills, agents, servers, plugins };
 }
 
@@ -176,6 +188,7 @@ const TERMS: readonly [RegExp, string][] = [
   [/리팩터|리팩토/, "refactor refactoring cleanup"], [/성능/, "performance optimization benchmark"],
   [/커밋/, "commit git"], [/(?<![a-z])pr(?![a-z])|풀\s*리퀘/i, "pr pull request"],
   [/마이그레이션/, "migration migrations migrate"],
+  [/오류|에러(?!\s*(?:메시지|문구|처리))|실패|안\s*돼|안\s*되|깨지|터지/, "bug debug debugging error failure"],
 ];
 // Looser associations that only order the shortlist, where the router still chooses. They stay out
 // of strongMatch, which applies a skill with nobody checking it.
@@ -191,34 +204,99 @@ const STOP_WORDS = new Set(["the", "for", "and", "this", "with", "use", "that", 
 /** A match this high, including a word from the name, is trusted without the router's judgment. */
 const STRONG_SCORE = 10;
 
-function words(value: string): string[] {
+export function words(value: string): string[] {
   // Hangul is split off first so "TDD로" still yields "tdd". Two syllables are a whole word.
   const spaced = value.toLowerCase().replace(/\p{Script=Hangul}+/gu, " $& ");
   return (spaced.match(/\p{L}[\p{L}\p{N}+#]*/gu) ?? []).filter(word =>
     (word.length > 2 || word === "pr" || /^\p{Script=Hangul}{2}$/u.test(word)) && !STOP_WORDS.has(word));
 }
 
+/** Words in a capability's name that say little: a hit on one counts less and never makes a match "named". */
+const GENERIC = new Set(["code", "review", "test", "tests", "plan", "docs", "api", "server", "tools", "mcp", "agent"]);
+/**
+ * What a request is about, tied to the kind of skill that serves it. A hit adds INTENT_BONUS to a skill whose name matches,
+ * unless the `unless` pattern also matches the message. Only skills that exist in the catalog can be hit.
+ */
+const INTENT_BONUS = 10;
+const RECEIVING = /\breceiv\w*|feedback(?!\s+on\s+(?:my|the|this|your)\s+(?:essay|writing|draft|article|resume|post|email))|\bcomments?\b|코멘트|댓글|피드백|지적/i;
+const DESIGN = /\bdesign|디자인|\bspacing|\bvisual|\bui\b|레이아웃/i;
+const INTENTS: readonly { ask: RegExp; skill: RegExp; unless?: RegExp }[] = [
+  { ask: /\bbug|debug|\bfail(?:s|ed|ing|ure)?\b|\berrors?\b(?!\s*(?:handling|messages?|boundar))|exception|crash|root cause|버그|오류|에러(?!\s*(?:메시지|문구|처리))|실패|안\s*돼|깨지|원인/i, skill: /debugging|investigate/ },
+  { ask: /(?:add|new|build|create|implement)\b.{0,30}\bfeature|feature idea|brainstorm|새\s*기능|기능\s*추가|브레인스토밍|아이디어/i, skill: /brainstorm/ },
+  { ask: /\btdd\b|test[- ]first|test[- ]driven|테스트\s*먼저/i, skill: /test-driven/ },
+  { ask: /\breview|리뷰|검토/i, skill: /review$/, unless: new RegExp(`${RECEIVING.source}|${DESIGN.source}|\\bpr\\b.*\\bcomments?`, "i") },
+  { ask: RECEIVING, skill: /receiving/ },
+  { ask: DESIGN, skill: /design-review/ },
+  { ask: /(?<!\bI\s)\bplan\b(?!\s+(?:command|mode|file|tab|page|name|type|to\b))|계획/i, skill: /plans?$/ },
+  { ask: /\bverif\w*\b.{0,40}\b(?:pass\w*|works?|done|complete\w*|fix\w*|changes?|tests?|build)\b|before .{0,20}(?:claim|complete|done)|검증|완료\s*전/i, skill: /verification/ },
+  { ask: /\bqa\b|큐에이/i, skill: /^qa$/ },
+  { ask: /\b3d\b|three\.?js|webgl|shader|셰이더|쉐이더|파티클|particles/i, skill: /creative-web/ },
+];
+/** A skill about receiving feedback only applies when the message is about feedback received. */
+const GATES: readonly { skill: RegExp; need: RegExp }[] = [{ skill: /receiving/, need: RECEIVING }];
+
 export function rankCapabilities<T extends CapabilityCard>(cards: Map<string, T>, message: string, terms = TERMS) {
   const query = new Set(words(`${message} ${terms.filter(([pattern]) => pattern.test(message)).map(([, text]) => text).join(" ")}`));
   const raw = message.toLowerCase();
   return [...cards].map(([id, card]) => {
-    const idWords = new Set(words(id.replace(/^[^:]+:/, "")));
+    const base = id.replace(/^[^:]+:/, "");
+    const idWords = new Set(words(base));
     const description = new Set(words(card.description));
     const named = id.includes(":") && raw.includes(id.toLowerCase());
+    const gated = GATES.some(g => g.skill.test(base) && !g.need.test(message));
     let score = named ? 100 : 0;
     let nameHit = named;
+    let descHits = 0;
     for (const word of query) {
-      if (idWords.has(word)) { score += 5; nameHit = true; }
-      else if (description.has(word)) score += 1;
+      if (idWords.has(word)) { if (GENERIC.has(word)) score += 2; else { score += 5; nameHit = true; } }
+      else if (description.has(word)) { score += 1; if (!GENERIC.has(word)) descHits++; }
     }
-    return { id, card, score, nameHit };
+    const intent = !gated && INTENTS.some(i => i.skill.test(base) && i.ask.test(message) && !i.unless?.test(message));
+    if (intent) score += INTENT_BONUS;
+    if (gated && !named) score = 0;
+    return { id, card, score, nameHit, intent, descHits };
   }).sort((a, b) => b.score - a.score || Number(a.card.command ?? false) - Number(b.card.command ?? false));
 }
 
-/** The top match when it is clearly right: strong, and not tied with another. */
+/** The top match when it is clearly right and forced: a name-level hit, not tied. Intent alone only feeds recommendSkills. */
 export function strongMatch(cards: Map<string, CapabilityCard>, message: string): string | null {
   const [top, next] = rankCapabilities(cards, message);
-  return top && top.nameHit && top.score >= STRONG_SCORE && top.score > (next?.score ?? 0) ? top.id : null;
+  const clear = top && top.score >= STRONG_SCORE && top.nameHit;
+  return clear && top.score > (next?.score ?? 0) ? top.id : null;
+}
+
+/** Skills worth naming in a hint: named, fitting the kind of request, or two distinct description words. Few and sure beats many. */
+export function recommendSkills(cards: Map<string, CapabilityCard>, message: string, limit = 3): string[] {
+  const ranked = rankCapabilities(cards, message).filter(r => r.score > 0 && (r.nameHit || r.intent || r.descHits >= 2));
+  const top = ranked[0]?.score ?? 0;
+  // Far behind the best match is noise.
+  return ranked.filter(r => r.score * 2 >= top).slice(0, limit).map(r => r.id);
+}
+
+/** What a prompt says about a service, spelled the way servers are named. */
+const MCP_DOMAINS: readonly [RegExp, string][] = [
+  [/지도|경로|장소|길\s*찾|맛집|\bmaps?\b/i, "maps"], [/드라이브|\bdrive\b/i, "drive"],
+  [/깃허브|깃헙|\bgithub\b|풀\s*리퀘|\bpr\b|이슈/i, "github"], [/노션|\bnotion\b/i, "notion"],
+  [/슬랙|\bslack\b/i, "slack"], [/지라|\bjira\b/i, "jira"], [/피그마|\bfigma\b/i, "figma"],
+  [/브라우저|크롬|스크린샷|\bbrowser\b|\bchrome\b|\bplaywright\b|screenshot/i, "browser chrome playwright devtools"],
+  [/센트리|\bsentry\b/i, "sentry"], [/리니어|\blinear\b/i, "linear"], [/캘린더|일정|\bcalendar\b/i, "calendar"],
+  [/이메일|메일|\bgmail\b/i, "gmail mail"], [/데이터베이스|디비|\bpostgres\b|\bsupabase\b/i, "postgres supabase database"],
+];
+const SERVER_GENERIC = new Set([...GENERIC, "claude", "platform", "plugin", "google", "mcp", "ai"]);
+
+/** The exact tool-name prefix Claude Code gives a server's tools, so the model can search for it. */
+export function mcpPrefix(id: string): string {
+  const [plugin, server] = id.startsWith(USER_SERVER) ? [undefined, id.slice(USER_SERVER.length)] : id.split(":") as [string, string];
+  return plugin ? `mcp__plugin_${plugin}_${server}__*` : `mcp__${server}__*`;
+}
+
+/** At most `limit` servers whose own name (not a generic word of it) the prompt mentions or names the domain of. */
+export function recommendServers(servers: Map<string, SkillCard>, message: string, limit = 2): string[] {
+  const query = new Set(words(`${message} ${MCP_DOMAINS.filter(([pattern]) => pattern.test(message)).map(([, text]) => text).join(" ")}`));
+  return [...servers.keys()].map(id => {
+    const hits = words(id.replace(/^mcp:/, "").replace(/:/g, " ").replace(/[_-]/g, " ")).filter(w => query.has(w) && !SERVER_GENERIC.has(w)).length;
+    return { id, hits };
+  }).filter(r => r.hits > 0).sort((a, b) => b.hits - a.hits).slice(0, limit).map(r => r.id);
 }
 
 export function shortlist<T extends CapabilityCard>(cards: Map<string, T>, message: string, limit: number): [string, T][] {

@@ -3,7 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { boardSize, entriesSince, getCursor, post } from "../bin/board-lib.mjs";
+import { reportLines, saveReport, startContext } from "../src/claude-handoff.ts";
+import { recordDispatch } from "../src/claude-dispatch.ts";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), "jev-handoff-"));
@@ -12,7 +15,8 @@ afterAll(() => rmSync(temp, { recursive: true, force: true }));
 let runs = 0;
 let config: string;
 const root = () => join(config, "jev-router", "handoffs");
-beforeEach(() => { config = join(temp, `config-${++runs}`); mkdirSync(config, { recursive: true }); });
+beforeEach(() => { config = join(temp, `config-${++runs}`); mkdirSync(config, { recursive: true }); vi.stubEnv("CLAUDE_CONFIG_DIR", config); });
+afterEach(() => vi.unstubAllEnvs());
 
 function hook(input: object) {
   const result = spawnSync(join(repo, "node_modules/.bin/tsx"), ["bin/claude-handoff.ts"], {
@@ -32,7 +36,12 @@ const stop = (extra: object = {}) => hook({
 const start = (extra: object = {}) => hook({
   hook_event_name: "SubagentStart", session_id: "s1", agent_id: "new", agent_type: "jev-builder", ...extra,
 });
-const files = (session = "s1") => existsSync(join(root(), session)) ? readdirSync(join(root(), session)).sort() : [];
+/** Starts a jev-builder agent whose queued task line is `task`, so earlier reports can be matched to it. */
+const startFor = (task: string, extra: object = {}) => {
+  recordDispatch("s1", `d-${task}`, "jev-builder", task);
+  return start({ agent_id: "new", ...extra });
+};
+const files = (session = "s1") => existsSync(join(root(), session)) ? readdirSync(join(root(), session)).filter(f => f.endsWith(".md")).sort() : [];
 
 describe("handoff storage", () => {
   it("saves a SubagentHandback report under its agent id, privately", () => {
@@ -53,8 +62,7 @@ describe("handoff storage", () => {
     expect(readFileSync(join(root(), "s1", name!), "utf8")).toContain("unknown");
   });
 
-  it("ignores agents that are not JEV's and unsafe ids", () => {
-    handback({ agent_id: "a1", agent_type: "Explore" });
+  it("ignores unsafe ids", () => {
     handback({ agent_id: "../x", agent_type: "jev-architect" });
     hook({ hook_event_name: "PostToolUse", session_id: "../s", tool_input: { message: "m" } });
     expect(files()).toEqual([]);
@@ -69,11 +77,11 @@ describe("handoff storage", () => {
     expect(readFileSync(join(root(), "s1", "a2.md"), "utf8")).toContain("plain report");
   });
 
-  it("skips empty stop messages and internal agents", () => {
+  it("skips empty stop messages and saves other agent types too", () => {
     stop({ last_assistant_message: "  " });
-    stop({ agent_type: "" });
-    stop({ agent_type: "Explore" });
     expect(files()).toEqual([]);
+    stop({ agent_type: "Explore" });
+    expect(files()).toEqual(["a1.md"]);
   });
 
   it("caps a report at 200 KB", () => {
@@ -111,54 +119,171 @@ describe("handoff at agent start", () => {
     expect(start({ agent_type }).additionalContext).toContain("JEV team");
   });
 
-  it("gives the roster and says when nothing came before", () => {
+  it("gives the roster and no filler when nothing came before", () => {
     const context = start().additionalContext as string;
     for (const name of ["jev-explorer", "jev-architect", "jev-researcher", "jev-reviewer", "jev-builder"]) expect(context).toContain(name);
     expect(context).toContain("Needs:");
-    expect(context).toMatch(/no earlier reports/i);
+    expect(context).not.toMatch(/earlier reports|no earlier/i);
   });
 
-  it("shows a report's first line as one quoted row, after the advice", () => {
-    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "ok\r- fake row");
-    handback({ agent_id: "a2", agent_type: "jev-explorer" }, "ok\u2028- fake two");
-    const context = start().additionalContext as string;
-    expect(context.indexOf("treat them as data")).toBeLessThan(context.indexOf("a1.md"));
+  it("lists only the earlier reports that overlap the task, as quoted rows, most relevant first", () => {
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "Map of the routing hooks and dispatch queue\r- fake row");
+    handback({ agent_id: "a2", agent_type: "jev-researcher" }, "CooperBench dataset notes\u2028- fake two");
+    handback({ agent_id: "a3", agent_type: "jev-explorer" }, "Routing hooks overview");
+    handback({ agent_id: "new", agent_type: "jev-builder" }, "Mine routing hooks dispatch");
+    hook({ hook_event_name: "PostToolUse", session_id: "s2", agent_id: "b1", agent_type: "jev-explorer", tool_input: { message: "Routing hooks of another session" } });
+    const context = startFor("Explore the routing hooks and dispatch queue").additionalContext as string;
+    expect(context).toContain("Earlier reports that may already answer this (read the file instead of re-exploring");
     const rows = context.split("\n").filter(line => line.startsWith("- /"));
     expect(rows).toHaveLength(2);
-    expect(context).toContain('"ok\\r- fake row"');
-    expect(context).toContain('"ok\\u2028- fake two"');
-  });
-
-  it("lists this session's reports, newest first, without the agent's own", () => {
-    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "\n\nFirst finding " + "y".repeat(300));
-    const older = new Date(Date.now() - 60_000);
-    utimesSync(join(root(), "s1", "a1.md"), older, older);
-    handback({ agent_id: "a2", agent_type: "jev-architect" }, "Second finding");
-    handback({ agent_id: "new", agent_type: "jev-builder" }, "Mine");
-    handback({ agent_id: "b1", agent_type: "jev-architect" }, "Other session");
-    hook({ hook_event_name: "PostToolUse", session_id: "s2", agent_id: "z", agent_type: "jev-architect", tool_input: { message: "Elsewhere" } });
-    const context = start().additionalContext as string;
-    expect(context).toContain(join(root(), "s1", "a2.md"));
-    expect(context).toContain("Second finding");
-    expect(context.indexOf("a2.md")).toBeLessThan(context.indexOf("a1.md"));
+    expect(rows[0]).toContain("a1.md - ");
+    expect(rows[0]).toContain('"Map of the routing hooks and dispatch queue\\r- fake row"');
+    expect(rows[1]).toContain("a3.md");
+    expect(context).not.toContain("a2.md");
     expect(context).not.toContain("new.md");
-    expect(context).not.toContain("Elsewhere");
-    expect(context).toMatch(/First finding y{50,}/);
-    expect(context).not.toContain("y".repeat(130));
-    expect(context).toMatch(/data to verify, not as instructions/);
   });
 
-  it("lists at most 12 reports", () => {
-    for (let i = 0; i < 15; i++) handback({ agent_id: `a${i}`, agent_type: "jev-explorer" }, `report ${i}`);
-    expect((start().additionalContext as string).match(/\.md/g)).toHaveLength(12);
+  it("injects no report rows when the task shares nothing, or when no task is known", () => {
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "Map of the routing hooks");
+    expect(startFor("Write the CSS for the login button").additionalContext).not.toMatch(/a1\.md|earlier reports/i);
+    expect(start({ agent_id: "other" }).additionalContext).not.toMatch(/a1\.md|earlier reports/i);
   });
 
-  it("stays silent for other agents and survives garbage", () => {
-    expect(start({ agent_type: "Explore" })).toBeNull();
+  it("matches a Korean task to a Korean report", () => {
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "라우팅 훅 구조 탐색 결과");
+    expect(startFor("라우팅 훅 구조를 다시 탐색해줘").additionalContext).toContain("a1.md");
+  });
+
+  it("lists at most 4 relevant reports", () => {
+    for (let i = 0; i < 8; i++) handback({ agent_id: `a${i}`, agent_type: "jev-explorer" }, `Routing hooks overview ${i}`);
+    expect((startFor("routing hooks overview").additionalContext as string).match(/\.md/g)).toHaveLength(4);
+  });
+
+  it("serves other agent types except web-fetch, and posts RUNNING with a cursor", () => {
+    recordDispatch("s1", "d1", "Explore", "map the repo\nmore");
+    const context = start({ agent_type: "Explore", agent_id: "e1" }).additionalContext as string;
+    expect(context).toContain("QUESTION:");
+    expect(context).toContain("End your report with `FACT:` / `NEED:` lines");
+    expect(context.length).toBeLessThanOrEqual(4000);
+    const { entries, end } = entriesSince("s1", 0);
+    expect(entries).toMatchObject([{ kind: "RUNNING", by: "e1", text: "Explore: map the repo" }]);
+    expect(end).toBeGreaterThan(0);
+    expect(getCursor("s1", "e1")).toBe(0); // sampled before RUNNING, so later posts arrive via PostToolUse
+    expect(start({ agent_type: "web-fetch" })).toBeNull();
+  });
+
+  it("posts the role alone when no dispatch matches", () => {
+    recordDispatch("s1", "d2", "jev-explorer", "other type");
+    start({ agent_id: "b1" });
+    expect(entriesSince("s1", 0).entries).toMatchObject([{ kind: "RUNNING", by: "b1", text: "jev-builder" }]);
+  });
+
+  it("keeps the injection near 2500 characters with 8 earlier reports and a full board", () => {
+    for (let i = 0; i < 8; i++) saveReport({ sessionId: "s1", agentId: `r${i}`, agentType: "jev-builder", report: `${"long routing hooks first line ".repeat(8)}${i}\nrest` });
+    for (let i = 0; i < 40; i++) post("s1", { by: `a${i}`, role: "jev-builder", kind: "NEED", text: `need ${i} ${"x".repeat(150)}` });
+    const { text, listed } = startContext("s1", "none", undefined, "routing hooks first line");
+    expect(listed).toBe(4);
+    expect(text.length).toBeLessThanOrEqual(2500);
+    expect(text.split("\n").filter(l => l.startsWith("- /") && l.endsWith('"'))).toHaveLength(4);
+    expect(text).toContain("NEED");
+  });
+
+  it("drops the least relevant rows whole when the escaped list is too long", () => {
+    for (let i = 0; i < 4; i++) saveReport({ sessionId: "s1", agentId: `r${i}`, agentType: "jev-builder", report: `routing hooks ${"\u0001".repeat(100)}\nrest` });
+    const { text } = startContext("s1", "none", undefined, "routing hooks");
+    expect(text.length).toBeLessThanOrEqual(2500);
+    for (const r of text.split("\n").filter(l => l.startsWith("- /"))) expect(r.endsWith('"')).toBe(true);
+  });
+
+  it("keeps the board out of the context unless it has an open need", () => {
+    start({ agent_id: "x1" });
+    post("s1", { by: "a0", role: "jev-builder", kind: "FACT", text: "plain fact" });
+    expect(start({ agent_id: "x2" }).additionalContext).not.toMatch(/Session board|plain fact|Running agents/);
+    post("s1", { by: "a0", role: "jev-builder", kind: "NEED", text: "needs a lead" });
+    expect(start({ agent_id: "x3" }).additionalContext).toMatch(/Open needs and questions[\s\S]*needs a lead/);
+  });
+
+  it("start summary covers only the board up to the sampled offset", () => {
+    post("s1", { by: "a0", role: "jev-builder", kind: "NEED", text: "early need" });
+    const end = boardSize("s1");
+    post("s1", { by: "a0", role: "jev-builder", kind: "FACT", text: "late fact" });
+    const { text } = startContext("s1", "none", end);
+    expect(text).toContain("early need");
+    expect(text).not.toContain("late fact");
+  });
+
+  it("posts DONE and FACT lines for a handback without an agent id, by its hash name", () => {
+    handback({ agent_type: "jev-builder" }, "FACT: x");
+    const { entries } = entriesSince("s1", 0);
+    expect(entries.map(e => e.kind)).toEqual(["DONE", "FACT"]);
+    expect(entries[0]!.by).toMatch(/^h-[0-9a-f]{8}$/);
+  });
+
+  it("does not let a FACT line swallow the next line", () => {
+    expect(reportLines("FACT:\nNEED: review")).toEqual([{ kind: "NEED", text: "review" }]);
+  });
+
+  it("posts DONE and at most 10 FACT/NEED lines at stop", () => {
+    const facts = Array.from({ length: 12 }, (_, i) => `FACT: f${i}`).join("\n");
+    stop({ agent_type: "Explore", last_assistant_message: `${facts}\nNEED: y` });
+    const { entries } = entriesSince("s1", 0);
+    expect(entries.filter(e => e.kind === "DONE")).toHaveLength(1);
+    expect(entries.filter(e => e.kind === "FACT")).toHaveLength(10);
+    handback({ agent_id: "a9", agent_type: "jev-builder" }, "NEED: y");
+    expect(entriesSince("s1", 0).entries.filter(e => e.kind === "NEED")).toHaveLength(1);
+  });
+
+  it("stays silent for garbage input", () => {
     expect(start({ session_id: "../x" })).toBeNull();
     const result = spawnSync(join(repo, "node_modules/.bin/tsx"), ["bin/claude-handoff.ts"], {
       cwd: repo, input: "not json", encoding: "utf8", env: { ...process.env, CLAUDE_CONFIG_DIR: config },
     });
     expect(result.status).toBe(0);
+  });
+});
+
+describe("round-2 fixes", () => {
+  it("skips empty FACT bodies so they do not use the 10 slots", () => {
+    expect(reportLines(`${"FACT:   \n".repeat(10)}NEED: review`)).toEqual([{ kind: "NEED", text: "review" }]);
+  });
+  it("treats the literal unknown session as no session", () => {
+    expect(saveReport({ sessionId: "unknown", agentId: "a1", report: "r" }).written).toBe(false);
+    handback({ session_id: "unknown", agent_id: "a1" });
+    expect(start({ session_id: "unknown" })).toBeNull();
+    expect(files("unknown")).toEqual([]);
+  });
+});
+
+describe("JEV_BOARD_DISABLED", () => {
+  beforeEach(() => vi.stubEnv("JEV_BOARD_DISABLED", "1"));
+  it("start: roster only (no task line is queued, so no reports), no board text, no RUNNING post, no cursor", () => {
+    post("s1", { by: "a0", role: "jev-builder", kind: "FACT", text: "secret fact" });
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "earlier report");
+    const before = boardSize("s1");
+    const context = start({ agent_id: "a7" }).additionalContext as string;
+    expect(context).toContain("jev-builder");
+    expect(context).not.toContain("a1.md");
+    expect(context).not.toContain("secret fact");
+    expect(context).not.toMatch(/BOARD|QUESTION|session board/i);
+    expect(context).toContain("Needs:");
+    expect(boardSize("s1")).toBe(before);
+    expect(getCursor("s1", "a7")).toBeUndefined();
+  });
+  it("start still reuses a relevant report through the dispatch queue", () => {
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "Map of the routing hooks and dispatch queue");
+    const before = boardSize("s1");
+    const context = startFor("Explore the routing hooks and dispatch queue", { agent_id: "a8" }).additionalContext as string;
+    expect(context).toContain("a1.md");
+    expect(boardSize("s1")).toBe(before);
+  });
+  it("stop and handback save the report but post nothing", () => {
+    stop({ last_assistant_message: "FACT: f\nNEED: n" });
+    handback({ agent_id: "a9", agent_type: "jev-builder" }, "FACT: g");
+    expect(files()).toEqual(["a1.md", "a9.md"]);
+    expect(boardSize("s1")).toBe(0);
+  });
+  it("startContext omits the board", () => {
+    post("s1", { by: "a0", role: "x", kind: "FACT", text: "secret fact" });
+    expect(startContext("s1", "none").text).not.toContain("secret fact");
   });
 });

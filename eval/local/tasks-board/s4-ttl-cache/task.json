@@ -1,0 +1,10 @@
+{
+  "prompt": "cache.py contains a stub class TTLCache. Implement it as a cache with a size limit and expiry, where time comes from an injected clock (never call the time module). TTLCache(capacity, ttl, clock): capacity >= 1 entries, default time-to-live ttl > 0, clock is a zero-argument callable returning the current time as a number; a capacity that is not a number >= 1, or a TTL that is not a number greater than 0 (including NaN), raises ValueError; a bool is not accepted as a number for either. put(key, value, ttl=None) stores a value that expires ttl seconds from now (the per-call ttl replaces the default when given; a TTL that is not a number greater than 0 (including NaN) raises ValueError and stores nothing). An entry is expired when clock() >= time_stored + ttl, so it is already gone exactly at the deadline. Putting an existing key replaces its value, restarts its expiry and makes it the most recently used; it never evicts anything. get(key, default=None) returns the value of a live entry and marks it most recently used (it does not extend its expiry); for a missing or expired key it returns default. When put() adds a NEW key to a full cache, first drop every expired entry; if the cache is still full, evict the least recently used live entry. delete(key) removes a live entry and returns True, and returns False for a missing or expired key. purge() removes all expired entries and returns how many it removed. len(cache) counts live entries only. `key in cache` is true only for a live entry and must not change the recency order. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

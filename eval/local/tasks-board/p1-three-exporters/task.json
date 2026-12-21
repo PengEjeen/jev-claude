@@ -1,0 +1,10 @@
+{
+  "prompt": "The three packages shop, crm and billing each need a CSV export. In each package add a new module export.py with a function export_csv(store) (so shop.export.export_csv, crm.export.export_csv and billing.export.export_csv) that takes the package's store and returns one text: a header row, then one row per record in ascending id order, every row ended by a newline. Include every field of the record, one column per field. Follow the project's existing export conventions for field order, dates, money and text escaping. The packages do not import each other. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

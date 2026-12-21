@@ -4,7 +4,7 @@ import {
   type ToolCard,
 } from "./catalog/index.ts";
 import {
-  discoverClaudeCapabilities, observedPluginTools, pluginToolCards, rankCapabilities, shortlist, strongMatch,
+  discoverClaudeCapabilities, observedPluginTools, pluginToolCards, rankCapabilities, recommendServers, recommendSkills, shortlist, strongMatch,
   PLUGIN_AGENT, PLUGIN_MCP, type CapabilityCard,
 } from "./claude-plugins.ts";
 import { isQaCapability } from "./claude-intent.ts";
@@ -58,5 +58,7 @@ export function createClaudeCandidates(cwd: string, includeCodex = false, messag
     tools,
     skills: Object.fromEntries(shortlist(discovered.skills, message, 64)),
   });
-  return { catalog, matched, strongSkill: strongMatch(discovered.skills, message) };
+  return { catalog, matched, strongSkill: strongMatch(discovered.skills, message),
+    // What is worth naming in a hint: few and sure, where `matched` is anything that shares a word.
+    hintedSkills: recommendSkills(discovered.skills, message), hintedServers: recommendServers(discovered.servers, message) };
 }

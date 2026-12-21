@@ -24,10 +24,14 @@ The model id must be a full pinned id (`claude-sonnet-5-5`); bare aliases such a
 |---|---|---|
 | `jev-off` | `JEV_DISABLED=1` | harness hooks disabled |
 | `jev-on` | none | full harness |
+| `jev-on-noboard` | `JEV_BOARD_DISABLED=1` | harness on, shared session board off |
 | `jev-on-noqa` | `JEV_CODEX_DISABLED=1` | harness on, Codex QA gate disabled |
 | `stock` | `JEV_DISABLED=1` | like `jev-off`, plus `--setting-sources project,local` |
+| `stock-native` | `JEV_DISABLED=1` | user-level settings come from its config dir (no `--setting-sources`); under `--parallel-team` Claude Code's own subagent/workflow tools stay enabled |
 
-Under `--parallel-team`, `jev-on` also gets `JEV_CODEX_DISABLED=1`, so neither arm runs Codex QA.
+The default `--arms` are `jev-off,jev-on-noboard,jev-on`; `jev-on-noqa` is available but not default.
+
+Under `--parallel-team`, `jev-on` also gets `JEV_CODEX_DISABLED=1`, so no arm runs Codex QA.
 
 `stock` is not in the default `--arms`; ask for it explicitly (`--arms jev-off,stock`). Per
 the Claude Code documentation, `--setting-sources project,local` leaves out user
@@ -42,9 +46,37 @@ Arm order rotates: for run `r` and task index `t` (sorted ids) the arms start at
 ## Solo Opus versus a parallel JEV team
 
 Use `--parallel-team` with the [Bookshop pickup task](tasks-pickup/README.md). Both arms receive
-the same task prompt. The stock session works solo and the JEV lead follows its usual
-delegation rules. The runner records the number of implementation workers, evidence of their overlap,
+the same task prompt. The default arms are `stock`, `stock-native` and `jev-on` (any subset
+can be passed with `--arms`):
+
+- `stock`: plain Claude Code works solo (`--disallowedTools Agent,Task,TeamCreate,Workflow` plus a
+  solo review prompt).
+- `stock-native`: plain Claude Code with its own subagent tools enabled; the only added prompt
+  is the review step, and the session decides by itself whether to delegate. Its
+  `execution_format_met` is true whenever the trial produced a result.
+- `jev-on`: the JEV lead follows its usual delegation rules; JEV model tiers are unchanged.
+
+Under `--parallel-team`, `jev.json` also records `agent_calls` (Agent tool calls of any
+subagent type). The runner records the number of implementation workers, evidence of their overlap,
 wall time through verification, integration tests passed and reported session cost.
+
+`--effort LEVEL` (low, medium, high, xhigh or max) exports `CLAUDE_CODE_EFFORT_LEVEL=LEVEL` to
+every arm's child process. Without the flag, a `CLAUDE_CODE_EFFORT_LEVEL` already exported in the
+parent shell is inherited unchanged. Either way the value is recorded as `effort` in `jev.json`, and
+`--resume` reruns a trial recorded under a different effort. No flag forces the subagent model.
+
+## Same environment for native vs JEV
+
+`stock-native` should have the same user tools, plugins, skills, MCP config and permissions as
+`jev-on`, minus the JEV pieces (hooks, `JEV_*` env, `jev-*` agents, `rules/superpowers.md`, the
+`creative-web-development` skill, `CLAUDE.md`). Build that directory (symlinks, plus filtered copies
+of `settings.json` and `settings.local.json`) and pass it:
+
+    python3 eval/local/make_native_config.py /tmp/cfg-native
+    python3 eval/local/run.py ... --arms stock-native,jev-on --config-dir stock-native=/tmp/cfg-native
+
+`jev-on` gets no config dir and uses the ambient `~/.claude`. `exec_metrics.py` shows each arm's
+tool and skill counts; compare them to confirm the environments match.
 
 ## Why isolated config directories matter
 
@@ -56,7 +88,8 @@ child as `CLAUDE_CONFIG_DIR`). The `jev-off` directory should contain no JEV rul
 agents or hooks; the `jev-on*` directories should contain the harness. When an arm has no
 directory, the runner prints a warning to stderr naming that arm and the child inherits the
 ambient setup (for `stock` the warning says user-level settings are excluded by
-`--setting-sources` but the login and plugins directory are shared).
+`--setting-sources` but the login and plugins directory are shared; for `stock-native` it says the
+arm loads the ambient JEV rules and agents and is not a native baseline).
 Router telemetry is read from `<config dir>/jev-router/events.jsonl` (or `~/.claude` when
 ambient).
 
@@ -181,12 +214,14 @@ python3 eval/local/run.py --tasks eval/local/tasks-example --out /tmp/local-dry 
     --model claude-sonnet-5-5 --dry-run
 ```
 
-Errors: a trial is `errored` (verifier_result null, not tested) on timeout, when the
+Errors: a trial is `errored` (verifier_result null, not tested) when the
 `claude` binary cannot be started (`launch_failed`), no result object,
 `error_during_execution`, or a rate-limit/authentication pattern (see
 `ERROR_PATTERNS` in `trial.py`). A trial that ends with `error_max_turns` or
 `error_max_budget_usd` is still tested, and its reward is whatever the hidden tests say
 (the work product is graded); the subtype is recorded as `subtype` in `jev.json`.
+An agent timeout is also tested and scored (reward 0 or 1, with `exception_info` kept), so a
+slow trial counts as a failure with its real duration instead of vanishing from the score.
 
 Per-trial output in `<out>/<arm>/<task_id>__r<run>/`: `result.json`,
 `agent/trajectory.json` (always written: `{"final_metrics": {"total_steps": <num_turns or null>}}`),
@@ -248,8 +283,10 @@ cd <repo>/jev-harness-router && npm run eval:agent -- --arm jev-on=<out>/jev-on 
 ```
 
 At the end the runner prints one such command per pair of arms that ran: `jev-on` vs
-`jev-off`, `jev-on-noqa` vs `jev-off`, and `jev-on` vs `jev-on-noqa` (jev-off is always
-the second arm). The `cd` target is the absolute path of `jev-harness-router`, derived
+`jev-off`, `jev-on-noboard` vs `jev-off`, `jev-on` vs `jev-on-noboard`, `jev-on-noqa` vs
+`jev-off`, and `jev-on` vs `jev-on-noqa` (the baseline is always the second arm). For the
+three-metric report across all arms at once (success, wall time, Claude tokens, by task
+type and per task), run `npm run eval:agent -- <out>` with the output directory alone. The `cd` target is the absolute path of `jev-harness-router`, derived
 from the location of `run.py` (`eval/local/run.py` and `jev-harness-router/` are
 siblings under the repo root), and all paths are absolute and shell-quoted, so the
 command works from any directory and with spaces. With a single arm it prints
@@ -308,3 +345,17 @@ Stop and fix before a full run if, in the pilot:
 
 `python3 -m unittest eval/local/test_local.py -v` (from the repo root). Uses a fake
 `claude` script; the real binary is never invoked.
+
+## Execution metrics from existing logs
+
+`exec_metrics.py` reads finished runs and makes no model calls:
+
+```bash
+python3 eval/local/exec_metrics.py <out_dir> [<out_dir> ...] [--json]
+```
+
+Per trial it reports reward, wall seconds, cost, Agent calls by subagent type, the most Agent
+calls dispatched in one assistant message (the parallel-dispatch signal), Workflow and Skill calls,
+and cost per model. The model of each subagent type comes from the stream (`parent_tool_use_id`
+and `message.model`). The per-arm aggregate pools same-named arms across the given directories,
+so pass one directory at a time to compare conditions.

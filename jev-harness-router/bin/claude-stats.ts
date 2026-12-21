@@ -18,6 +18,8 @@ type Event = {
   inputTokens?: number;
   outputTokens?: number;
   failed?: boolean;
+  resolvedModel?: string;
+  requestedModel?: string;
   stage?: string;
   skill?: string | null;
   candidateSkill?: string | null;
@@ -108,3 +110,15 @@ for (const e of events) if (e.event === "skill_use") tally(e.skill, "invoked");
 console.log("\nSkill follow-through (recommended vs. invoked):");
 if (Object.keys(skills).length) console.table(skills);
 else console.log("No skills recommended or invoked yet.");
+
+// Requested = what the fork hook set for the call; resolved = what Claude Code reports it ran.
+const applied: Record<string, Record<string, number>> = {};
+for (const e of events) {
+  if (e.event !== "agent_applied") continue;
+  const row = (applied[e.agent ?? "unknown"] ??= {});
+  const key = `${e.requestedModel ?? "default"} -> ${e.resolvedModel ?? "unknown"}`;
+  row[key] = (row[key] ?? 0) + 1;
+}
+console.log("\nModel per agent (requested -> resolved):");
+if (Object.keys(applied).length) console.table(applied);
+else console.log("No applied models recorded yet.");

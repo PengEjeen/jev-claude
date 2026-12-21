@@ -3,11 +3,13 @@ import { DEFAULT_THRESHOLDS } from "./policy.ts";
 import type { RouteDecision } from "./types.ts";
 import { createClaudeCandidates } from "./claude-catalog.ts";
 import { record } from "./claude-telemetry.ts";
-import { PLUGIN_AGENT, PLUGIN_MCP } from "./claude-plugins.ts";
+import { PLUGIN_AGENT, PLUGIN_MCP, USER_SERVER, mcpPrefix } from "./claude-plugins.ts";
 import { agentTools } from "./claude-agent-tools.ts";
 import { providerGate } from "./provider-block.ts";
 import { claudeForkIntent, claudeIntent, hardBan, latestClaudeUserMessage, routerShortcut, userText } from "./claude-intent.ts";
 import { banKey, userBan } from "./claude-ban.ts";
+import { writeTurn } from "./claude-turn.ts";
+import { statSync } from "node:fs";
 
 // Installed plugins bring many near-identical skills, which split the classifier's confidence
 // among them, so the 0.6 bar tuned on the example catalogue drops many right picks here.
@@ -66,9 +68,12 @@ export async function routeClaudeTask(
   sessionId: string,
   stage: string,
   transcriptPath?: string,
+  /** The fork hook's own answers, so neither the user's message nor its ban is looked up twice. */
+  fork?: { latestUser: string | undefined; userBanned: boolean },
 ) {
+  const startedAt = Date.now();
   const latestUser = () => latestClaudeUserMessage(transcriptPath, sessionId);
-  const forkUser = stage === "fork" ? latestUser() : undefined;
+  const forkUser = stage === "fork" ? (fork ? fork.latestUser : latestUser()) : undefined;
   let intent = stage === "fork" ? claudeForkIntent(message, cwd, forkUser) : claudeIntent(message, cwd);
   // A notification must not switch QA back on after the user turned it off.
   if (stage !== "fork" && !userText(message)) {
@@ -80,7 +85,7 @@ export async function routeClaudeTask(
   // A ban rules Codex out below, once it is known.
   const includeCodex = stage === "prompt" && !intent.djangoReview && process.env.JEV_CODEX_DISABLED !== "1";
   const relevance = intent.djangoReview ? "Django code review\n" + message : message;
-  const { catalog, matched, strongSkill } = createClaudeCandidates(cwd, includeCodex, relevance, transcriptPath, intent.disableQa);
+  const { catalog, matched, strongSkill, hintedSkills, hintedServers } = createClaudeCandidates(cwd, includeCodex, relevance, transcriptPath, intent.disableQa);
   const router = createRouter({
     catalog,
     deadlineMs: Number(
@@ -116,7 +121,7 @@ export async function routeClaudeTask(
   const ownBan = judged ? (answered ? judged.prohibited : hardBan(message)) : false;
   // At the fork stage the classifier reads the delegated task. The user's own message was
   // classified by the prompt hook, which recorded its answer.
-  const forkUserBan = stage === "fork" && userBan(sessionId, forkUser);
+  const forkUserBan = stage === "fork" && (fork ? fork.userBanned : userBan(sessionId, forkUser));
   const banned = ownBan || forkUserBan;
   let route;
   if (!judged) route = shortcut;
@@ -164,9 +169,9 @@ export async function routeClaudeTask(
   const mcpServers = offered.filter(tool => tool.startsWith(PLUGIN_MCP)).map(tool => tool.slice(PLUGIN_MCP.length));
   const suggested = catalog.toolIds.filter(tool => matched.has(tool));
   const fallbackPlugins = route.source === "fallback" && !djangoSkill ? {
-    skills: allowed.has("Skill") && !intent.statusQuery ? catalog.skillIds.filter(skill => skill.includes(":") && matched.has(skill)).slice(0, 5) : [],
-    agents: suggested.filter(tool => tool.startsWith(PLUGIN_AGENT)).slice(0, 4).map(tool => tool.slice(PLUGIN_AGENT.length)),
-    mcpServers: suggested.filter(tool => tool.startsWith(PLUGIN_MCP)).slice(0, 4).map(tool => tool.slice(PLUGIN_MCP.length)),
+    skills: allowed.has("Skill") && !intent.statusQuery ? hintedSkills.filter(skill => skill.includes(":") && catalog.isSkillId(skill)) : [],
+    agents: suggested.filter(tool => tool.startsWith(PLUGIN_AGENT)).slice(0, 1).map(tool => tool.slice(PLUGIN_AGENT.length)),
+    mcpServers: hintedServers.map(id => `${id.startsWith(USER_SERVER) ? id.slice(USER_SERVER.length) : id} (${mcpPrefix(id)})`),
     tools: suggested.filter(tool => tool.startsWith("mcp__plugin_")).slice(0, 4),
   } : null;
   const namedPluginSkill = candidateSkill?.includes(":") && message.toLowerCase().includes(candidateSkill.toLowerCase());
@@ -192,6 +197,13 @@ export async function routeClaudeTask(
     banned && stage !== "fork" ? "read-only-shortcut" :
     route.failure ? "no-strong-fallback-match" :
     route.source !== "shortcut" || banned ? "router-selected-none" : "router-shortcut";
+
+  // One ban answer per user message, for every hook of the turn to read.
+  if (stage === "prompt" && userText(message)) {
+    let transcriptSize = 0;
+    try { transcriptSize = transcriptPath ? statSync(transcriptPath).size : 0; } catch { /* no transcript yet */ }
+    writeTurn(sessionId, { banKey: banKey(sessionId, message), prohibited: answered ? Boolean(judged?.prohibited) : null, userMessage: message, transcriptSize, startedAt });
+  }
 
   record("route", {
     sessionId,

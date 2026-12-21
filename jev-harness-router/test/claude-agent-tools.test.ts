@@ -76,4 +76,9 @@ describe("isReadOnlyAgent", () => {
     define(user, "agents/reader.md", `name: something-else\ntools: ${READ}`);
     expect(isReadOnlyAgent(project, "reader")).toBe(false);
   });
+
+  it("does not count the built-in Explore and Plan as read-only (they have Bash)", () => {
+    expect(isReadOnlyAgent(project, "Explore")).toBe(false);
+    expect(isReadOnlyAgent(project, "Plan")).toBe(false);
+  });
 });

@@ -78,19 +78,20 @@ export function agentTools(cwd: string, agent: string): ReadonlySet<string> {
   return definitionsOf(cwd, agent)[0] ?? new Set();
 }
 
-/** Tools that cannot change anything (`mcp__rea`: reverse-engineering analysis of the target). An allowlist, so an unfamiliar tool counts as a writer. */
-const READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Glob", "Grep", "Skill", "WebFetch", "WebSearch", "mcp__rea"]);
+/** Tools that cannot change anything (`SendMessage` only reaches the lead, and the SendMessage hook limits it to that; `mcp__rea`: reverse-engineering analysis of the target). An allowlist, so an unfamiliar tool counts as a writer. */
+const READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Glob", "Grep", "Skill", "WebFetch", "WebSearch", "SendMessage", "mcp__rea"]);
 
 /**
  * Whether `agent` can only read. Every definition by that name must list read tools only, so
  * the answer does not depend on which of them Claude Code picks. A definition without a
  * `tools` line inherits every tool, and reads as an empty set here, so it never qualifies;
- * neither does an agent without a definition file, such as a built-in one.
+ * neither does an agent without a definition file (the built-in Explore and Plan have Bash).
  */
 export function isReadOnlyAgent(cwd: string, agent: string): boolean {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(agent) || agent.includes("..")) return false;
   const definitions = definitionsOf(cwd, agent);
-  return definitions.length > 0 && definitions.every(tools =>
+  if (!definitions.length) return false;
+  return definitions.every(tools =>
     tools.size > 0 && [...tools].every(tool => READ_TOOLS.has(tool)));
 }
 

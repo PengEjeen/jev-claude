@@ -28,7 +28,7 @@ if argv == ["--version"]:
     sys.exit(0)
 with open(os.path.join(here, "scenario.json")) as f:
     sc = json.load(f)
-keys = ["JEV_DISABLED", "JEV_CODEX_DISABLED", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"]
+keys = ["JEV_DISABLED", "JEV_CODEX_DISABLED", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_EFFORT_LEVEL"]
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
     f.write(json.dumps({{
         "argv": argv,
@@ -141,7 +141,7 @@ class Base(unittest.TestCase):
         with open(p) as f:
             return [json.loads(x) for x in f if x.strip()]
 
-    def cfg(self, arms=("jev-off", "jev-on", "jev-on-noqa")):
+    def cfg(self, arms=("jev-off", "jev-on-noboard", "jev-on")):
         args = []
         self.cfgs = {}
         for a in arms:
@@ -301,13 +301,15 @@ class TestResultShape(Base):
 
 class TestParallelTeam(Base):
     def test_shared_task_prompt_and_separate_execution_instructions(self):
-        code, _, _ = self.go("--parallel-team", "--runs", "1", *self.cfg(("stock", "jev-on")))
+        code, _, _ = self.go("--parallel-team", "--runs", "1", "--arms", "stock,jev-on", *self.cfg(("stock", "jev-on")))
         self.assertEqual(code, 0)
         solo, team = [call["argv"] for call in self.calls()]
         self.assertEqual(solo[1], team[1])
         self.assertEqual(solo[1], "Fix f")
         self.assertIn("--disallowedTools", solo)
         self.assertIn("Agent", solo[solo.index("--disallowedTools") + 1])
+        self.assertIn("Workflow", solo[solo.index("--disallowedTools") + 1])
+        self.assertIn("Workflow", trial.DEFAULT_ALLOWED_TOOLS.split(","))
         self.assertNotIn("--append-system-prompt", team)
         # The solo arm gets the same review step the JEV lead gets from its policy, done by itself.
         solo_prompt = solo[solo.index("--append-system-prompt") + 1]
@@ -319,6 +321,81 @@ class TestParallelTeam(Base):
         self.assertFalse(team_result["execution_format_met"])
         self.assertEqual(team_result["peak_parallel_builders"], 0)
         self.assertGreaterEqual(team_result["end_to_end_s"], 0)
+
+    def test_three_arm_argv_and_env(self):
+        def argv(arm):
+            return trial.build_argv("claude", "P", "claude-opus-5-5", 5, "acceptEdits", "Read", arm=arm, parallel_team=True)
+        self.assertEqual(trial.PARALLEL_ARMS, ["stock", "stock-native", "jev-on"])
+        self.assertIn("--disallowedTools", argv("stock"))
+        native = argv("stock-native")
+        self.assertNotIn("--disallowedTools", native)
+        self.assertNotIn("--setting-sources", native)
+        self.assertIn("--setting-sources", argv("stock"))
+        text = native[native.index("--append-system-prompt") + 1]
+        self.assertIn("review your own diff", text)
+        self.assertIn("run the tests again", text)
+        self.assertNotIn("single agent", text)
+        self.assertNotIn("delegate", text)
+        self.assertNotIn("--append-system-prompt", argv("jev-on"))
+        self.assertNotIn("--disallowedTools", argv("jev-on"))
+        self.assertEqual(trial.arm_env("stock-native", True), {"JEV_DISABLED": "1"})
+        self.assertEqual(trial.arm_env("jev-on", True), {"JEV_CODEX_DISABLED": "1"})
+        self.assertEqual(trial.arm_env("stock", True), {"JEV_DISABLED": "1"})
+
+    def test_default_parallel_arms_and_dry_run_list_three(self):
+        a = run.parse_args(["--tasks", "t", "--out", "o", "--model", "claude-sonnet-5-5", "--parallel-team"])
+        self.assertEqual(a.arms, ["stock", "stock-native", "jev-on"])
+        a = run.parse_args(["--tasks", "t", "--out", "o", "--model", "claude-sonnet-5-5", "--parallel-team", "--arms", "stock-native,jev-on"])
+        self.assertEqual(a.arms, ["stock-native", "jev-on"])
+        _, out, _ = self.go("--parallel-team", "--runs", "1", "--dry-run")
+        for arm in trial.PARALLEL_ARMS:
+            self.assertIn("arm=" + arm, out)
+        self.assertEqual(self.calls(), [])
+
+    def test_stock_native_records_agent_calls_and_free_format(self):
+        self.go("--parallel-team", "--runs", "1", "--arms", "stock-native", *self.cfg(("stock-native",)))
+        meta = self.read("stock-native", "t1__r0", "jev.json")["parallel_team"]
+        self.assertTrue(meta["execution_format_met"])
+        self.assertEqual(meta["agent_calls"], 0)
+
+    def test_stock_native_format_met_with_an_agent_call_but_not_stock(self):
+        agent = [[{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "x"}}]]
+        self.scenario({"result": GOOD_RESULT, "assistant": agent, "session_id": "s", "write": SOLUTION})
+        self.go("--parallel-team", "--runs", "1", "--arms", "stock,stock-native", *self.cfg(("stock", "stock-native")))
+        native = self.read("stock-native", "t1__r0", "jev.json")["parallel_team"]
+        self.assertEqual(native["agent_calls"], 1)
+        self.assertTrue(native["execution_format_met"])
+        self.assertFalse(self.read("stock", "t1__r0", "jev.json")["parallel_team"]["execution_format_met"])
+
+    def test_stock_native_warning_names_the_script(self):
+        w = run.no_config_warning("stock-native")
+        self.assertIn("NOT a native baseline", w)
+        self.assertIn("make_native_config.py", w)
+        self.assertIn("excluded by --setting-sources", run.no_config_warning("stock"))
+        self.assertIn("installed rules", run.no_config_warning("jev-on"))
+
+    def test_effort_is_recorded_and_resume_reruns_on_a_different_one(self):
+        cfg = self.cfg(("jev-on",))
+        n = lambda: len([c for c in self.calls() if "-p" in c["argv"]])
+        self.go("--runs", "1", "--arms", "jev-on", "--effort", "high", *cfg)
+        self.assertEqual(self.read("jev-on", "t1__r0", "jev.json")["effort"], "high")
+        self.go("--runs", "1", "--arms", "jev-on", "--effort", "high", "--resume", *cfg)
+        self.assertEqual(n(), 1)
+        self.go("--runs", "1", "--arms", "jev-on", "--effort", "low", "--resume", *cfg)
+        self.assertEqual(n(), 2)
+        self.assertEqual(self.read("jev-on", "t1__r0", "jev.json")["effort"], "low")
+        _, out, _ = self.go("--runs", "1", "--arms", "jev-on", "--effort", "low", "--dry-run")
+        self.assertIn("CLAUDE_CODE_EFFORT_LEVEL", out)
+
+    def test_effort_flag_sets_child_env(self):
+        self.go("--runs", "1", "--arms", "jev-on", "--effort", "high", *self.cfg(("jev-on",)))
+        self.assertEqual([c for c in self.calls() if "-p" in c["argv"]][0]["env"].get("CLAUDE_CODE_EFFORT_LEVEL"), "high")
+        os.remove(os.path.join(self.fakedir, "calls.jsonl"))
+        self.go("--runs", "1", "--arms", "jev-on", *self.cfg(("jev-on",)))
+        self.assertIsNone([c for c in self.calls() if "-p" in c["argv"]][0]["env"].get("CLAUDE_CODE_EFFORT_LEVEL"))
+        for bad in ("", "ultra", "high\x00"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                run.parse_args(["--tasks", "t", "--out", "o", "--model", "claude-sonnet-5-5", "--effort", bad])
 
     def test_parallel_team_disables_codex_qa_for_jev_on_only(self):
         def codex_flags():
@@ -387,10 +464,11 @@ class TestErrors(Base):
         self.assert_errored(res, jev)
         self.assertIsNotNone(res["agent_result"])
 
-    def test_a_timeout_is_errored(self):
+    def test_a_timeout_is_still_scored(self):
         res, jev = self.run_case({"result": GOOD_RESULT, "sleep": 30, "session_id": "s"}, "--timeout-s", "1")
-        self.assert_errored(res, jev)
         self.assertIn("timeout", jev["errored_reason"])
+        self.assertIsNotNone(res["exception_info"])
+        self.assertEqual(res["verifier_result"]["rewards"]["reward"], 0)
 
     def test_a_missing_result_is_errored(self):
         for code in (0, 1):
@@ -558,9 +636,9 @@ class TestModes(Base):
         self.assertFalse(os.path.exists(self.out))
         self.assertIn("--output-format", out)
         self.assertIn("JEV_DISABLED", out)
-        self.assertIn("JEV_CODEX_DISABLED", out)
+        self.assertIn("JEV_BOARD_DISABLED", out)
         self.assertNotIn("JEV_DISABLED=1", out)
-        for arm in ("jev-off", "jev-on", "jev-on-noqa"):
+        for arm in ("jev-off", "jev-on", "jev-on-noboard"):
             self.assertIn(arm, out)
 
     def test_summary_and_scoring_command_are_printed(self):
@@ -690,7 +768,7 @@ class QaRound1(Base):
         envs = [c["env"] for c in self.calls() if "-p" in c["argv"]]
         self.assertEqual(len(envs), 3)
         self.assertEqual(sorted([(e["JEV_DISABLED"], e["JEV_CODEX_DISABLED"]) for e in envs], key=str),
-                         sorted([("1", None), (None, None), (None, "1")], key=str))
+                         sorted([("1", None), (None, None), (None, None)], key=str))
         lines = [l for l in err.splitlines() if "ignored" in l]
         self.assertEqual(len(lines), 1, err)
         self.assertIn("JEV_DISABLED", lines[0])
@@ -1331,6 +1409,9 @@ class QaRound2(Base):
         self.assertEqual(self.pairs(lines), [("jev-on-noqa", "jev-off")])
         _, lines = self.score_lines(("jev-on-noqa", "jev-on"))
         self.assertEqual(self.pairs(lines), [("jev-on", "jev-on-noqa")])
+        _, lines = self.score_lines(("jev-off", "jev-on-noboard", "jev-on"))
+        self.assertEqual(self.pairs(lines), [("jev-on", "jev-off"), ("jev-on-noboard", "jev-off"),
+                                             ("jev-on", "jev-on-noboard")])
         so, lines = self.score_lines(("jev-on",))
         self.assertEqual(lines, [])
         self.assertIn("score with: needs two arms", so)
@@ -1743,6 +1824,14 @@ class TestStockArm(Base):
         self.assertIsNone(c["env"]["JEV_CODEX_DISABLED"])
         a = c["argv"]
         self.assertEqual(a[a.index("--setting-sources") + 1], "project,local")
+
+    def test_noboard_arm_is_default_and_sets_only_the_board_switch(self):
+        self.assertEqual(trial.DEFAULT_ARMS, ["jev-off", "jev-on-noboard", "jev-on"])
+        self.assertEqual(trial.ARM_ENV["jev-on-noboard"], {"JEV_BOARD_DISABLED": "1"})
+        self.assertIn("jev-on-noqa", trial.ARM_ENV)
+        env = trial.build_env({"JEV_BOARD_DISABLED": "1"}, "jev-on", None)
+        self.assertNotIn("JEV_BOARD_DISABLED", env)
+        self.assertEqual(trial.build_env({}, "jev-on-noboard", None)["JEV_BOARD_DISABLED"], "1")
 
     def test_other_arms_have_no_setting_sources(self):
         self.go("--runs", "1", "--arms", "jev-off,jev-on,jev-on-noqa", *self.cfg())

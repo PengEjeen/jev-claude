@@ -27,14 +27,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROUTER_DIR = os.path.join(os.path.dirname(os.path.dirname(HERE)), "jev-harness-router")
 VERIFIER_SETUP_FAILED = "verifier_setup_failed"
 PIPE_GRACE_S = 5
-SCORING_PAIRS = [("jev-on", "jev-off"), ("jev-on-noqa", "jev-off"), ("jev-on", "jev-on-noqa")]
+SCORING_PAIRS = [("jev-on", "jev-off"), ("jev-on-noboard", "jev-off"), ("jev-on", "jev-on-noboard"),
+                 ("jev-on-noqa", "jev-off"), ("jev-on", "jev-on-noqa")]
 
 
 def no_config_warning(arm):
     """The stderr warning for an arm without --config-dir, naming that arm."""
+    if arm == "stock-native":
+        return ("warning: arm stock-native has no --config-dir: it loads the ambient user profile "
+                "including JEV rules and agents and is NOT a native baseline; build one with "
+                "eval/local/make_native_config.py DIR and pass --config-dir stock-native=DIR")
     if arm == "stock":
-        return ("warning: arm stock has no --config-dir: user-level settings are excluded by "
-                "--setting-sources, but the login and plugins directory are shared")
+        return ("warning: arm %s has no --config-dir: user-level settings are excluded by "
+                "--setting-sources, but the login and plugins directory are shared" % arm)
     return ("warning: arm %s has no --config-dir: without an isolated config directory, "
             "%s still loads the installed rules and agent definitions" % (arm, arm))
 
@@ -53,6 +58,8 @@ def parse_args(argv):
     p.add_argument("--arms")
     p.add_argument("--parallel-team", action="store_true",
                    help="compare stock solo execution with JEV's normal delegation")
+    p.add_argument("--effort", metavar="LEVEL",
+                   help="export CLAUDE_CODE_EFFORT_LEVEL=LEVEL (low|medium|high|xhigh|max) to every arm")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--only", action="append", default=[], metavar="GLOB")
     p.add_argument("--max-turns", type=int, default=60)
@@ -102,7 +109,9 @@ def parse_args(argv):
     if len(set(a.arms)) != len(a.arms) or not a.arms:
         p.error("--arms must be a non-empty list without duplicates")
     if a.parallel_team and not set(a.arms) <= set(trial.PARALLEL_ARMS):
-        p.error("--parallel-team takes only the arms stock and jev-on")
+        p.error("--parallel-team takes only the arms " + ", ".join(trial.PARALLEL_ARMS))
+    if a.effort is not None and a.effort not in ("low", "medium", "high", "xhigh", "max"):
+        p.error("--effort must be one of low, medium, high, xhigh, max")
     if a.runs < 1:
         p.error("--runs must be >= 1")
     cfg = {}
@@ -530,6 +539,8 @@ def run_trial(args, task, step, version):
     remove_path(tdir)
     config_dir = args.config_dirs.get(arm)
     env = trial.build_env(os.environ, arm, config_dir, args.parallel_team)
+    if args.effort:
+        env["CLAUDE_CODE_EFFORT_LEVEL"] = args.effort
     argv = build_arm_argv(args, task["prompt"], arm)
     started = trial.now_iso()
     clock_start = time.monotonic()
@@ -548,7 +559,8 @@ def run_trial(args, task, step, version):
         else:
             reason = trial.classify_errored(parsed, timed_out, rc, decode(stderr))
         reward, test_output, integration = None, "not run: trial errored\n", None
-        if not reason:
+        if not reason or reason == "timeout":
+            # A timed-out agent still gets its work graded (a failed, full-length trial).
             # Everything below touches what the agent left behind: any failure is recorded
             # on this trial, never allowed to abort the run.
             try:
@@ -609,9 +621,12 @@ def run_trial(args, task, step, version):
                 "integration_tests": integration,
                 "builders_started": parsed["builders_started"],
                 "peak_parallel_builders": peak,
+                "agent_calls": parsed["agent_calls"],
                 "execution_format_met": (peak > 1 if arm == "jev-on"
-                                         else parsed["result"] is not None and parsed["agent_calls"] == 0),
+                                         else parsed["result"] is not None
+                                         and (arm == "stock-native" or parsed["agent_calls"] == 0)),
             }
+        jev["effort"] = env.get("CLAUDE_CODE_EFFORT_LEVEL")
         jev.update(trial.route_fields(events_path(config_dir), parsed["session_id"]))
         # Values copied from the stream may hold non-finite floats, nest arbitrarily deep or
         # hold unprintable integers: unsafe fields become null and are named in metadata_dropped.
@@ -684,7 +699,7 @@ def valid_metadata(path):
 
 
 def scoring_commands(args):
-    """One command per pair of arms that ran; jev-off is always the second arm."""
+    """One command per applicable pair of arms."""
     cmds = []
     out = os.path.abspath(args.out)
     for first, second in SCORING_PAIRS:
@@ -719,7 +734,8 @@ def main(argv=None):
             argv_ = build_arm_argv(args, t["prompt"], step["arm"])
             print("#%d arm=%s task=%s run=%d" % (step["index"], step["arm"], step["task"], step["run"]))
             print("  argv: %s" % shlex.join(argv_))
-            print("  env (extra names): %s" % ", ".join(trial.arm_env_names(step["arm"], cfg, args.parallel_team)))
+            print("  env (extra names): %s" % ", ".join(trial.arm_env_names(step["arm"], cfg, args.parallel_team,
+                                                                  os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or args.effort)))
         return 0
 
     check_arm_aliases(args)
@@ -728,6 +744,10 @@ def main(argv=None):
     for step in plan:
         path = os.path.join(args.out, step["arm"], "%s__r%d" % (step["task"], step["run"]), "result.json")
         done = valid_result(path) if args.resume else None
+        # A trial recorded under another effort is not comparable: rerun it.
+        if done is not None and valid_metadata(os.path.join(os.path.dirname(path), "jev.json")).get("effort") != (
+                args.effort or os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")):
+            done = None
         if done is not None and (not args.parallel_team or
                                  "parallel_team" in valid_metadata(os.path.join(os.path.dirname(path), "jev.json"))):
             print("[%d/%d] skip (resume) %s %s r%d" % (step["index"] + 1, len(plan), step["arm"], step["task"], step["run"]))

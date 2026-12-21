@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { claudeConfigDir } from "./claude-plugins.ts";
 import { hardBan, userText } from "./claude-intent.ts";
 import { linesBackwards } from "./lines-backwards.ts";
+import { readTurn, validId } from "./claude-turn.ts";
 
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
 
@@ -19,7 +20,10 @@ export function banKey(sessionId: string, message: string): string {
  * message. A newer submission it did not answer (`prohibited: null`) supersedes an older answer.
  */
 export function recordedBan(sessionId: string, message: string): boolean | undefined {
+  if (!validId(sessionId)) return undefined;
   const key = banKey(sessionId, message);
+  const turn = readTurn(sessionId);
+  if (turn?.banKey === key) return typeof turn.prohibited === "boolean" ? turn.prohibited : undefined;
   try {
     for (const line of linesBackwards(join(claudeConfigDir(), "jev-router", "events.jsonl"), MAX_SCAN_BYTES)) {
       if (!line.includes(key)) continue;

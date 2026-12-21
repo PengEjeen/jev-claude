@@ -1,0 +1,159 @@
+import pytest
+
+from dirty_equals import IsColor
+
+
+# IsColor tests
+@pytest.mark.parametrize(
+    'color_value,dirty',
+    [
+        # Hex colors - any format
+        ('#FF5733', IsColor()),
+        ('#ff5733', IsColor()),
+        ('#F57', IsColor()),
+        ('#f57', IsColor()),
+        ('FF5733', IsColor()),
+        ('ff5733', IsColor()),
+        ('F57', IsColor()),
+        ('f57', IsColor()),
+ 
+        # Hex colors - specific format
+        ('#FF5733', IsColor('hex')),
+        ('#f57', IsColor('hex')),
+        ('FF5733', IsColor('hex')),
+        ('f57', IsColor('hex')),
+ 
+        # RGB colors - any format
+        ('rgb(255, 87, 51)', IsColor()),
+        ('rgb(255,87,51)', IsColor()),
+        ('rgb(0, 0, 0)', IsColor()),
+        ('rgb(255, 255, 255)', IsColor()),
+        ('rgb(100%, 34%, 20%)', IsColor()),
+        ('rgb(0%, 0%, 0%)', IsColor()),
+        ('rgb(100%, 100%, 100%)', IsColor()),
+ 
+        # RGB colors - specific format
+        ('rgb(255, 87, 51)', IsColor('rgb')),
+        ('rgb(255,87,51)', IsColor('rgb')),
+        ('rgb(100%, 34%, 20%)', IsColor('rgb')),
+ 
+        # HSL colors - any format
+        ('hsl(14, 100%, 60%)', IsColor()),
+        ('hsl(14,100%,60%)', IsColor()),
+        ('hsl(0, 0%, 0%)', IsColor()),
+        ('hsl(360, 100%, 100%)', IsColor()),
+        ('hsl(14deg, 100%, 60%)', IsColor()),
+        ('hsl(0deg, 0%, 0%)', IsColor()),
+ 
+        # HSL colors - specific format
+        ('hsl(14, 100%, 60%)', IsColor('hsl')),
+        ('hsl(14,100%,60%)', IsColor('hsl')),
+        ('hsl(14deg, 100%, 60%)', IsColor('hsl')),
+    ],
+)
+def test_is_color_true(color_value, dirty):
+    assert color_value == dirty
+
+
+@pytest.mark.parametrize(
+    'color_value,dirty',
+    [
+        # Invalid hex colors
+        ('#GG5733', IsColor()),
+        ('#FF57333', IsColor()),  # Too long
+        ('#FF573', IsColor()),   # Invalid length
+        ('GG5733', IsColor('hex')),
+        ('#GG5733', IsColor('hex')),
+ 
+        # Invalid RGB colors
+        ('rgb(256, 87, 51)', IsColor()),  # Value too high
+        ('rgb(-1, 87, 51)', IsColor()),   # Negative value
+        ('rgb(255, 87)', IsColor()),      # Missing component
+        ('rgb(255, 87, 51, 100)', IsColor()),  # Extra component
+        ('rgb(101%, 34%, 20%)', IsColor()),    # Percentage too high
+        ('rgb(255, 87, 51)', IsColor('hsl')),  # Wrong format
+ 
+        # Invalid HSL colors
+        ('hsl(361, 100%, 60%)', IsColor()),   # Hue too high
+        ('hsl(-1, 100%, 60%)', IsColor()),    # Negative hue
+        ('hsl(14, 101%, 60%)', IsColor()),    # Saturation too high
+        ('hsl(14, 100%, 101%)', IsColor()),   # Lightness too high
+        ('hsl(14, 100%)', IsColor()),         # Missing component
+        ('hsl(14, 100%, 60%)', IsColor('rgb')),  # Wrong format
+ 
+        # Non-string values
+        (123, IsColor()),
+        ([255, 87, 51], IsColor()),
+        ({'r': 255, 'g': 87, 'b': 51}, IsColor()),
+        (None, IsColor()),
+ 
+        # Invalid strings
+        ('not-a-color', IsColor()),
+        ('', IsColor()),
+        ('   ', IsColor()),
+        ('color: red', IsColor()),
+        ('red', IsColor()),  # Named colors not supported
+    ],
+)
+def test_is_color_false(color_value, dirty):
+    assert color_value != dirty
+
+
+def test_is_color_any_repr():
+    is_color = IsColor()
+    with pytest.raises(AssertionError):
+        assert 'not-a-color' == is_color
+    assert str(is_color) == 'IsColor(*)'
+
+
+def test_is_color_hex_repr():
+    is_color = IsColor('hex')
+    with pytest.raises(AssertionError):
+        assert 'rgb(255, 87, 51)' == is_color
+    assert str(is_color) == "IsColor('hex')"
+
+
+def test_is_color_rgb_repr():
+    is_color = IsColor('rgb')
+    with pytest.raises(AssertionError):
+        assert '#FF5733' == is_color
+    assert str(is_color) == "IsColor('rgb')"
+
+
+def test_is_color_hsl_repr():
+    is_color = IsColor('hsl')
+    with pytest.raises(AssertionError):
+        assert '#FF5733' == is_color
+    assert str(is_color) == "IsColor('hsl')"
+
+
+# Edge cases and boundary conditions
+@pytest.mark.parametrize(
+    'color_value',
+    [
+        # Boundary hex values
+        '#000000',
+        '#FFFFFF',
+        '#000',
+        '#FFF',
+ 
+        # Boundary RGB values
+        'rgb(0, 0, 0)',
+        'rgb(255, 255, 255)',
+        'rgb(0%, 0%, 0%)',
+        'rgb(100%, 100%, 100%)',
+ 
+        # Boundary HSL values
+        'hsl(0, 0%, 0%)',
+        'hsl(360, 100%, 100%)',
+        'hsl(0deg, 0%, 0%)',
+        'hsl(360deg, 100%, 100%)',
+ 
+        # Whitespace handling
+        '  #FF5733  ',
+        '  rgb(255, 87, 51)  ',
+        '  hsl(14, 100%, 60%)  ',
+    ],
+)
+def test_is_color_edge_cases(color_value):
+    assert color_value == IsColor()

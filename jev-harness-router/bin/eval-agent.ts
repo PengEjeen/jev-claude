@@ -1,5 +1,24 @@
 import { appendAll, loadArm, parseArgs, renderTable, USAGE, type Skipped } from "../src/eval-harbor.ts";
+import { loadOut, renderReport } from "../src/eval-report.ts";
 import { summarize, type Trial } from "../src/eval-metrics.ts";
+
+// One positional runner output directory (<out>/<arm>/<trial>/) prints the multi-arm report.
+const outDir = process.argv[2];
+if (process.argv.length === 3 && outDir && !outDir.startsWith("--")) {
+  try {
+    const loaded = loadOut(outDir);
+    if (loaded.trials.length === 0) {
+      console.error(`no trials under ${outDir}/<arm>/<trial>/result.json`);
+      process.exit(1);
+    }
+    console.log(renderReport(loaded.trials));
+    if (loaded.skipped.length > 0) console.log(`skipped directories: ${loaded.skipped.length}`);
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 
 let args;
 try {

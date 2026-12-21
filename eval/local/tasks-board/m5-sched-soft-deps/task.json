@@ -1,0 +1,10 @@
+{
+  "prompt": "Add soft dependencies to this task planner. Task gets a new field `after` (a tuple of task ids, default empty). `after` names tasks that this task should run after IF they are part of the same task list; ids that are not in the list are silently ignored (unlike `deps`, where an unknown id still raises ValueError). A soft dependency that is present behaves exactly like a hard one: graph.order must put the task after it, plan.schedule must start the task only when it has ended (the start time is the latest end among all hard dependencies and present soft dependencies), and a cycle that goes through present soft dependencies raises ValueError, as does a task that names itself in `after`. Ordering stays deterministic (smallest id first among ready tasks) and makespan follows from schedule. Existing behaviour and the existing function signatures must keep working. Tests run with `python3 -m unittest -q`. Standard library only.",
+  "test_cmd": [
+    "python3",
+    "-m",
+    "unittest",
+    "-q"
+  ],
+  "test_timeout_s": 120
+}

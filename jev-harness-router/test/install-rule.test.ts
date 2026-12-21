@@ -21,10 +21,20 @@ beforeEach(() => {
   outside = join(temp, `outside-${runs}`);
   mkdirSync(config, { recursive: true });
   mkdirSync(outside, { recursive: true });
+  seedSendPolicy(config);
 });
+
+/** The SendMessage policy hook sync-agents requires, as the full install registers it. */
+function seedSendPolicy(configDir: string) {
+  mkdirSync(configDir, { recursive: true });
+  const path = join(configDir, "settings.json");
+  if (existsSync(path)) return;
+  writeFileSync(path, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "SendMessage", hooks: [{ type: "command", command: `cd ${repo} && exec node bin/board-send-policy.mjs` }] }] } }));
+}
 
 /** sync-agents and uninstall run only the embedded Python, against `configDir`. */
 function install(action: "sync-agents" | "uninstall", configDir = config) {
+  seedSendPolicy(configDir);
   const result = spawnSync("bash", [installer, action], {
     env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: configDir },
     encoding: "utf8",
@@ -50,6 +60,16 @@ function snapshot(directory: string): Record<string, string> {
 }
 
 describe("install.sh superpowers rule", () => {
+  it("refuses to sync SendMessage agents without the policy hook, copying nothing", () => {
+    rmSync(join(config, "settings.json"));
+    const result = spawnSync("bash", [installer, "sync-agents"], {
+      env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 20_000,
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("policy hook is not installed");
+    expect(readdirSync(config)).toEqual([]);
+  }, 30_000);
+
   it("installs the rule into a plain config directory", () => {
     const { status } = install("sync-agents");
     expect(status).toBe(0);
@@ -120,6 +140,7 @@ describe("install.sh superpowers rule", () => {
  * on its first file copy: after its checks, before it touches the rule.
  */
 function installWithSwap(action: "sync-agents" | "uninstall") {
+  seedSendPolicy(config);
   const source = readFileSync(installer, "utf8");
   const embedded = source.slice(source.indexOf("<<'PY'\n") + "<<'PY'\n".length, source.lastIndexOf("\nPY\n"));
   const script = join(temp, `embedded-${runs}.py`);
@@ -225,7 +246,7 @@ function fakeInstall(claude: "missing" | "ok" | "fail", env: Record<string, stri
   writeFileSync(join(base, "skills/creative-web-development/SKILL.md"), "skill\n");
   writeFileSync(join(fake, "package.json"), "{}\n");
   writeFileSync(join(fake, ".env"), "INFERENCE_API_KEY=test\n");
-  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts"]) writeFileSync(join(fake, "bin", script), "");
+  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts", "board-post-tool.mjs", "board-send-policy.mjs"]) writeFileSync(join(fake, "bin", script), "");
   for (const name of ["jev-explorer", "jev-builder", "jev-architect", "jev-researcher", "jev-reviewer"]) {
     writeFileSync(join(fake, ".claude/agents", `${name}.md`), readFileSync(join(repo, ".claude/agents", `${name}.md`)));
   }
@@ -303,4 +324,48 @@ describe("install.sh install", () => {
     expect(result.status).toBe(0);
     expect(skillGroups()).toHaveLength(0);
   }, 30_000);
+
+  it("registers the board hooks, upgrades the old jev-.* group in place, and uninstall removes them", () => {
+    const settingsPath = join(config, "settings.json");
+    const old = { hooks: { SubagentStart: [{ matcher: "jev-.*", hooks: [{ type: "command", command: `cd ${join(temp, `checkout-${runs}`, "jev-harness-router")} && exec ./node_modules/.bin/tsx bin/claude-handoff.ts` }] }] } };
+    writeFileSync(settingsPath, JSON.stringify(old));
+    expect(fakeInstall("ok").status).toBe(0);
+    const hooks = () => JSON.parse(readFileSync(settingsPath, "utf8")).hooks ?? {};
+    const find = (event: string, file: string) => (hooks()[event] ?? []).filter(
+      (group: { hooks: { command: string }[] }) => group.hooks.some(hook => hook.command.includes(`bin/${file}`)));
+    const start = find("SubagentStart", "claude-handoff.ts");
+    expect(start).toHaveLength(1);
+    expect(start[0].matcher).toBeUndefined();
+    const post = find("PostToolUse", "board-post-tool.mjs");
+    expect(post).toHaveLength(1);
+    expect(post[0].matcher).toBeUndefined();
+    expect(post[0].hooks[0].command).toContain("exec node bin/board-post-tool.mjs");
+    const send = find("PreToolUse", "board-send-policy.mjs");
+    expect(send).toHaveLength(1);
+    expect(send[0].matcher).toBe("SendMessage");
+    expect(send[0].hooks[0].command).toContain("exec node bin/board-send-policy.mjs");
+    const result = spawnSync("bash", [join(temp, `checkout-${runs}`, "install.sh"), "uninstall"], {
+      env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 20_000,
+    });
+    expect(result.status).toBe(0);
+    expect(find("SubagentStart", "claude-handoff.ts")).toHaveLength(0);
+    expect(find("PostToolUse", "board-post-tool.mjs")).toHaveLength(0);
+    expect(find("PreToolUse", "board-send-policy.mjs")).toHaveLength(0);
+  }, 30_000);
+});
+
+describe("saved workflows", () => {
+  it("installs with a backup of a differing file, and uninstall removes only the untouched copy", () => {
+    const target = join(config, "workflows", "jev-fanout.js");
+    mkdirSync(join(config, "workflows"));
+    writeFileSync(target, "// mine");
+    expect(install("sync-agents").status).toBe(0);
+    expect(readFileSync(target, "utf8")).toBe(readFileSync(join(repo, "workflows", "jev-fanout.js"), "utf8"));
+    expect(readdirSync(join(config, "workflows")).some(n => n.startsWith("jev-fanout.js.jev-backup-"))).toBe(true);
+    expect(install("uninstall").status).toBe(0);
+    expect(existsSync(target)).toBe(false);
+    writeFileSync(target, "// edited");
+    install("uninstall");
+    expect(readFileSync(target, "utf8")).toBe("// edited");
+  });
 });

@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTING_MARKER } from "../src/claude-fork-claim.ts";
+import { takeDispatch } from "../src/claude-dispatch.ts";
 
 /** Auto mode rejects a call whose input a hook changed, so there the fork hook may only add context or deny. */
 
@@ -63,14 +64,14 @@ const forkEvents = () => readFileSync(join(config, "jev-router", "events.jsonl")
   .trim().split("\n").map(line => JSON.parse(line)).filter(row => row.event === "fork");
 
 let calls = 0;
-function fork(toolInput: object, { preload = offline, mode = "auto", userSaid = "구현해줘" } = {}) {
+function fork(toolInput: object, { preload = offline, mode = "auto", userSaid = "구현해줘", extra = {} as object } = {}) {
   const transcript = join(config, "session.jsonl");
   writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "test", message: { content: userSaid } }));
   const result = spawnSync(join(repo, "node_modules/.bin/tsx"), ["--import", pathToFileURL(preload).href, "bin/claude-fork.ts"], {
     cwd: repo,
     input: JSON.stringify({
       tool_input: toolInput, cwd: project, session_id: "test", transcript_path: transcript,
-      permission_mode: mode, tool_use_id: `toolu_${++calls}`,
+      permission_mode: mode, tool_use_id: `toolu_${++calls}`, ...extra,
     }),
     env: { ...process.env, HOME: config, CLAUDE_CONFIG_DIR: config, MOCK: "0", JEV_PROVIDER: "inference", INFERENCE_API_KEY: "test-key" },
     encoding: "utf8",
@@ -249,5 +250,27 @@ describe("agents retained under their old names", () => {
       env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 10_000,
     });
     expect(result.stdout).toContain(`escalation to ${next}`);
+  }, 15_000);
+});
+
+describe("the dispatch queue from the fork hook", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const take = (session: string, type = "jev-builder") => { vi.stubEnv("CLAUDE_CONFIG_DIR", config); return takeDispatch(session, type); };
+
+  it("queues a repeated delivery of one call once", () => {
+    fork(builder, { extra: { tool_use_id: "toolu_same" } });
+    fork(builder, { extra: { tool_use_id: "toolu_same" } });
+    expect([take("test"), take("test")]).toEqual([builder.prompt, undefined]);
+  }, 30_000);
+
+  it("leaves a denied call's task line unclaimable", () => {
+    failures(1);
+    expect(denied(fork(builder))).toBe(true);
+    expect(take("test")).toBeUndefined();
+  }, 15_000);
+
+  it.each([123, "unknown", undefined])("queues nothing under the session id %j", (id) => {
+    fork(builder, { extra: { session_id: id } });
+    expect(existsSync(join(config, "jev-router", "handoffs"))).toBe(false);
   }, 15_000);
 });

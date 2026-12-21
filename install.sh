@@ -20,6 +20,7 @@ jev_python() {
 python3 - "$ROOT" "$ACTION" "$@" <<'PY'
 import json
 import os
+import re
 import sys
 import errno
 import shlex
@@ -42,6 +43,9 @@ state_dir = home / "jev-router"
 manifest_path = state_dir / "install.json"
 
 local_settings = root / ".claude/settings.local.json"
+
+workflows_src = root / "workflows"
+workflows_dir = home / "workflows"
 
 rule_source = root / "rules/superpowers.md"
 rule_path = home / "rules/superpowers.md"
@@ -95,7 +99,9 @@ scripts = [
     ("PostToolUseFailure", "Agent|Task", "claude-result.ts"),
     ("PostToolUse", "SubagentHandback", "claude-handoff.ts"),
     ("SubagentStop", None, "claude-handoff.ts"),
-    ("SubagentStart", "jev-.*", "claude-handoff.ts"),
+    ("SubagentStart", None, "claude-handoff.ts"),
+    ("PostToolUse", None, "board-post-tool.mjs"),
+    ("PreToolUse", "SendMessage", "board-send-policy.mjs"),
     ("PostToolUse", "Skill", "claude-result.ts"),
 ]
 
@@ -295,6 +301,11 @@ if action == "status":
         status = "MISSING" if not installed.is_file() else "OK" if digest(installed) == digest(source) else "OUTDATED OR CUSTOMIZED"
         print(f"{name}: {status}")
 
+    for src in sorted(workflows_src.glob("*.js")):
+        dst = workflows_dir / src.name
+        status = "MISSING" if not dst.is_file() else "OK" if digest(dst) == digest(src) else "OUTDATED OR CUSTOMIZED"
+        print(f"workflow {src.stem}: {status}")
+
     status = "MISSING" if not rule_path.is_file() else "OK" if rule_path.read_bytes() == render_rule() else "OUTDATED OR CUSTOMIZED"
     print(f"superpowers rule: {status}")
 
@@ -341,6 +352,14 @@ if action == "uninstall":
         else:
             print("Preserved modified rule: superpowers")
 
+    for src in sorted(workflows_src.glob("*.js")):
+        dst = workflows_dir / src.name
+        if dst.is_file() and digest(dst) == digest(src):
+            dst.unlink()
+            print(f"Removed workflow: {src.stem}")
+        elif dst.exists():
+            print(f"Preserved modified workflow: {src.stem}")
+
     removed = False
     for name, original_hash in owned_skill.items():
         path = skill_dir / name
@@ -369,6 +388,32 @@ if action != "sync-agents":
     for _, _, script in scripts:
         if not (root / "bin" / script).is_file():
             raise SystemExit(f"Missing hook: {script}")
+else:
+    # Agents that may send messages are safe only behind the policy hook; refuse before copying anything.
+    # The hook counts only if its script exists in the checkout its command changes into (no stale registration).
+    # shortcut: checks the command's shape and script file, not that it runs it; a hand-edited settings file can defeat it.
+    def runs_send_policy(hook):
+        try:
+            words = shlex.split(hook.get("command", ""))
+        except ValueError:
+            return False
+        return (is_managed(hook) and words[:1] == ["cd"] and len(words) > 1
+                and "bin/board-send-policy.mjs" in words
+                and (Path(words[1]) / "bin/board-send-policy.mjs").is_file())
+
+    send_guarded = any(
+        runs_send_policy(h)
+        for group in load_json(settings_path).get("hooks", {}).get("PreToolUse", [])
+        if group.get("matcher") == "SendMessage"
+        for h in group.get("hooks", [])
+    )
+    sends = any(
+        re.search(r"^tools:.*\bSendMessage\b", (root / ".claude/agents" / f"{name}.md").read_text(), re.M)
+        for name in agents if (root / ".claude/agents" / f"{name}.md").is_file()
+    )
+    if sends and not send_guarded:
+        raise SystemExit("The agents can use SendMessage but the SendMessage policy hook is not installed in "
+                         f"{settings_path}. Run the full install (./install.sh install) first. No changes made.")
 
 for name in agents:
     src = root / ".claude/agents" / f"{name}.md"
@@ -527,6 +572,15 @@ try:
                 temporary.unlink()
         skill_updated = True
     print(f"{'Installed' if skill_updated else 'Current'} skill: {skill_name}")
+    for src in sorted(workflows_src.glob("*.js")):
+        dst = workflows_dir / src.name
+        if dst.is_file() and digest(dst) == digest(src):
+            continue
+        workflows_dir.mkdir(parents=True, exist_ok=True)
+        backup(dst)
+        shutil.copy2(src, dst)
+        print(f"Installed workflow: {src.stem}")
+
     original_skill = owned_skill
     owned_skill = {name: digest(skill_dir / name) for name in skill_files}
 
@@ -555,7 +609,7 @@ for event, matcher, script in scripts:
         f"cd {shlex.quote(str(root))} && "
         "JEV_PROVIDER=none "
         "MOCK=0 "
-        f"exec ./node_modules/.bin/tsx bin/{script}"
+        + (f"exec node bin/{script}" if script.endswith(".mjs") else f"exec ./node_modules/.bin/tsx bin/{script}")
     )
 
     group = {
@@ -594,6 +648,7 @@ print("\n=== JEV Global Installation Complete ===")
 print("Settings:", settings_path)
 print("Agents:", agents_dir)
 print("Skill:", skill_dir)
+print("Workflows:", workflows_dir)
 print("Provider: Inference.sh")
 print("Model: autotrust/jev-27b-vl")
 if os.environ.get("JEV_SUPERPOWERS_STATUS"):

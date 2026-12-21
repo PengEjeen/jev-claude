@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { exitAfterFlush, loadEnv } from "./util.ts";
 import { routeClaudeTask, useSkill } from "../src/claude-routing.ts";
 import { checkoutOf, record, worstQaFail } from "../src/claude-telemetry.ts";
@@ -5,18 +6,34 @@ import { agentTools, isReadOnlyAgent, readOnlyAgent, roleOf } from "../src/claud
 import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
 import { userBan } from "../src/claude-ban.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
+import { routeModel, type ModelRoute } from "../src/claude-model-route.ts";
+import { directGuard } from "../src/claude-strategy.ts";
+import { claimDispatch, recordDispatch } from "../src/claude-dispatch.ts";
 
 loadEnv();
 
 /** After this many failed QA runs in a row, a stronger model is no longer the answer. */
 const STOP_AFTER = 3;
 
+// The id of this call's queued task line; a denied or retyped call must not leave it claimable.
+let queued = "";
+let queuedType = "";
+let session: unknown;
+
 function reply(output: Record<string, unknown>) {
+  const updated = output.updatedInput as { subagent_type?: string; prompt?: string } | undefined;
+  if (updated?.subagent_type && updated.subagent_type !== queuedType) {
+    claimDispatch(session, queued);
+    // A new id per type, so a repeated delivery of this call is still recorded once.
+    queued = `${queued}/${updated.subagent_type}`;
+    recordDispatch(session, queued, queuedType = updated.subagent_type, updated.prompt);
+  }
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...output } }));
 }
 
 function deny(reason: string) {
   console.error(`[JEV FORK] denied: ${reason}`);
+  claimDispatch(session, queued);
   reply({ permissionDecision: "deny", permissionDecisionReason: reason });
 }
 
@@ -40,6 +57,13 @@ async function main() {
   const task = String(tool.prompt ?? "").trim();
 
   const sessionId = input.session_id ?? "unknown";
+  // The turn and dispatch helpers get only a real id: "" names no session, so they share nothing.
+  const ownSession: string = typeof input.session_id === "string" ? input.session_id : "";
+  // Before any path below: the SubagentStart hook reads this to say what the agent works on.
+  session = ownSession;
+  queuedType = previousAgent;
+  queued = typeof input.tool_use_id === "string" && input.tool_use_id ? input.tool_use_id : randomUUID();
+  recordDispatch(ownSession, queued, previousAgent, tool.prompt);
   const cwd = input.cwd ?? process.cwd();
   const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
   // Auto mode rejects a call whose input a hook changed after its review, so here the hook
@@ -49,13 +73,41 @@ async function main() {
   // A ban on changes is enforced by the worker's tool list, not by asking it nicely. The
   // user's message counts as the prompt hook's classifier answered it, else by the regex. The
   // task is classified only on the routed path below; until then the regex stands in.
-  const latestUser = latestClaudeUserMessage(transcript, sessionId);
-  let banned = userBan(sessionId, latestUser) || hardBan(task);
+  const latestUser = latestClaudeUserMessage(transcript, ownSession);
+  const userBanned = userBan(ownSession, latestUser);
+  let banned = userBanned || hardBan(task);
+
+  // Soft guard against agents on a simple turn: ban paths decide first, a resume or a non-jev agent is not judged.
+  const guard = directGuard(ownSession, banned ? "ban" : tool.resume ? "resume" : previousAgent.startsWith("jev-") ? undefined : "not-jev");
+  const guardField = { directGuard: guard.verdict };
+  if (guard.reason) {
+    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, source: "direct-guard", ...guardField });
+    deny(guard.reason);
+    return;
+  }
+
+  // Per-call model and effort. In auto mode the decision is only logged, as the input is never rewritten.
+  const modelRoute = (agent: string, readOnly: boolean, streak: number) => routeModel({
+    agent, prompt: task.split(ROUTING_MARKER)[0]!, failStreak: streak, readOnly,
+    explicitModel: tool.model, explicitEffort: tool.effort,
+  });
+  const routeFields = (r: ModelRoute) => ({ ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }) });
+  const routeLog = (r: ModelRoute) => ({
+    routedModel: r.model, routedEffort: r.effort, modelReason: r.reason, modelApplied: r.applied && !auto,
+  });
+  // For agents the routing below leaves alone: only model and effort may change.
+  const modelOnly = (agent: string) => {
+    const r = modelRoute(agent, false, 0);
+    if (tool.resume || !task || !r.applied) return;
+    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, selectedAgent: agent, source: "model-only", ...guardField, ...routeLog(r) });
+    if (!auto) reply({ updatedInput: { ...tool, ...routeFields(r) } });
+  };
 
   // jev-reviewer has a shell, so the tool list cannot enforce the user's ban on changes for it.
   // Only what the user said counts: a lead that tells the reviewer not to edit is just repeating its role.
   if (previousAgent === "jev-reviewer") {
-    if (userBan(sessionId, latestUser)) deny('Changes are forbidden and jev-reviewer has a shell. jev-architect has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-architect".');
+    if (userBanned) deny('Changes are forbidden and jev-reviewer has a shell. jev-architect has none, so run git diff or git show yourself, paste the output into the prompt (or save it outside the repository, in the session scratchpad or a temp dir, and name that path), and repeat the review with subagent_type: "jev-architect".');
+    else modelOnly(previousAgent);
     return;
   }
 
@@ -70,7 +122,10 @@ async function main() {
   // tools (a call without subagent_type runs general-purpose) still goes to a read-only worker.
   const role = roleOf(previousAgent);
   if (!["jev-explorer", "jev-builder", "jev-architect"].includes(role)) {
-    if (!banned || (previousAgent && isReadOnlyAgent(cwd, previousAgent))) return;
+    if (!banned || (previousAgent && isReadOnlyAgent(cwd, previousAgent))) {
+      if (role === "jev-researcher") modelOnly(previousAgent);
+      return;
+    }
     const name = previousAgent || "general-purpose";
     const worker = readOnlyAgent(cwd, ["jev-architect", "jev-explorer"]);
     if (!worker) deny(`Changes are forbidden and ${name} may have write tools, but neither jev-architect nor jev-explorer is defined with read-only tools.`);
@@ -134,9 +189,10 @@ async function main() {
   );
 
   // The outcome for a call whose only possible change is the model.
-  const finish = (escalated: boolean, asked: boolean, context: Record<string, unknown>) => {
+  const finish = (escalated: boolean, asked: boolean, context: Record<string, unknown>, r: ModelRoute) => {
     if (asked) return denyForOpus();
-    const output = { ...(escalated && !auto ? { updatedInput: { ...tool, model: "opus" } } : {}), ...context };
+    const fields = auto ? {} : { ...(escalated ? { model: "opus" } : {}), ...routeFields(r) };
+    const output = { ...(Object.keys(fields).length ? { updatedInput: { ...tool, ...fields } } : {}), ...context };
     if (Object.keys(output).length) reply(output);
   };
 
@@ -158,9 +214,10 @@ async function main() {
       previousAgent,
       selectedAgent: previousAgent,
       source: "preserved",
+      ...guardField,
       ...escalationFields(escalated, asked),
     });
-    finish(escalated, asked, context);
+    finish(escalated, asked, context, { reason: "preserved", applied: false });
     return;
   }
 
@@ -172,6 +229,7 @@ async function main() {
     sessionId,
     "fork",
     transcript,
+    { latestUser, userBanned },
   );
   const { route, agent, candidateTools, candidateSkill, skillDropReason, readOnly, disableQa, statusQuery } = routed;
   // The classifier has now read the task: its answer on a ban replaces the regex's guess.
@@ -183,15 +241,18 @@ async function main() {
   if (route.source === "fallback" && !restricted) {
     const { escalated, context } = escalation(previousAgent, readOnly || readsOnly());
     const asked = asksForOpus(escalated);
+    const r = modelRoute(previousAgent, readOnly || readsOnly(), escalated ? failStreak : 0);
     record("fork", {
       sessionId,
       toolUseId: input.tool_use_id,
       previousAgent,
       selectedAgent: previousAgent,
       source: route.source,
+      ...guardField,
       ...escalationFields(escalated, asked),
+      ...routeLog(r),
     });
-    finish(escalated, asked, context);
+    finish(escalated, asked, context, r);
     return;
   }
 
@@ -212,6 +273,7 @@ async function main() {
   if (skill && !tools.includes("Skill")) tools.push("Skill");
   const { escalated, context } = escalation(selectedAgent, readOnly);
   const asked = asksForOpus(escalated);
+  const r = modelRoute(selectedAgent, readOnly, escalated ? failStreak : 0);
 
   record("fork", {
     sessionId,
@@ -220,7 +282,9 @@ async function main() {
     recommendedAgent: agent,
     selectedAgent,
     source: route.source,
+    ...guardField,
     ...escalationFields(escalated, asked),
+    ...routeLog(r),
     candidateSkill,
     skill,
     skillDropReason:
@@ -249,6 +313,7 @@ async function main() {
   const updatedInput = {
     ...tool,
     ...(escalated ? { model: "opus" } : {}),
+    ...routeFields(r),
     subagent_type: selectedAgent,
     prompt: [
       task,

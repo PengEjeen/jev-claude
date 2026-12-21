@@ -97,6 +97,19 @@ describe("Claude Code runner selection", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("takes the fork's ban answer as given, without looking the user's message up again", async () => {
+    stubInference([]);
+    const root = mkdtempSync(join(tmpdir(), "jev-route-"));
+    try {
+      const transcript = join(root, "session.jsonl");
+      writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "test", message: { content: "코드는 수정하지 마" } }));
+      const given = await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "fork", transcript, { latestUser: undefined, userBanned: false });
+      expect(given.banned).toBe(false);
+      const banned = await routeClaudeTask("Fix the failing parser test", process.cwd(), "test", "fork", undefined, { latestUser: "Fix it", userBanned: true });
+      expect(banned.banned).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("does not pick Codex verification when the user turns QA off", async () => {
     stubInference(["tool::CodexVerify"]);
     const decision = await routeClaudeTask("no qa, check the regression in the parser", process.cwd(), "test", "prompt");

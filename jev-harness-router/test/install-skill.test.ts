@@ -21,7 +21,16 @@ const put = (base: string, path: string, text: string) => {
 const read = (path: string) => readFileSync(join(installed, path), "utf8");
 const has = (path: string) => existsSync(join(installed, path));
 
+/** sync-agents refuses without the SendMessage policy hook the full install registers. */
+function seedSendPolicy() {
+  const path = join(config, "settings.json");
+  if (existsSync(path)) return;
+  mkdirSync(config, { recursive: true });
+  writeFileSync(path, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "SendMessage", hooks: [{ type: "command", command: `cd ${join(temp, "repo/jev-harness-router")} && exec node bin/board-send-policy.mjs` }] }] } }));
+}
+
 function run(action: string, ok = true) {
+  if (action === "sync-agents") seedSendPolicy();
   const result = spawnSync("bash", [join(temp, "repo/install.sh"), action], {
     encoding: "utf8",
     env: {
@@ -61,6 +70,13 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(temp, { recursive: true, force: true }));
+
+describe("sync-agents policy guard", () => {
+  it("refuses a registration whose policy script is missing from the checkout", () => {
+    rmSync(join(temp, "repo/jev-harness-router/bin/board-send-policy.mjs"));
+    expect(run("sync-agents", false)).toContain("policy hook is not installed");
+  });
+});
 
 describe.each(["install", "sync-agents"])("%s of the skill", action => {
   it("copies the tree without node_modules, dist or shots, and records hashes", () => {

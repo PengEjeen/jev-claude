@@ -161,7 +161,7 @@ describe("installed Claude plugin capabilities", () => {
     expect(result.fallbackPlugins).toEqual({
       skills: expect.arrayContaining(["ecc:review"]),
       agents: ["ecc:typescript-reviewer"],
-      mcpServers: ["ecc:chrome-devtools"],
+      mcpServers: ["ecc:chrome-devtools (mcp__plugin_ecc_chrome-devtools__*)"],
       tools: [],
     });
   });

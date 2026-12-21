@@ -6,16 +6,20 @@ import math
 import re
 from datetime import datetime, timezone
 
-DEFAULT_ARMS = ["jev-off", "jev-on", "jev-on-noqa"]
-PARALLEL_ARMS = ["stock", "jev-on"]
+DEFAULT_ARMS = ["jev-off", "jev-on-noboard", "jev-on"]
+PARALLEL_ARMS = ["stock", "stock-native", "jev-on"]
 
 # Extra environment per arm. Names are fixed; the values are what the harness reads.
 ARM_ENV = {
     "jev-off": {"JEV_DISABLED": "1"},
     "jev-on": {},
+    "jev-on-noboard": {"JEV_BOARD_DISABLED": "1"},
     "jev-on-noqa": {"JEV_CODEX_DISABLED": "1"},
     # Like jev-off, and user-level settings, hooks, rules, agents and skills are left out.
     "stock": {"JEV_DISABLED": "1"},
+    # Claude Code's own subagent/workflow tools stay enabled (parallel-team); user-level settings come
+    # from its config dir (see make_native_config.py), so no --setting-sources.
+    "stock-native": {"JEV_DISABLED": "1"},
 }
 
 # The solo arm's execution instructions. The review step matches the one the JEV lead gets from
@@ -23,6 +27,13 @@ ARM_ENV = {
 # itself because delegation tools are disabled. Neither arm runs Codex QA.
 SOLO_INSTRUCTIONS = (
     "Implement and verify the task yourself. Work as a single agent. "
+    "Before you report done, review your own diff as a code reviewer would: correctness against "
+    "the requirements, security, concurrency and missing tests. Then fix every real problem you "
+    "find and run the tests again."
+)
+
+# stock-native keeps only the review step: the session decides by itself whether to delegate.
+NATIVE_INSTRUCTIONS = (
     "Before you report done, review your own diff as a code reviewer would: correctness against "
     "the requirements, security, concurrency and missing tests. Then fix every real problem you "
     "find and run the tests again."
@@ -43,7 +54,7 @@ DEFAULT_ALLOWED_TOOLS = ",".join([
     "Bash(cd:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
     "Bash(grep:*)", "Bash(find:*)", "Bash(sort:*)", "Bash(diff:*)", "Bash(sed:*)",
     "Bash(mkdir:*)", "Bash(cp:*)", "Bash(python:*)", "Bash(pytest:*)",
-    "Agent", "Task", "Read", "Edit", "Write", "Glob", "Grep", "Skill",
+    "Agent", "Task", "Workflow", "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ])
 
 DEFAULT_PERMISSION_MODE = "acceptEdits"
@@ -102,7 +113,9 @@ def build_argv(claude_bin, prompt, model, max_turns, permission_mode, allowed_to
     argv += ARM_ARGS.get(arm, [])
     if parallel_team and arm == "stock":
         argv += ["--append-system-prompt", SOLO_INSTRUCTIONS,
-                 "--disallowedTools", "Agent,Task,TeamCreate"]
+                 "--disallowedTools", "Agent,Task,TeamCreate,Workflow"]
+    elif parallel_team and arm == "stock-native":
+        argv += ["--append-system-prompt", NATIVE_INSTRUCTIONS]
     return argv
 
 
@@ -119,8 +132,10 @@ def arm_env(arm, parallel_team=False):
     return env
 
 
-def arm_env_names(arm, config_dir, parallel_team=False):
+def arm_env_names(arm, config_dir, parallel_team=False, effort=None):
     names = sorted(arm_env(arm, parallel_team))
+    if effort:
+        names.append("CLAUDE_CODE_EFFORT_LEVEL")
     if config_dir:
         names.append("CLAUDE_CONFIG_DIR")
     names.append("DISABLE_AUTOUPDATER")
@@ -128,7 +143,7 @@ def arm_env_names(arm, config_dir, parallel_team=False):
 
 
 # Switches owned by the arms: whatever the parent exports must never reach a child.
-ARM_SWITCHES = ("JEV_DISABLED", "JEV_CODEX_DISABLED")
+ARM_SWITCHES = ("JEV_DISABLED", "JEV_CODEX_DISABLED", "JEV_BOARD_DISABLED")
 
 
 def inherited_switches(base_env):
@@ -548,7 +563,7 @@ def build_result(task_id, run, started_at, finished_at, agent_started, agent_fin
         "finished_at": finished_at,
         "agent_execution": {"started_at": agent_started, "finished_at": agent_finished},
         "agent_result": agent_result,
-        "verifier_result": None if errored_reason or reward is None else {"rewards": {"reward": reward}},
+        "verifier_result": None if reward is None else {"rewards": {"reward": reward}},
         "exception_info": exception,
     }
 
