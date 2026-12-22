@@ -9,7 +9,7 @@ attempts=${2:-1}
 shift 2 || true
 arms=("$@")
 [ ${#arms[@]} -gt 0 ] || arms=(jev-off jev-on)
-model=${JEV_HARBOR_MODEL:-anthropic/claude-opus-5-5}
+model=${JEV_HARBOR_MODEL:-anthropic/claude-opus-5-6}
 env_file=${JEV_HARBOR_ENV:-$HOME/.jev-harbor.env}
 out=${JEV_HARBOR_OUT:-/tmp/jev-harbor-jobs}
 

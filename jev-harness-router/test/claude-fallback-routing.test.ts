@@ -17,12 +17,12 @@ const route = (prompt: string) => routeClaudeTask(prompt, temp, "test", "prompt"
 
 describe("fallback tier for Korean prompts", () => {
   it.each([
-    ["이 코드 리뷰해줘", "claude-opus-5-5"],
-    ["아키텍처 설계 검토", "claude-opus-5-5"],
-    ["실패 원인 분석", "claude-opus-5-5"],
-    ["파서 버그 수정", "claude-sonnet-5-5"],
-    ["테스트 추가", "claude-sonnet-5-5"],
-    ["함수 리팩터", "claude-sonnet-5-5"],
+    ["이 코드 리뷰해줘", "claude-opus-5-6"],
+    ["아키텍처 설계 검토", "claude-opus-5-6"],
+    ["실패 원인 분석", "claude-opus-5-6"],
+    ["파서 버그 수정", "claude-sonnet-5-6"],
+    ["테스트 추가", "claude-sonnet-5-6"],
+    ["함수 리팩터", "claude-sonnet-5-6"],
   ])("%s", async (prompt, model) => {
     const decision = await route(prompt);
     expect(decision.route.source).toBe("fallback");
@@ -32,21 +32,21 @@ describe("fallback tier for Korean prompts", () => {
 
 describe("fallback agent recommendation", () => {
   it.each([
-    ["Please review this change", "jev-reviewer", "claude-opus-5-5"],
-    ["코드 검토 해줘", "jev-reviewer", "claude-opus-5-5"],
-    ["전체 프로세스 검증좀 해봐라 superpower부터 각 에이전트들 까지 코드 돌려보라는게 아냐 너 코드검토 가능하잖아", "jev-reviewer", "claude-opus-5-5"],
-    ["research the latest version of vitest and compare libraries", "jev-researcher", "claude-sonnet-5-5"],
-    ["선행 사례 조사해줘", "jev-researcher", "claude-sonnet-5-5"],
-    ["Fix the failing parser test", "jev-builder", "claude-sonnet-5-5"],
-    ["구현하고 리뷰해줘", "jev-architect", "claude-opus-5-5"],
-    ["입력 검증 로직 넣어줘", "jev-builder", "claude-sonnet-5-5"],
-    ["Change the review page layout", "jev-builder", "claude-sonnet-5-5"],
-    ["Update the docs for the retry option", "jev-builder", "claude-sonnet-5-5"],
-    ["최신 버전으로 업그레이드해줘", "jev-builder", "claude-sonnet-5-5"],
+    ["Please review this change", "jev-reviewer", "claude-opus-5-6"],
+    ["코드 검토 해줘", "jev-reviewer", "claude-opus-5-6"],
+    ["전체 프로세스 검증좀 해봐라 superpower부터 각 에이전트들 까지 코드 돌려보라는게 아냐 너 코드검토 가능하잖아", "jev-reviewer", "claude-opus-5-6"],
+    ["research the latest version of vitest and compare libraries", "jev-researcher", "claude-sonnet-5-6"],
+    ["선행 사례 조사해줘", "jev-researcher", "claude-sonnet-5-6"],
+    ["Fix the failing parser test", "jev-builder", "claude-sonnet-5-6"],
+    ["구현하고 리뷰해줘", "jev-architect", "claude-opus-5-6"],
+    ["입력 검증 로직 넣어줘", "jev-builder", "claude-sonnet-5-6"],
+    ["Change the review page layout", "jev-builder", "claude-sonnet-5-6"],
+    ["Update the docs for the retry option", "jev-builder", "claude-sonnet-5-6"],
+    ["최신 버전으로 업그레이드해줘", "jev-builder", "claude-sonnet-5-6"],
     // The leading verb is the ask; "fix" and "build" here only name what is reviewed or researched.
-    ["Review the parser fix", "jev-reviewer", "claude-opus-5-5"],
-    ["Research the latest build tools", "jev-researcher", "claude-sonnet-5-5"],
-    ["Fix the parser and update its review notes", "jev-builder", "claude-sonnet-5-5"],
+    ["Review the parser fix", "jev-reviewer", "claude-opus-5-6"],
+    ["Research the latest build tools", "jev-researcher", "claude-sonnet-5-6"],
+    ["Fix the parser and update its review notes", "jev-builder", "claude-sonnet-5-6"],
   ])("%s", async (prompt, agent, model) => {
     const decision = await route(prompt);
     expect(decision.route.source).toBe("fallback");

@@ -15,7 +15,7 @@ configuration directory are not supported).
 ## What it measures
 
 Whether the JEV harness changes task outcome, cost, tokens and turns for the same model.
-The model id must be a full pinned id (`claude-sonnet-5-5`); bare aliases such as `opus`,
+The model id must be a full pinned id (`claude-sonnet-5-6`); bare aliases such as `opus`,
 `sonnet`, `haiku` are rejected so runs stay comparable.
 
 ## Arms
@@ -193,7 +193,7 @@ group is killed and the pipes are closed after a short grace period.
 
 ```
 python3 eval/local/run.py --tasks eval/local/tasks-example --out runs/pilot \
-    --model claude-sonnet-5-5 --runs 3 \
+    --model claude-sonnet-5-6 --runs 3 \
     --config-dir jev-off=/path/cfg-off --config-dir jev-on=/path/cfg-on --config-dir jev-on-noqa=/path/cfg-noqa
 ```
 
@@ -211,7 +211,7 @@ Dry run (prints order, arm, task, run, exact argv and extra env names; runs noth
 
 ```
 python3 eval/local/run.py --tasks eval/local/tasks-example --out /tmp/local-dry \
-    --model claude-sonnet-5-5 --dry-run
+    --model claude-sonnet-5-6 --dry-run
 ```
 
 Errors: a trial is `errored` (verifier_result null, not tested) when the

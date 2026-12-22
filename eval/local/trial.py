@@ -78,7 +78,7 @@ def validate_model(model):
     """Return an error string when `model` is not a pinned full model id, else None."""
     m = (model or "").strip()
     if not m or m.lower() in MODEL_ALIASES or m.lower().startswith(("opus[", "sonnet[", "haiku[")):
-        return "model must be a full model id (e.g. claude-sonnet-5-5), not the alias %r" % model
+        return "model must be a full model id (e.g. claude-sonnet-5-6), not the alias %r" % model
     if "-" not in m or not any(ch.isdigit() for ch in m):
         return "model %r does not look like a full model id" % model
     return None

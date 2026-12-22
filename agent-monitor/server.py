@@ -65,7 +65,9 @@ USAGE_WINDOW_SECONDS = 5 * 60 * 60
 # (input, output, cache_read). Cache-write prices are not documented here, so cache-creation tokens are never priced.
 # A model missing from this table, or with cache_read None, is shown as tokens only for that part.
 PRICE_ESTIMATE_PER_MTOK = {
+    'claude-opus-5-6': (4.00, 20.00, 0.20),
     'claude-opus-5-5': (4.00, 20.00, 0.20),
+    'claude-sonnet-5-6': (2.00, 10.00, 0.10),
     'claude-sonnet-5-5': (2.00, 10.00, 0.10),
     'claude-haiku-5-5': (0.10, 0.50, None),
 }

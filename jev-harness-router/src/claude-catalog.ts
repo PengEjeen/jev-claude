@@ -52,8 +52,8 @@ export function createClaudeCandidates(cwd: string, includeCodex = false, messag
     ...DEFAULT_CATALOG.spec,
     models: DEFAULT_CATALOG.spec.models.map(model =>
       model.tier === "fast" ? { ...model, id: "claude-haiku-5-5", label: "Haiku 5.5", price: { input: 0.10, output: 0.50 } } :
-      model.tier === "balanced" ? { ...model, id: "claude-sonnet-5-5", label: "Sonnet 5.5" } :
-      model.tier === "deep" ? { ...model, id: "claude-opus-5-5", label: "Opus 5.5" } :
+      model.tier === "balanced" ? { ...model, id: "claude-sonnet-5-6", label: "Sonnet 5.6" } :
+      model.tier === "deep" ? { ...model, id: "claude-opus-5-6", label: "Opus 5.6" } :
       model),
     tools,
     skills: Object.fromEntries(shortlist(discovered.skills, message, 64)),

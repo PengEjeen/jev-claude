@@ -115,7 +115,7 @@ Set `MODEL` to one pinned model id and use the same for both arms; set `ENV_FILE
 
 ```bash
 cd /home/pengejeen/jev-claude
-MODEL=anthropic/claude-sonnet-5-5
+MODEL=anthropic/claude-sonnet-5-6
 ENV_FILE=$HOME/.config/jev-eval.env
 JOBS=$PWD/eval/harbor/jobs
 set -a; . "$ENV_FILE"; set +a
@@ -186,7 +186,7 @@ Every other prompt gets the block, whose `Source:` line is the router's decision
 
 ```bash
 cd /home/pengejeen/jev-claude
-MODEL=anthropic/claude-sonnet-5-5
+MODEL=anthropic/claude-sonnet-5-6
 JOBS=$PWD/eval/harbor/jobs
 export PYTHONPATH=.
 harbor run -d terminal-bench@2.0 -l 30 -k 3 -n 4 -m "$MODEL" -o "$JOBS" --job-name main-jev-off \
@@ -201,7 +201,7 @@ For a local task or dataset directory use `-p` instead of `-d`:
 
 ```bash
 cd /home/pengejeen/jev-claude
-MODEL=anthropic/claude-sonnet-5-5
+MODEL=anthropic/claude-sonnet-5-6
 JOBS=$PWD/eval/harbor/jobs
 TASK_DIR=$PWD/eval/mergeready/tasks
 export PYTHONPATH=.
