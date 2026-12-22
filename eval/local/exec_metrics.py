@@ -353,7 +353,7 @@ def _v(x, f="{}"):
 
 def render_router(r):
     rv = r.get("router")
-    out = [f"ROUTING recommended vs actual: strategy(selected)={_strategy(r)} exec_style(actual)={r.get('exec_style')} failure_cause={r.get('failure_cause')}"]
+    out = [f"ROUTING recommended vs actual: strategy(selected)={_selected(r)} candidate={_strategy(r)} exec_style(actual)={r.get('exec_style')} failure_cause={r.get('failure_cause')}"]
     if not isinstance(rv, dict):
         return out + [f"  {rv or NO_EVENTS}"]
     share = r["detail"]["tokens"].get("injected_first_turn_share", "unknown") if isinstance(r.get("detail"), dict) and "tokens" in r["detail"] else "unknown"
@@ -362,6 +362,11 @@ def render_router(r):
         out.append(f"  call {c['agent']}: recommended={c['recommended_model']} actual={c['actual_model']} applied={str(c['applied']).lower()} "
                    f"effort={c['effort']} direction={c['direction'] or 'unknown'} status={c['status'] or 'unknown'} "
                    f"dur_ms={_u(c['duration_ms'])} tokens={_u(c['total_tokens'])}")
+    p = rv.get("plan")
+    if p:
+        out.append(f"  plan {p['plan_id']}: {_plan_cell(r)} checkpoint={p['checkpoint']}")
+        for t in p["tasks"]:
+            out.append(f"  plan task {t['id']}: planned_model={t['planned_model']} actual_model={t['actual_model']} applied={str(t['applied']).lower()}")
     return out
 
 
@@ -548,9 +553,78 @@ def router_view(evs, sub_model_by_id):
                       "status": a.get("status"), "duration_ms": a.get("durationMs"), "total_tokens": a.get("totalTokens"),
                       "tool_uses": a.get("toolUses"),
                       "failed": a.get("status") == "failed"})
+    plan = plan_view(evs, sub_model_by_id, calls)
     chars = [e["injectedChars"] for e in ctx if isinstance(e.get("injectedChars"), (int, float))]
     return {"strategy": strat, "injected_chars_total": sum(chars) if chars else "unknown", "injected_per_turn": chars,
-            "calls": calls, "agent_failed": any(e.get("event") == "agent_result" and e.get("failed") for e in evs) or any(c["failed"] for c in calls)}
+            "calls": calls, "plan": plan, "agent_failed": any(e.get("event") == "agent_result" and e.get("failed") for e in evs) or any(c["failed"] for c in calls)}
+
+
+def plan_view(evs, sub_model_by_id, calls):
+    """The registered plan against what ran, or None. A recommended model is never counted as applied."""
+    regs = [e for e in evs if e.get("event") == "plan_registered" and e.get("planId")]
+    if not regs:
+        return None
+    reg = regs[-1]
+    pid = reg["planId"]
+    disp = [e for e in evs if e.get("event") == "plan_dispatch" and e.get("planId") == pid]
+    wf = [e for e in evs if e.get("event") == "plan_workflow" and e.get("planId") == pid]
+    applied = {(e.get("planId"), e.get("taskId")): e for e in evs if e.get("event") == "agent_applied" and e.get("planId") == pid and e.get("taskId")}
+    tasks = [t for t in reg.get("tasks") or [] if isinstance(t, dict)]
+    statuses = Counter()
+    for e in wf:
+        for k, n in (e.get("statuses") or {}).items():
+            statuses[k] += n if isinstance(n, int) else 0
+    per_task = []
+    for t in tasks:
+        if t.get("owner") == "lead":
+            continue
+        a = applied.get((pid, t.get("id")), {})
+        act = a.get("resolvedModel") or sub_model_by_id.get(a.get("toolUseId"))
+        per_task.append({"id": t.get("id"), "planned_model": t.get("model") or "unknown", "actual_model": act or "unknown",
+                         "applied": a.get("applied", "unknown") if a else "unknown"})
+    # Workflow agents fire no PreToolUse(Agent), so there is no plan_dispatch: count them from SubagentStart/Stop.
+    sub = {"started": 0, "peak": 0}
+    if not disp:
+        live, after = 0, False
+        for e in evs:
+            after = after or e is reg
+            if after and e.get("event") == "handoff" and str(e.get("agentType", "")).startswith("jev-"):
+                if e.get("kind") == "start":
+                    live += 1
+                    sub["started"] += 1
+                    sub["peak"] = max(sub["peak"], live)
+                elif e.get("kind") == "stop":
+                    live = max(0, live - 1)
+    cps = [e for e in evs if e.get("event") == "checkpoint"]
+    cp = cps[-1] if cps else {}
+    return {"plan_id": pid, "strategy": reg.get("strategy") or "unknown", "effective": reg.get("effective") or reg.get("strategy") or "unknown",
+            "planned": len(tasks), "lead_owned": sum(1 for t in tasks if t.get("owner") == "lead"),
+            "dispatched": len(disp), "matched": sum(1 for e in disp if e.get("matched") is True),
+            "workflow_pieces": sum(e["pieceCount"] for e in wf if isinstance(e.get("pieceCount"), int)) if wf else 0,
+            "workflow_statuses": dict(statuses), "workflow_status_known": any(e.get("statusKnown") is True for e in wf), "subagents": sub, "checkpoint": cp.get("why") or cp.get("action") or "unknown", "tasks": per_task}
+
+
+def _selected(r):
+    rv = r.get("router", NO_EVENTS)
+    if isinstance(rv, str):
+        return "unknown"
+    p = rv.get("plan")
+    if not p:
+        return "none"
+    return p["strategy"] if p["strategy"] == p["effective"] else f"{p['strategy']} (effective {p['effective']})"
+
+
+def _plan_cell(r):
+    rv = r.get("router", NO_EVENTS)
+    p = None if isinstance(rv, str) else rv.get("plan")
+    if not p:
+        return "unknown" if isinstance(rv, str) else "none"
+    st = ",".join(f"{k}:{v}" for k, v in sorted(p["workflow_statuses"].items())) or "unknown"
+    wf = f"wf={p['workflow_pieces']}[{st}]" if p["workflow_status_known"] or not p["workflow_pieces"] else f"wf=launched {p['workflow_pieces']} (final status not visible to hooks)"
+    sub = p["subagents"]
+    hooks = f" subagents={sub['started']} peak={sub['peak']} (from SubagentStart/Stop hooks)" if sub["started"] else ""
+    return (f"planned={p['planned']} dispatched={p['dispatched']} matched={p['matched']} lead={p['lead_owned']} "
+            f"{wf}{hooks}")
 
 
 def failure_cause(jev, rv):
@@ -583,7 +657,7 @@ def _k(n):
 
 
 def render(rows, agg):
-    out = ["arm | task | run | reward | wall_s | cost_usd | new_tok | total_tok | agents | by_type | max/msg | peak | wf | skill | tools | skills | models | sub_models | strategy | exec_style | model_applied | failure"]
+    out = ["arm | task | run | reward | wall_s | cost_usd | new_tok | total_tok | agents | by_type | max/msg | peak | wf | skill | tools | skills | models | sub_models | strategy | exec_style | model_applied | failure | plan"]
     for r in rows:
         if r["status"] != "ok":
             out.append(f"{r['arm']} | {r['task']} | {r['run']} | {r['status']}" + (f" ({r['reason']})" if r.get("reason") else ""))
@@ -596,7 +670,7 @@ def render(rows, agg):
             r["max_agent_calls_in_one_message"], r["peak_concurrent_agents"], r["workflow_calls"], r["skill_calls"],
             r["setup"].get("tools", "-"), r["setup"].get("skills", "-"),
             ",".join(f"{k}=${v:.2f}" if v is not None else k for k, v in r["cost_by_model"].items()) or "-", sm,
-            _strategy(r), r["exec_style"], _applied_sum(r), r["failure_cause"]]))
+            _strategy(r), r["exec_style"], _applied_sum(r), r["failure_cause"], _plan_cell(r)]))
             + (f"  [malformed={r['malformed_lines']}]" if r["malformed_lines"] else ""))
     out.append("")
     out.append("arm | trials | no_log | solved | median_wall_s | mean_cost_usd | mean_new_tokens | mean_agent_calls | share(max/msg>=2)")

@@ -1,6 +1,9 @@
+import type { PlanTask } from "./claude-plan-types.ts";
+
 export type Strategy = "direct" | "delegate" | "parallel" | "pipeline";
 // parallel + low confidence means "candidate": independent areas were found in a spec, the lead checks the code before it splits.
-export interface StrategyResult { strategy: Strategy | "undecided"; pieces: string[]; confidence: "high" | "low"; reason: string; workflow: boolean; shared?: string[] }
+// tasks: one structured task per candidate area (regex-proposed, the lead confirms the real split). complex: confirm a plan before the first edit.
+export interface StrategyResult { strategy: Strategy | "undecided"; pieces: string[]; confidence: "high" | "low"; reason: string; workflow: boolean; shared?: string[]; tasks?: PlanTask[]; complex: boolean }
 
 // shortcut: every number and word list here is a starting heuristic, not a rule; the lead's judgment decides. Tune from logged `strategy` fields.
 const LIST_ITEM = /^\s*(?:\d+[.)]|[-*•])\s+(\S.*)$/gm;
@@ -31,16 +34,26 @@ const AREA_DEP = /\b(?:depends? on|builds? on|on top of|blocked by|prerequisite|
 const MIME = /^(?:application|text|image|multipart|audio|video)\//i;
 const AREA_MIN = 250; // a section shorter than this is a note, not a work area
 const SMALL_TOTAL = 1200; // all areas together this small: agents cost more than they save
+// A request that should confirm a plan before its first edit; starting heuristics, tune from logged plans.
+const COMPLEX_AREAS = 2; // candidate areas found
+const COMPLEX_LIST = 2; // list items ...
+const COMPLEX_LIST_CHARS = 300; // ... in a text at least this long
+const COMPLEX_CHARS = 700; // a long request with no headings
+const REQ_MAX = 4000; // requirement text kept per task
+const FILES_MAX = 12;
+const MEDIUM_BODY = 500; // task difficulty buckets by body length
+const HIGH_BODY = 1500;
+const RISK = /\b(?:auth\w*|permissions?|payments?|money|billing|delete|deletion|migrat\w+|concurren\w+|secrets?|passwords?|security)\b|권한|결제|삭제|마이그레이션|동시성|보안/gi;
 
 /** Code locations a section names: paths, endpoints and files in code spans or bare. A single bare word is not one. */
-function loci(text: string): Set<string> {
+function loci(text: string, keepCase = false): Set<string> {
   const out = new Set<string>();
   const add = (raw: string, bare: boolean) => {
     const t = raw.replace(/^[A-Z]{3,7}\s+/, "").replace(/[.,;:)]+$/, "");
     if (!/^[\w./{}:*@-]+$/.test(t) || MIME.test(t) || /^\.+$/.test(t)) return;
     const segs = t.split("/").filter(Boolean).length;
     if (!(/\.[A-Za-z]\w{0,4}$/.test(t) || segs >= (bare ? 3 : 2))) return;
-    out.add(t.toLowerCase().replace(/\{[^}]*\}|:\w+/g, "*"));
+    out.add(keepCase ? t : t.toLowerCase().replace(/\{[^}]*\}|:\w+/g, "*"));
   };
   for (const m of text.matchAll(/`([^`\n]+)`/g)) add(m[1] ?? "", false);
   for (const m of text.matchAll(/(?<![\w`/.-])((?:[\w.-]+\/)+[\w.{}:-]+)/g)) add(m[1] ?? "", true);
@@ -63,14 +76,36 @@ function specAreas(text: string): Area[] | undefined {
   }
 }
 
+/** One task per candidate area, the body kept verbatim; files stay empty until the lead confirms them in the repo. */
+function planTasks(areas: Area[], refs: number[][]): PlanTask[] {
+  const slugs = areas.map(a => a.label?.replace(/[^a-z0-9가-힣]+/g, "-").replace(/^-|-$/g, ""));
+  const ids = slugs.every(Boolean) && new Set(slugs).size === slugs.length ? (slugs as string[]) : areas.map((_, i) => `t${i + 1}`);
+  return areas.map((a, i) => {
+    const body = a.body.trim();
+    const readOnly = !ACTION.test(body);
+    const risks = new Set((body.match(RISK) ?? []).map(w => w.toLowerCase())).size;
+    return {
+      id: ids[i] as string, title: a.title, requirement: body.slice(0, REQ_MAX),
+      expectedFiles: [...loci(body, true)].slice(0, FILES_MAX), files: [], readOnly,
+      dependsOn: (refs[i] ?? []).map(j => ids[j] as string),
+      difficulty: body.length >= HIGH_BODY ? "high" : body.length >= MEDIUM_BODY ? "medium" : "low",
+      risk: risks >= 2 ? "high" : risks === 1 ? "medium" : "low",
+      agent: readOnly ? "jev-explorer" : "jev-builder", owner: "worker",
+    };
+  });
+}
+
 /** A long or heading-structured request: analyse its areas instead of splitting its prose. */
-function structured(text: string, make: (...a: [Strategy | "undecided", "high" | "low", string, string[]?, boolean?]) => StrategyResult): StrategyResult {
-  if (!ACTION.test(text)) return make("undecided", "low", "reference material");
+function structured(text: string, make0: (...a: [Strategy | "undecided", "high" | "low", string, string[]?, boolean?]) => StrategyResult): StrategyResult {
+  if (!ACTION.test(text)) return make0("undecided", "low", "reference material");
   const areas = specAreas(text);
-  if (!areas) return make("undecided", "low", "no separate work areas found");
+  if (!areas) return make0("undecided", "low", "no separate work areas found");
   const titles = areas.map(a => a.title.slice(0, 60));
   // Dependency: an area names another's label, or says it depends on something.
-  const edges = areas.flatMap((a, i) => areas.flatMap((b, j) => i !== j && b.label && new RegExp(`\\b${b.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(" ", "\\s*")}(?![A-Za-z0-9])`, "i").test(a.body) ? [`${a.title.slice(0, 20)} after ${b.title.slice(0, 20)}`] : []));
+  const refs = areas.map((a, i) => areas.flatMap((b, j) => i !== j && b.label && new RegExp(`\\b${b.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(" ", "\\s*")}(?![A-Za-z0-9])`, "i").test(a.body) ? [j] : []));
+  const edges = areas.flatMap((a, i) => (refs[i] ?? []).map(j => `${a.title.slice(0, 20)} after ${(areas[j] as Area).title.slice(0, 20)}`));
+  const tasks = planTasks(areas, refs);
+  const make = (...a: Parameters<typeof make0>) => ({ ...make0(...a), tasks });
   const dependent = edges.length > 0 || areas.some(a => AREA_DEP.test(a.body));
   if (dependent) return make("pipeline", "high", `areas depend on each other${edges.length ? `: ${edges.slice(0, 3).join("; ")}` : ""}`, titles);
   const count = new Map<string, number>();
@@ -78,15 +113,26 @@ function structured(text: string, make: (...a: [Strategy | "undecided", "high" |
   const shared = [...count].filter(([, n]) => n > 1).map(([l]) => l);
   if (areas.every(a => [...a.loci].some(l => shared.includes(l)))) return make("direct", "high", "areas share the same files");
   if (areas.reduce((n, a) => n + a.body.length, 0) < SMALL_TOTAL) return make("direct", "high", "small areas");
-  return { ...make("parallel", "low", `${areas.length} independent areas, lead verifies the code`, titles, false), shared: shared.slice(0, 3) };
+  return { ...make("parallel", "low", `${areas.length} candidate areas found by pattern, lead verifies the code`, titles, false), shared: shared.slice(0, 3) };
 }
 
 const clean = (items: (string | undefined)[]) => items.map(s => s?.replace(/[.\s]+$/, "").replace(/[,\s]+(?:and|및|그리고)$/i, "").trim()).filter((s): s is string => !!s && s.length >= 3);
 
 export function pickStrategy(prompt: string, opts: { readOnly?: boolean } = {}): StrategyResult {
+  const r = route(prompt, opts);
+  const text = prompt.trim();
+  const listed = [...text.matchAll(LIST_ITEM)].length;
+  // The small, script and question cases stay direct without a plan; "areas share the same files" is still a big request.
+  const trivial = r.strategy === "direct" && r.confidence === "high" && r.reason !== "areas share the same files";
+  const big = (r.tasks?.length ?? 0) >= COMPLEX_AREAS || (listed >= COMPLEX_LIST && text.length >= COMPLEX_LIST_CHARS) || text.length >= COMPLEX_CHARS;
+  r.complex = !opts.readOnly && !trivial && ACTION.test(text) && !QUESTION.test(text) && big;
+  return r;
+}
+
+function route(prompt: string, opts: { readOnly?: boolean }): StrategyResult {
   const text = prompt.trim();
   const make = (strategy: Strategy | "undecided", confidence: "high" | "low", reason: string, pieces: string[] = [], workflow = false): StrategyResult =>
-    ({ strategy, pieces, confidence, reason, workflow });
+    ({ strategy, pieces, confidence, reason, workflow, complex: false });
   // Headings, tables or a very long message: never split the prose into tasks, analyse the structure instead.
   if (text.length > LONG || /^#{1,6}\s|^\s*\|.*\|\s*$/m.test(text)) return structured(text, make);
 

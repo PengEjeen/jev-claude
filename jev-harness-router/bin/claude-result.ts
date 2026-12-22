@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { logDir, record } from "../src/claude-telemetry.ts";
 import { classifyFailure } from "../src/claude-model-route.ts";
 import { linesBackwards } from "../src/lines-backwards.ts";
+import { parsePlanMarker } from "../src/claude-plan-types.ts";
 
 /** The model and effort the fork hook asked for on this call, read back from the log. */
 function requestedOf(toolUseId: unknown): { requestedModel?: unknown; requestedEffort?: unknown } {
@@ -46,6 +47,26 @@ function appliedOf(response: unknown) {
   };
 }
 
+/** Counts by status in a Workflow result: a JSON array, or an object holding one. Anything else (a launch message) is undefined: not known. */
+function workflowStatuses(response: unknown): Record<string, number> | undefined {
+  try {
+    let value = response;
+    if (typeof value === "string") value = JSON.parse(value);
+    const rows = Array.isArray(value) ? value
+      : value && typeof value === "object" ? Object.values(value).find(Array.isArray) : undefined;
+    if (!Array.isArray(rows) || !rows.some(r => r && typeof r === "object" && typeof (r as { status?: unknown }).status === "string")) return undefined;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      const status = row && typeof row === "object" && typeof (row as { status?: unknown }).status === "string"
+        ? (row as { status: string }).status : "unknown";
+      counts[status] = (counts[status] ?? 0) + 1;
+    }
+    return counts;
+  } catch {
+    return undefined;
+  }
+}
+
 async function main() {
   const chunks: Buffer[] = [];
 
@@ -64,6 +85,23 @@ async function main() {
   if (input.tool_name === "Skill") {
     const skill = typeof tool.skill === "string" ? tool.skill.trim() : "";
     if (event === "PostToolUse" && skill) record("skill_use", { sessionId: input.session_id, skill });
+    return;
+  }
+
+  if (input.tool_name === "Workflow") {
+    const args = tool.args && typeof tool.args === "object" ? tool.args : {};
+    const pieceCount = Array.isArray(args.pieces) ? args.pieces.length : 0;
+    if (event === "PostToolUse") {
+      const statuses = workflowStatuses(input.tool_response);
+      record("plan_workflow", {
+        sessionId: input.session_id,
+        planId: typeof args.planId === "string" ? args.planId : undefined,
+        pieceCount,
+        launched: true,
+        ...(statuses ? { statuses } : {}),
+        statusKnown: Boolean(statuses),
+      });
+    }
     return;
   }
 
@@ -90,6 +128,7 @@ async function main() {
       sessionId: input.session_id,
       toolUseId: input.tool_use_id,
       agent,
+      ...parsePlanMarker(tool.prompt),
       ...got,
       ...asked,
       applied: appliedFlag(asked.requestedModel, got.resolvedModel, got.modelsUsed),

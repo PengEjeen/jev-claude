@@ -4,6 +4,7 @@ import { checkoutOf, record, worstQaFail } from "../src/claude-telemetry.ts";
 import { isHarnessPrompt, userText } from "../src/claude-intent.ts";
 import { banKey } from "../src/claude-ban.ts";
 import { writeTurn } from "../src/claude-turn.ts";
+import { beginPlanTurn } from "../src/claude-plan-state.ts";
 import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
 import { statSync } from "node:fs";
 import { boardDisabled, formatEntries, openItems } from "./board-lib.mjs";
@@ -15,6 +16,7 @@ loadEnv();
 const codexPath = fileURLToPath(new URL("./codex-task.sh", import.meta.url));
 const boardPath = fileURLToPath(new URL("./board.mjs", import.meta.url));
 const quote = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
+const planCommand = quote(fileURLToPath(new URL("./jev-plan", import.meta.url)));
 const codexCommand = `'${codexPath.replaceAll("'", "'\\''")}'`;
 
 // Real open QUESTION/NEED entries plus the command that answering one; at most 600 characters. Nothing when none is open.
@@ -59,7 +61,7 @@ async function main() {
 
   const cwd = input.cwd ?? process.cwd();
 
-  const { route, agent, codexMode, pluginAgent, recommendation, readOnly, reason, disableQa, djangoReview } = await routeClaudeTask(
+  const { route, agent, codexMode, pluginAgent, recommendation, readOnly, reason, disableQa, djangoReview, banned } = await routeClaudeTask(
     prompt,
     cwd,
     sessionId,
@@ -79,6 +81,14 @@ async function main() {
     || (!codexMode && !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1");
 
   const decision = pickStrategy(prompt, { readOnly });
+  // shortcut: local copy of the strategy action-verb test; export it from claude-strategy.ts if the lists drift.
+  const unclear = decision.strategy === "undecided" && decision.confidence === "low" && prompt.length <= 60
+    && !/\b(?:add|implement|create|fix|write|update|refactor|migrate|remove|rename|replace|convert|build)\b|구현|추가|수정|만들|작성|리팩|변경|고쳐|고치|바꿔/i.test(prompt);
+  // true: confirm a plan before the first edit; false: nothing wanted now; null: short continuation, keep the earlier state.
+  // shortcut: keyword test for "no delegation" (no shared signal exists); a missed phrase only costs one plan question.
+  const noDelegation = /\b(?:do not|don't|dont|never|without|no)\s+(?:use\s+|call\s+|spawn\s+)?(?:any\s+)?(?:sub-?agents?|delegat\w*|workers?|agents?)\b|위임\s*(?:하지|금지)|에이전트[^.\n]{0,12}(?:쓰지|사용하지|말고)/i.test(prompt);
+  const needsPlan = readOnly || banned || noDelegation ? false : decision.complex ? true : unclear ? null : false;
+  try { beginPlanTurn(sessionId, cwd, needsPlan); } catch { /* the prompt hook never fails on plan state */ }
   const decided = strategyLine(decision);
   const direct = decided !== undefined && decision.strategy === "direct";
   const context = [
@@ -113,6 +123,9 @@ async function main() {
       `This turn is read-only: do not modify files. ${decision.strategy === "delegate" || direct ? decided : "Answer directly, with local read-only tools when needed; for several independent searches dispatch one read-only agent per piece in one message."}`,
     ] : [
       decided ?? "Strategy undecided. Probe first: read only the scope you need (files, independent pieces, dependencies), then pick. Direct: small, coupled or script-able work. Delegate: one read-heavy piece to one worker. Parallel: 2+ independent, sizeable pieces with disjoint files, one message, one jev-builder each. Pipeline: B needs A's output.",
+      ...(needsPlan === true ? [
+        `The first edit needs a plan. Direct: ${planCommand} direct "<why>" --session ${sessionId}. Else Write .jev-plan.json {"strategy":"delegate|parallel|pipeline","reason","tasks":[{id,title,requirement,files,readOnly,dependsOn}]}, then ${planCommand} register --file .jev-plan.json --session ${sessionId}; it prints the call to run.`,
+      ] : []),
       "Workers must not share files; if unavoidable, ask the user before using worktree isolation.",
       "Before reporting done, map each requirement to a check; run existing tests of touched modules too; widen to the whole suite only for shared/public interfaces or high risk; on failure fix and rerun at most twice, then report what still fails.",
       ...(djangoReview ? [] : [
@@ -125,7 +138,7 @@ async function main() {
   ].join("\n");
 
   // Overhead of this hook: characters actually injected, board part included (a separate row: route rows are written before the text exists).
-  record("route_context", { sessionId, injectedChars: context.length, strategy: `${decision.strategy}/${decision.confidence}${decision.workflow ? "/workflow" : ""}` });
+  record("route_context", { sessionId, injectedChars: context.length, complex: decision.complex, needsPlan, strategy: `${decision.strategy}/${decision.confidence}${decision.workflow ? "/workflow" : ""}` });
 
   console.error(
     "[JEV WHY]", route.why

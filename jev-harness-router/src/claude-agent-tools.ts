@@ -3,9 +3,7 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ancestorsOf, claudeConfigDir } from "./claude-plugins.ts";
 
-// Old names of renamed agents: install.sh keeps a customised one, so hooks must treat it as its new name.
-const RENAMED: Record<string, string> = { "jev-haiku": "jev-explorer", "jev-sonnet": "jev-builder", "jev-opus": "jev-architect" };
-export const roleOf = (agent: string) => RENAMED[agent] ?? agent;
+export { roleOf } from "./claude-roles.ts";
 
 /** Claude Code's file-based managed settings directory. JEV_CLAUDE_MANAGED_DIR overrides it. */
 function managedDir(): string {

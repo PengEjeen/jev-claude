@@ -323,5 +323,71 @@ class RouterView(unittest.TestCase):
         self.assertEqual(f({"agent_calls": 1, "peak_concurrent_agents": 1, "workflow_calls": 1}), "workflow")
 
 
+class PlanView(unittest.TestCase):
+    def evs(self):
+        return [
+            {"event": "route_context", "sessionId": "S", "strategy": "parallel/high"},
+            {"event": "plan_registered", "sessionId": "S", "planId": "p1", "strategy": "parallel", "effective": "pipeline",
+             "tasks": [{"id": "a", "model": "sonnet"}, {"id": "b"}, {"id": "c", "owner": "lead"}]},
+            {"event": "checkpoint", "sessionId": "S", "action": "allow", "why": "planned"},
+            {"event": "plan_dispatch", "sessionId": "S", "planId": "p1", "taskId": "a", "matched": True},
+            {"event": "plan_dispatch", "sessionId": "S", "planId": "p1", "taskId": "zz", "matched": False},
+            {"event": "agent_applied", "sessionId": "S", "toolUseId": "t1", "planId": "p1", "taskId": "a", "resolvedModel": "claude-sonnet-5-6", "applied": True},
+            {"event": "plan_workflow", "sessionId": "S", "planId": "p1", "pieceCount": 3, "statusKnown": True, "statuses": {"completed": 2, "unknown": 1}},
+        ]
+
+    def test_plan_fields_and_unknown(self):
+        p = em.router_view(self.evs(), {})["plan"]
+        self.assertEqual((p["planned"], p["dispatched"], p["matched"], p["lead_owned"], p["workflow_pieces"]), (3, 2, 1, 1, 3))
+        self.assertEqual(p["workflow_statuses"], {"completed": 2, "unknown": 1})
+        by = {t["id"]: t for t in p["tasks"]}
+        self.assertEqual((by["a"]["planned_model"], by["a"]["actual_model"], by["a"]["applied"]), ("sonnet", "claude-sonnet-5-6", True))
+        self.assertEqual((by["b"]["planned_model"], by["b"]["actual_model"], by["b"]["applied"]), ("unknown", "unknown", "unknown"))
+        self.assertNotIn("c", by)  # lead-owned: never sent to a worker
+
+    def test_no_plan_is_none_and_no_events_unknown(self):
+        self.assertIsNone(em.router_view(self.evs()[:1], {})["plan"])
+        self.assertEqual(em._selected({"router": em.router_view(self.evs()[:1], {})}), "none")
+        self.assertEqual(em._selected({"router": em.NO_EVENTS}), "unknown")
+
+    def test_render_separates_selected_from_candidate(self):
+        with tempfile.TemporaryDirectory() as r:
+            d = mk(r, "jev-on", "t__r0", [agent_ev("m1", "t1", "jev-explorer"), RESULT])
+            (d / "jev.json").write_text(json.dumps({"session_id": "S"}))
+            ev = Path(r) / "ev.jsonl"
+            ev.write_text("".join(json.dumps(e) + "\n" for e in self.evs()))
+            x = em.trial_metrics("jev-on", d, True, str(ev))
+            text = em.render_detail(x)
+            self.assertIn("strategy(selected)=parallel (effective pipeline) candidate=parallel", text)
+            self.assertIn("plan task a: planned_model=sonnet actual_model=claude-sonnet-5-6 applied=true", text)
+            self.assertIn("plan task b: planned_model=unknown actual_model=unknown applied=unknown", text)
+            self.assertIn("planned=3 dispatched=2 matched=1 lead=1 wf=3[completed:2,unknown:1]", em.render([x], em.aggregate([x])))
+
+
+class PlanLinkHonesty(unittest.TestCase):
+    base = [
+        {"event": "plan_registered", "sessionId": "S", "planId": "p1", "strategy": "parallel", "tasks": [{"id": "a"}]},
+        {"event": "plan_workflow", "sessionId": "S", "planId": "other", "pieceCount": 9, "launched": True, "statusKnown": False},
+        {"event": "plan_workflow", "sessionId": "S", "planId": "p1", "pieceCount": 2, "launched": True, "statusKnown": False},
+        {"event": "plan_workflow", "sessionId": "S", "pieceCount": 5, "launched": True, "statusKnown": False},
+        {"event": "handoff", "kind": "start", "agentType": "jev-builder"},
+        {"event": "handoff", "kind": "start", "agentType": "jev-builder"},
+        {"event": "handoff", "kind": "stop", "agentType": "jev-builder"},
+        {"event": "handoff", "kind": "start", "agentType": "other"},
+    ]
+
+    def test_only_own_plan_workflow_and_hook_subagents(self):
+        p = em.router_view(self.base, {})["plan"]
+        self.assertEqual(p["workflow_pieces"], 2)
+        self.assertEqual(p["subagents"], {"started": 2, "peak": 2})
+        cell = em._plan_cell({"router": {"plan": p}})
+        self.assertIn("launched 2 (final status not visible to hooks)", cell)
+        self.assertIn("subagents=2 peak=2 (from SubagentStart/Stop hooks)", cell)
+
+    def test_no_subagent_count_when_dispatched(self):
+        evs = [*self.base, {"event": "plan_dispatch", "planId": "p1", "taskId": "a", "matched": True}]
+        self.assertEqual(em.router_view(evs, {})["plan"]["subagents"]["started"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -246,7 +246,7 @@ function fakeInstall(claude: "missing" | "ok" | "fail", env: Record<string, stri
   writeFileSync(join(base, "skills/creative-web-development/SKILL.md"), "skill\n");
   writeFileSync(join(fake, "package.json"), "{}\n");
   writeFileSync(join(fake, ".env"), "INFERENCE_API_KEY=test\n");
-  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts", "board-post-tool.mjs", "board-send-policy.mjs"]) writeFileSync(join(fake, "bin", script), "");
+  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts", "board-post-tool.mjs", "board-send-policy.mjs", "claude-checkpoint.ts"]) writeFileSync(join(fake, "bin", script), "");
   for (const name of ["jev-explorer", "jev-builder", "jev-architect", "jev-researcher", "jev-reviewer"]) {
     writeFileSync(join(fake, ".claude/agents", `${name}.md`), readFileSync(join(repo, ".claude/agents", `${name}.md`)));
   }
@@ -352,6 +352,23 @@ describe("install.sh install", () => {
     expect(find("PostToolUse", "board-post-tool.mjs")).toHaveLength(0);
     expect(find("PreToolUse", "board-send-policy.mjs")).toHaveLength(0);
   }, 30_000);
+
+  it("registers the first-edit checkpoint with a short timeout and the result hook for Workflow, uninstall removes them", () => {
+    expect(fakeInstall("ok").status).toBe(0);
+    const groups = (event: string, file: string): { matcher?: string; hooks: { command: string; timeout: number }[] }[] =>
+      (JSON.parse(readFileSync(join(config, "settings.json"), "utf8")).hooks?.[event] ?? [])
+        .filter((g: { hooks: { command: string }[] }) => g.hooks.some(h => h.command.includes(`bin/${file}`)));
+    const check = groups("PreToolUse", "claude-checkpoint.ts");
+    expect(check).toHaveLength(1);
+    expect(check[0]?.matcher).toBe("Edit|Write|NotebookEdit");
+    expect(check[0]?.hooks[0]?.timeout).toBe(5);
+    expect(groups("PostToolUse", "claude-result.ts").map(g => g.matcher)).toContain("Agent|Task|Workflow");
+    const result = spawnSync("bash", [join(temp, `checkout-${runs}`, "install.sh"), "uninstall"], {
+      env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 20_000,
+    });
+    expect(result.status).toBe(0);
+    expect(groups("PreToolUse", "claude-checkpoint.ts")).toHaveLength(0);
+  }, 30_000);
 });
 
 describe("saved workflows", () => {
@@ -360,7 +377,9 @@ describe("saved workflows", () => {
     mkdirSync(join(config, "workflows"));
     writeFileSync(target, "// mine");
     expect(install("sync-agents").status).toBe(0);
-    expect(readFileSync(target, "utf8")).toBe(readFileSync(join(repo, "workflows", "jev-fanout.js"), "utf8"));
+    // The installed copy also carries a catalog snapshot; everything else must equal the repo file.
+    const noCatalog = (t: string) => t.replace(/\/\/ <jev-catalog:begin>[\s\S]*?\/\/ <jev-catalog:end>/, "");
+    expect(noCatalog(readFileSync(target, "utf8"))).toBe(noCatalog(readFileSync(join(repo, "workflows", "jev-fanout.js"), "utf8")));
     expect(readdirSync(join(config, "workflows")).some(n => n.startsWith("jev-fanout.js.jev-backup-"))).toBe(true);
     expect(install("uninstall").status).toBe(0);
     expect(existsSync(target)).toBe(false);

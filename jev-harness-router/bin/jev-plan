@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Runs from any directory: the caller's cwd is passed on, the command runs from the repo root.
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export JEV_CALLER_CWD="$PWD"
+cd "$here/.." && exec ./node_modules/.bin/tsx bin/claude-plan.ts "$@"

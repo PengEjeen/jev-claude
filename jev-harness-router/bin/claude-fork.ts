@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { exitAfterFlush, loadEnv } from "./util.ts";
-import { routeClaudeTask, useSkill } from "../src/claude-routing.ts";
+import { recommendationLines, routeClaudeTask, useSkill } from "../src/claude-routing.ts";
 import { checkoutOf, record, worstQaFail } from "../src/claude-telemetry.ts";
 import { agentTools, isReadOnlyAgent, readOnlyAgent, roleOf } from "../src/claude-agent-tools.ts";
 import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claude-intent.ts";
@@ -8,6 +8,8 @@ import { userBan } from "../src/claude-ban.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 import { routeModel, type ModelRoute } from "../src/claude-model-route.ts";
 import { claimDispatch, recordDispatch } from "../src/claude-dispatch.ts";
+import { parsePlanMarker } from "../src/claude-plan-types.ts";
+import { planTask } from "../src/claude-plan-state.ts";
 
 loadEnv();
 
@@ -76,21 +78,47 @@ async function main() {
   const userBanned = userBan(ownSession, latestUser);
   let banned = userBanned || hardBan(task);
 
+  // A planned call: the lead already chose this task's model, effort, skills and MCP. A value in the call itself wins.
+  const marker = parsePlanMarker(tool.prompt);
+  const pt = marker && ownSession ? planTask(ownSession, marker.planId, marker.taskId) : undefined;
+  const planIds = marker ? { planId: marker.planId, taskId: marker.taskId } : {};
+  const pinned = tool.model ?? pt?.model;
+
   // Per-call model and effort. In auto mode the decision is only logged, as the input is never rewritten.
-  const modelRoute = (agent: string, readOnly: boolean, streak: number) => routeModel({
-    agent, prompt: task.split(ROUTING_MARKER)[0]!, failStreak: streak, readOnly,
-    explicitModel: tool.model, explicitEffort: tool.effort,
-  });
+  const modelRoute = (agent: string, readOnly: boolean, streak: number): ModelRoute => {
+    const r = routeModel({
+      agent, prompt: task.split(ROUTING_MARKER)[0]!, failStreak: streak, readOnly,
+      explicitModel: pinned, explicitEffort: tool.effort ?? pt?.effort,
+    });
+    const model = tool.model == null ? pt?.model : undefined;
+    const effort = tool.effort == null ? pt?.effort : undefined;
+    if (!(model || effort) || !agent.startsWith("jev-")) return r;
+    return { ...r, ...(model && { model }), ...(effort && { effort }), applied: true, reason: "plan task", direction: "none" } as ModelRoute;
+  };
   const routeFields = (r: ModelRoute) => ({ ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }) });
   const routeLog = (r: ModelRoute) => ({
     routedModel: r.model, routedEffort: r.effort, modelReason: r.reason, direction: r.direction,
     modelApplied: r.applied && !auto, ...(auto ? { appliedReason: "auto-mode" } : {}),
   });
+  // Only the paths that rewrite model and effort can claim them applied.
+  const preserved = Boolean(tool.resume || tool.model || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER));
+  const modelOnlyRole = previousAgent === "jev-reviewer" || roleOf(previousAgent) === "jev-researcher";
+  if (marker && (!ownSession || claimFork(sessionId, `plan\0${queued}`))) {
+    const r = modelRoute(previousAgent, false, 0);
+    const reachable = r.applied && !auto && !tool.resume && (modelOnlyRole || !preserved);
+    record("plan_dispatch", {
+      sessionId, ...planIds, toolUseId: input.tool_use_id, matched: Boolean(pt),
+      ...(pt ? { plannedAgent: pt.agent, plannedModel: pt.model, plannedEffort: pt.effort } : {}),
+      routedModel: r.model, routedEffort: r.effort, modelApplicable: pt ? reachable : false, // before the ban check and any role switch: a ceiling, not proof of what ran
+    });
+  }
+  const forkRecord = (fields: Record<string, unknown>) => record("fork", { ...fields, ...planIds });
+
   // For agents the routing below leaves alone: only model and effort may change.
   const modelOnly = (agent: string) => {
     const r = modelRoute(agent, false, 0);
     if (tool.resume || !task || !r.applied) return;
-    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, selectedAgent: agent, source: "model-only", ...routeLog(r) });
+    forkRecord({ sessionId, toolUseId: input.tool_use_id, previousAgent, selectedAgent: agent, source: "model-only", ...routeLog(r) });
     if (!auto) reply({ updatedInput: { ...tool, ...routeFields(r) } });
   };
 
@@ -157,7 +185,7 @@ async function main() {
   // What recent QA failures mean for a call that is about to write code.
   const escalation = (selectedAgent: string, readOnly: boolean) => {
     const applies = failStreak > 0 && roleOf(selectedAgent) === "jev-builder" && !readOnly && !banned;
-    const escalated = applies && failStreak < STOP_AFTER && !tool.model;
+    const escalated = applies && failStreak < STOP_AFTER && !pinned;
     return {
       escalated,
       context: applies && failStreak >= STOP_AFTER ? {
@@ -182,16 +210,16 @@ async function main() {
   );
 
   // The outcome for a call whose only possible change is the model.
-  const finish = (escalated: boolean, asked: boolean, context: Record<string, unknown>, r: ModelRoute) => {
+  const finish = (escalated: boolean, asked: boolean, context: Record<string, unknown>, r: ModelRoute, prompt?: string) => {
     if (asked) return denyForOpus();
     const fields = auto ? {} : { ...(escalated ? { model: "opus" } : {}), ...routeFields(r) };
-    const output = { ...(Object.keys(fields).length ? { updatedInput: { ...tool, ...fields } } : {}), ...context };
+    const output = { ...(Object.keys(fields).length || prompt ? { updatedInput: { ...tool, ...fields, ...(prompt ? { prompt } : {}) } } : {}), ...context };
     if (Object.keys(output).length) reply(output);
   };
 
   // Preserve routed, resumed and explicitly model-pinned calls, apart from what a ban requires.
   // A resume under a ban never gets here: it was decided above.
-  if (tool.resume || tool.model || task.split(/\r?\n/).some(line => line.trim() === ROUTING_MARKER)) {
+  if (preserved) {
     if (!restrict()) return;
     if (restricted && restricted !== previousAgent) {
       reply({ updatedInput: { ...tool, subagent_type: restricted } });
@@ -201,7 +229,7 @@ async function main() {
     if (tool.resume || !failStreak || !claimFork(sessionId, input.tool_use_id)) return;
     const { escalated, context } = escalation(previousAgent, readsOnly());
     const asked = asksForOpus(escalated);
-    record("fork", {
+    forkRecord({
       sessionId,
       toolUseId: input.tool_use_id,
       previousAgent,
@@ -230,13 +258,44 @@ async function main() {
   if (disableQa) failStreak = 0;
   if (!restrict()) return;
 
+  // The skill a worker is told to use: the plan task's own, else the router's. Never in auto mode,
+  // for an agent without Skill, or a writer skill for one that cannot write.
+  const planSkills = pt?.skills?.length ? pt.skills : undefined;
+  const skillFor = (agentName: string, ro: boolean) => {
+    const cand = planSkills?.[0] ?? candidateSkill;
+    const writer = /(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(cand ?? "");
+    const ok = !auto && agentTools(cwd, agentName).has("Skill") && (roleOf(agentName) === "jev-builder" && !ro || !writer);
+    return { cand, skill: ok ? cand ?? null : null };
+  };
+  // The worker block, shared by the routed and the classifier-off path.
+  const workerPrompt = (skill: string | null, tools: string[], notes: string[], effort: string) => [
+    task, "", ROUTING_MARKER,
+    `Recommended tools: ${tools.join(", ") || "none"}`,
+    `Recommended skill: ${skill ?? "none"}`,
+    ...(skill ? [`Required: before other work, ${useSkill(skill)}`] : []),
+    ...(!pt && route.source !== "fallback" ? [] : recommendationLines({ hints: planSkills ? planSkills.slice(1) : routed.recommendation.hints, mcp: pt?.mcp ?? routed.recommendation.mcp,
+      mcpTools: pt ? [] : routed.recommendation.mcpTools, ...(pt ? {} : { pluginAgent: routed.recommendation.pluginAgent }) }, { classifierOff: route.source === "fallback", readOnly })),
+    ...notes,
+    `Reasoning effort: ${effort}`,
+    "Respect your assigned role and permissions.",
+    "Use available relevant skills only.",
+  ].join("\n");
+
   // Do not rewrite execution based on failed inference. A ban does not depend on it, and
-  // neither does escalation, which changes the model and nothing else.
+  // neither does escalation, which changes the model and nothing else. A keyword-matched skill
+  // and plugin hints still reach the worker: they come from the memoized catalog, not the classifier.
   if (route.source === "fallback" && !restricted) {
-    const { escalated, context } = escalation(previousAgent, readOnly || readsOnly());
+    const ro = readOnly || readsOnly();
+    const { escalated, context } = escalation(previousAgent, ro);
     const asked = asksForOpus(escalated);
-    const r = modelRoute(previousAgent, readOnly || readsOnly(), escalated ? failStreak : 0);
-    record("fork", {
+    const r = modelRoute(previousAgent, ro, escalated ? failStreak : 0);
+    const { skill } = skillFor(previousAgent, ro);
+    const allowed = agentTools(cwd, previousAgent);
+    const tools = candidateTools.filter(t => allowed.has(t));
+    if (skill && !tools.includes("Skill")) tools.push("Skill");
+    const prompt = workerPrompt(skill, tools, [...(ro ? ["This task is read-only: do not modify files, make other changes or delegate."] : []), ...(disableQa ? ["Skip QA as requested by the user."] : [])], route.effort);
+    const hasBlock = Boolean(skill) || prompt.split("\n").some(l => /^(?:MCP|Keyword-matched|If delegating)/.test(l));
+    forkRecord({
       sessionId,
       toolUseId: input.tool_use_id,
       previousAgent,
@@ -244,8 +303,9 @@ async function main() {
       source: route.source,
       ...escalationFields(escalated, asked),
       ...routeLog(r),
+      skill,
     });
-    finish(escalated, asked, context, r);
+    finish(escalated, asked, context, r, hasBlock && !auto ? prompt : undefined);
     return;
   }
 
@@ -258,17 +318,14 @@ async function main() {
     agent;
   const selectedAgent = auto ? previousAgent : restricted ?? (roleOf(wanted) === role ? previousAgent : wanted);
   const allowed = agentTools(cwd, selectedAgent);
-  const canWrite = roleOf(selectedAgent) === "jev-builder" && !readOnly;
-  const writeSkill = /(?:^|[-_:])(?:fix|implement|deploy)(?:$|[-_:])/i.test(candidateSkill ?? "");
-  // Auto mode leaves the delegated prompt as written, so no skill reaches the worker.
-  const skill = !auto && allowed.has("Skill") && (canWrite || !writeSkill) ? candidateSkill : null;
+  const { cand: pickedSkill, skill } = skillFor(selectedAgent, readOnly);
   const tools = candidateTools.filter(tool => allowed.has(tool));
   if (skill && !tools.includes("Skill")) tools.push("Skill");
   const { escalated, context } = escalation(selectedAgent, readOnly);
   const asked = asksForOpus(escalated);
   const r = modelRoute(selectedAgent, readOnly, escalated ? failStreak : 0);
 
-  record("fork", {
+  forkRecord({
     sessionId,
     toolUseId: input.tool_use_id,
     previousAgent,
@@ -277,11 +334,11 @@ async function main() {
     source: route.source,
     ...escalationFields(escalated, asked),
     ...routeLog(r),
-    candidateSkill,
+    candidateSkill: pickedSkill,
     skill,
     skillDropReason:
       skill ? null :
-      !candidateSkill ? skillDropReason :
+      !pickedSkill ? skillDropReason :
       auto ? "auto-mode-prompt-unchanged" :
       !allowed.has("Skill") ? "agent-lacks-skill-tool" : "write-skill-on-read-only-worker",
   });
@@ -307,18 +364,7 @@ async function main() {
     ...(escalated ? { model: "opus" } : {}),
     ...routeFields(r),
     subagent_type: selectedAgent,
-    prompt: [
-      task,
-      "",
-      ROUTING_MARKER,
-      `Recommended tools: ${tools.join(", ") || "none"}`,
-      `Recommended skill: ${skill ?? "none"}`,
-      ...(skill ? [`Required: before other work, ${useSkill(skill)}`] : []),
-      ...notes,
-      `Reasoning effort: ${route.effort}`,
-      "Respect your assigned role and permissions.",
-      "Use available relevant skills only.",
-    ].join("\n"),
+    prompt: workerPrompt(skill, tools, notes, route.effort),
   };
 
   console.error(

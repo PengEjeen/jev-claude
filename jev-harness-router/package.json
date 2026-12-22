@@ -50,6 +50,7 @@
     "test:watch": "vitest",
     "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
+    "build:workflow": "tsx bin/build-workflow.ts",
     "claude:stats": "tsx bin/claude-stats.ts"
   },
   "dependencies": {

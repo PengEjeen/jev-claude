@@ -1,4 +1,4 @@
-import { roleOf } from "./claude-agent-tools.ts";
+import { roleOf } from "./claude-roles.ts";
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type Tier = "haiku" | "sonnet" | "opus";
@@ -33,6 +33,8 @@ const TRIVIAL = 160;
 const TIER: Record<string, Tier> = { "jev-explorer": "haiku", "jev-researcher": "sonnet", "jev-builder": "sonnet", "jev-architect": "opus", "jev-reviewer": "opus" };
 const RANK: Record<Tier, number> = { haiku: 0, sonnet: 1, opus: 2 };
 
+// The Workflow sandbox has no process object; the hooks do.
+const hostEnv = (): Record<string, string | undefined> => (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 const skip = (reason: string): ModelRoute => ({ reason, applied: false, direction: "none" });
 
 export type FailureKind = "capability" | "spec" | "env" | "implementation" | "unknown";
@@ -48,7 +50,7 @@ export function classifyFailure(text: string): FailureKind {
 
 /** Pure choice of per-call model and effort. Defaults stay: no field means no override. */
 export function routeModel(input: ModelRouteInput): ModelRoute {
-  const { agent, prompt, failStreak = 0, readOnly = false, env = process.env } = input;
+  const { agent, prompt, failStreak = 0, readOnly = false, env = hostEnv() } = input;
   if (!agent.startsWith("jev-")) return skip("not a jev agent");
   const role = roleOf(agent);
   const modelLocked = input.explicitModel != null || env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE === "1";

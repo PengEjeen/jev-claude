@@ -136,7 +136,7 @@ describe("hook", () => {
     expect(ctx).not.toContain("Strategy:");
     expect(ctx).not.toMatch(/\d+ pieces/);
     expect(ctx).not.toContain("systematic-debugging");
-    expect(ctx.length).toBeLessThanOrEqual(1350);
+    expect(ctx.length).toBeLessThanOrEqual(1800);
   });
 
   it("direct recommends no agent and does not repeat the skill or MCP text", () => {
@@ -229,8 +229,43 @@ describe("structured specs", () => {
     const ctx = hook(intro + ticket("A", "edms") + ticket("B", "schedule") + ticket("C", "safety") + tail, "h10");
     expect(ctx).toContain("Strategy: parallel candidate, 3 areas");
     expect(ctx).not.toContain("Probe first");
-    expect(ctx.length).toBeLessThanOrEqual(1700);
+    expect(ctx.length).toBeLessThanOrEqual(1800);
     const rows = readFileSync(join(temp, "jev-router", "events.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
     expect(rows.filter(r => r.event === "route_context" && r.sessionId === "h10").at(-1).strategy).toBe("parallel/low");
+  });
+});
+
+describe("plan tasks and complex", () => {
+  const three = intro + ticket("A", "edms") + ticket("B", "schedule", "Use the export created in Ticket A.") + ticket("C", "safety", "Users may delete a record only with the permission check.") + tail;
+  it("keeps each area as a structured task", () => {
+    const r = pickStrategy(three);
+    const [a, b, c] = r.tasks ?? [];
+    expect(r.tasks).toHaveLength(3);
+    expect(r.pieces).toHaveLength(3);
+    expect(a).toMatchObject({ id: "ticket-a", files: [], dependsOn: [], readOnly: false, agent: "jev-builder", owner: "worker", risk: "low" });
+    expect(a?.requirement).toBe(three.slice(three.indexOf("## Ticket A"), three.indexOf("## Ticket B")).replace(/^.*\n/, "").trim());
+    expect(a?.expectedFiles).toEqual(expect.arrayContaining(["backend/edms/api.py", "frontend/src/edms/Page.tsx"]));
+    expect(b?.dependsOn).toEqual(["ticket-a"]);
+    expect(c?.risk).toBe("high");
+    expect(a?.difficulty).toMatch(/medium|high/);
+  });
+  it("complex matrix", () => {
+    const nl = "Please make the checkout flow better for returning customers. ".repeat(14);
+    expect(pickStrategy("Rename foo to bar in utils.ts").complex).toBe(false);
+    expect(pickStrategy("How does the retry in the HTTP client work and why add it?").complex).toBe(false);
+    expect(pickStrategy(three, { readOnly: true }).complex).toBe(false);
+    expect(pickStrategy(three).complex).toBe(true);
+    const n = pickStrategy(`Implement ${nl}`);
+    expect(n.complex).toBe(true);
+    expect(n.tasks).toBeUndefined();
+    expect(pickStrategy("Convert 30 files from CommonJS to ESM").complex).toBe(false);
+    expect(pickStrategy("Implement a retry in the HTTP client").complex).toBe(false);
+  });
+  const real = fileURLToPath(new URL("../../eval/local/tasks-pmis/pmis-release-sprint/prompt.md", import.meta.url));
+  it.skipIf(!existsSync(real))("the real evaluation prompt gives four tasks", () => {
+    const r = pickStrategy(readFileSync(real, "utf8"));
+    expect(r.complex).toBe(true);
+    expect(r.tasks).toHaveLength(4);
+    for (const t of r.tasks ?? []) { expect(t.requirement.length).toBeGreaterThan(500); expect(t.expectedFiles.length).toBeGreaterThan(0); }
   });
 });

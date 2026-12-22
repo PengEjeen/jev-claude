@@ -26,6 +26,7 @@ import errno
 import shlex
 import shutil
 import hashlib
+import subprocess
 import tempfile
 from pathlib import Path
 from datetime import datetime
@@ -95,15 +96,19 @@ legacy_agents = {
 scripts = [
     ("UserPromptSubmit", None, "claude-hook.ts"),
     ("PreToolUse", "Agent|Task", "claude-fork.ts"),
-    ("PostToolUse", "Agent|Task", "claude-result.ts"),
+    ("PostToolUse", "Agent|Task|Workflow", "claude-result.ts"),
     ("PostToolUseFailure", "Agent|Task", "claude-result.ts"),
     ("PostToolUse", "SubagentHandback", "claude-handoff.ts"),
     ("SubagentStop", None, "claude-handoff.ts"),
     ("SubagentStart", None, "claude-handoff.ts"),
     ("PostToolUse", None, "board-post-tool.mjs"),
     ("PreToolUse", "SendMessage", "board-send-policy.mjs"),
+    ("PreToolUse", "Edit|Write|NotebookEdit", "claude-checkpoint.ts"),
     ("PostToolUse", "Skill", "claude-result.ts"),
 ]
+
+# Per-script hook timeout in seconds; the first-edit checkpoint must answer fast. Default 12.
+timeouts = {"claude-checkpoint.ts": 5}
 
 # The rule is read, written and removed only through a descriptor of its directory that was
 # opened without following a symlink, so a symlink swapped in after the checks is not followed
@@ -161,6 +166,21 @@ def load_json(path):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def workflow_digest(path):
+    # The installed copy carries a per-machine skill/MCP snapshot; compare it without that block.
+    text = re.sub(rb"(// <jev-catalog:begin>\n).*?(\n// <jev-catalog:end>)", rb"\1const JEV_CATALOG = {}\2", path.read_bytes(), flags=re.S)
+    return hashlib.sha256(text).hexdigest()
+
+def install_workflow(src, dst):
+    builder = root / "bin/build-workflow.ts"
+    tsx = root / "node_modules/.bin/tsx"
+    if builder.is_file() and tsx.is_file():
+        done = subprocess.run([str(tsx), str(builder), "--out", str(dst), "--catalog", str(home)], cwd=root, capture_output=True)
+        if done.returncode == 0:
+            return
+        print(f"warning: workflow build failed for {src.stem}, installed a plain copy")
+    shutil.copy2(src, dst)
 
 def render_rule():
     codex_task = shlex.quote(str(root / "bin/codex-task.sh"))
@@ -303,7 +323,7 @@ if action == "status":
 
     for src in sorted(workflows_src.glob("*.js")):
         dst = workflows_dir / src.name
-        status = "MISSING" if not dst.is_file() else "OK" if digest(dst) == digest(src) else "OUTDATED OR CUSTOMIZED"
+        status = "MISSING" if not dst.is_file() else "OK" if workflow_digest(dst) == workflow_digest(src) else "OUTDATED OR CUSTOMIZED"
         print(f"workflow {src.stem}: {status}")
 
     status = "MISSING" if not rule_path.is_file() else "OK" if rule_path.read_bytes() == render_rule() else "OUTDATED OR CUSTOMIZED"
@@ -354,7 +374,7 @@ if action == "uninstall":
 
     for src in sorted(workflows_src.glob("*.js")):
         dst = workflows_dir / src.name
-        if dst.is_file() and digest(dst) == digest(src):
+        if dst.is_file() and workflow_digest(dst) == workflow_digest(src):
             dst.unlink()
             print(f"Removed workflow: {src.stem}")
         elif dst.exists():
@@ -574,11 +594,11 @@ try:
     print(f"{'Installed' if skill_updated else 'Current'} skill: {skill_name}")
     for src in sorted(workflows_src.glob("*.js")):
         dst = workflows_dir / src.name
-        if dst.is_file() and digest(dst) == digest(src):
+        if dst.is_file() and workflow_digest(dst) == workflow_digest(src):
             continue
         workflows_dir.mkdir(parents=True, exist_ok=True)
         backup(dst)
-        shutil.copy2(src, dst)
+        install_workflow(src, dst)
         print(f"Installed workflow: {src.stem}")
 
     original_skill = owned_skill
@@ -616,7 +636,7 @@ for event, matcher, script in scripts:
         "hooks": [{
             "type": "command",
             "command": command,
-            "timeout": 12,
+            "timeout": timeouts.get(script, 12),
         }]
     }
 

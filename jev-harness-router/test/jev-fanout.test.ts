@@ -1,28 +1,30 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "workflows", "jev-fanout.js"), "utf8").replace("export const", "const");
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-type Opts = { label: string; agentType: string; model?: string; effort?: string };
+type Opts = { label: string; agentType: string; model?: string; effort?: string; schema?: unknown };
 type Calls = { prompt: string; opts: Opts }[];
-// reply(label) returns the agent result or throws; waves[] records the labels per parallel() call.
-const run = (args: unknown, o: { calls?: Calls; waves?: string[][]; reply?: (label: string) => unknown } = {}) => {
-  const labels = new Map<() => Promise<unknown>, string>();
-  return new AsyncFunction("args", "agent", "parallel", "log", src)(
+const okR = (label: string, extra: object = {}) => ({ ok: true, summary: `r:${label}`, files: [], checks: [], ...extra });
+// reply(label) may return a value, a promise (to gate a piece) or throw; events logs start/end order.
+const run = (args: unknown, o: { calls?: Calls; events?: string[]; reply?: (label: string) => unknown } = {}) =>
+  new AsyncFunction("args", "agent", "parallel", "log", src)(
     args,
-    async (prompt: string, opts: Opts) => { o.calls?.push({ prompt, opts }); return o.reply ? o.reply(opts.label) : `r:${opts.label}`; },
-    async (thunks: (() => Promise<unknown>)[]) => {
-      const before = o.calls?.length ?? 0;
-      const res = await Promise.all(thunks.map(t => t().catch(() => null)));
-      o.waves?.push((o.calls ?? []).slice(before).map(c => c.opts.label));
-      void labels;
-      return res;
+    async (prompt: string, opts: Opts) => {
+      o.calls?.push({ prompt, opts });
+      o.events?.push(`start:${opts.label}`);
+      const v = await (o.reply ? o.reply(opts.label) : okR(opts.label));
+      o.events?.push(`end:${opts.label}`);
+      return v;
     },
+    () => { throw new Error("parallel is a barrier and must not be used"); },
     () => {});
-};
+const gate = () => { let open!: (v?: unknown) => void; const p = new Promise(r => { open = r; }); return { p, open }; };
 const w = (id: string, files: string[], extra: object = {}) => ({ id, title: id, prompt: `do ${id}`, files, ...extra });
+type Out = { id: string; status: string; reason?: string; serializedBy?: string[] };
+const st = (out: Out[]) => Object.fromEntries(out.map(o => [o.id, o.status]));
 
 describe("jev-fanout validation", () => {
   const edit = w("a", ["f.ts"]);
@@ -43,6 +45,13 @@ describe("jev-fanout validation", () => {
     await expect(run({ pieces: [w("dots", ["src/../src/a.ts"])] })).rejects.toThrow('piece "dots"');
     await expect(run({ pieces: [w("up", ["..\\a.ts"])] })).rejects.toThrow("repo-relative");
   });
+  it("rejects the id review and treats '.', 'a/./b' and repeated slashes as overlapping paths", async () => {
+    await expect(run({ pieces: [w("review", ["x"])] })).rejects.toThrow('"review"');
+    for (const f of [".", "./", "src/./x.ts", "src//x.ts", "src/x.ts/"]) {
+      const out: Out[] = await run({ pieces: [w("a", ["src/x.ts"]), w("b", [f])] });
+      expect(out.find(o => o.id === "b")!.serializedBy, f).toEqual(["a"]);
+    }
+  });
   it("defaults ids by index so titles may repeat", async () => {
     const out = await run({ pieces: [{ title: "t", prompt: "p", readOnly: true }, { title: "t", prompt: "p", readOnly: true }] });
     expect(out.map((o: { id: string }) => o.id)).toEqual(["p1", "p2"]);
@@ -50,39 +59,50 @@ describe("jev-fanout validation", () => {
 });
 
 describe("jev-fanout scheduling", () => {
-  it("runs dependsOn in waves and parallel pieces together", async () => {
-    const waves: string[][] = [];
-    await run({ pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"], { dependsOn: ["a", "b"] })] }, { waves, calls: [] });
-    expect(waves).toEqual([["a", "b"], ["c"]]);
+  it("a slow independent piece does not delay a chain: C starts before A ends", async () => {
+    const events: string[] = [];
+    const g = gate();
+    const p = run({ pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"], { dependsOn: ["b"] })] }, { events, reply: l => l === "a" ? g.p.then(() => okR("a")) : okR(l) });
+    await vi.waitFor(() => expect(events).toContain("end:c"));
+    expect(events).not.toContain("end:a");
+    g.open();
+    expect(st(await p)).toEqual({ a: "ok", b: "ok", c: "ok" });
+  });
+  it("a piece waits only for its own dependencies, not the whole wave", async () => {
+    const events: string[] = [];
+    const g = gate();
+    const p = run({ pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"], { dependsOn: ["a"] })] }, { events, reply: l => l === "b" ? g.p.then(() => okR("b")) : okR(l) });
+    await vi.waitFor(() => expect(events).toContain("end:c"));
+    g.open();
+    await p;
   });
   it("mode pipeline chains each piece on the previous one", async () => {
-    const waves: string[][] = [];
-    await run({ mode: "pipeline", pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"])] }, { waves, calls: [] });
-    expect(waves).toEqual([["a"], ["b"], ["c"]]);
+    const events: string[] = [];
+    await run({ mode: "pipeline", pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"])] }, { events });
+    expect(events).toEqual(["start:a", "end:a", "start:b", "end:b", "start:c", "end:c"]);
   });
-  it("serializes writers with the same file or a directory prefix, never in one wave", async () => {
-    const waves: string[][] = [];
-    const out = await run({ pieces: [w("a", ["src/x.ts"]), w("b", ["src/x.ts"]), w("c", ["src"]), w("d", ["lib/y.ts"]), w("e", ["src/*.ts"])] }, { waves, calls: [] });
-    for (const wave of waves) for (const [x, y] of [["a", "b"], ["a", "c"], ["b", "c"], ["a", "e"], ["c", "e"]]) expect(wave.includes(x!) && wave.includes(y!)).toBe(false);
-    expect(waves[0]).toEqual(["a", "d"]);
-    expect(out.find((o: { id: string }) => o.id === "b").serializedBy).toEqual(["a"]);
-    expect(out.find((o: { id: string }) => o.id === "d").serializedBy).toBeUndefined();
-  });
-  it("./src/a.ts and src/a.ts are the same file and serialized", async () => {
-    const waves: string[][] = [];
-    await run({ pieces: [w("a", ["./src/a.ts"]), w("b", ["src/a.ts"])] }, { waves, calls: [] });
-    expect(waves).toEqual([["a"], ["b"]]);
+  it("serializes overlapping writers (file, dir prefix, glob, ./ form) and reports serializedBy", async () => {
+    const events: string[] = [];
+    const out: Out[] = await run({ pieces: [w("a", ["src/x.ts"]), w("b", ["./src/x.ts"]), w("c", ["src"]), w("d", ["lib/y.ts"]), w("e", ["src/*.ts"])] }, { events });
+    for (const [x, y] of [["a", "b"], ["a", "c"], ["b", "c"], ["a", "e"], ["c", "e"]]) {
+      const [s1, e1, s2, e2] = [`start:${x}`, `end:${x}`, `start:${y}`, `end:${y}`].map(v => events.indexOf(v)) as [number, number, number, number];
+      expect(e1 < s2 || e2 < s1).toBe(true);
+    }
+    expect(events.indexOf("start:d")).toBeLessThan(events.indexOf("end:a"));
+    expect(out.find(o => o.id === "b")!.serializedBy).toEqual(["a"]);
+    expect(out.find(o => o.id === "d")!.serializedBy).toBeUndefined();
   });
   it("serializing does not forward the earlier writer's output", async () => {
     const calls: Calls = [];
-    await run({ pieces: [w("a", ["x"]), w("b", ["x"])] }, { calls, reply: l => `SECRET-${l}` });
+    await run({ pieces: [w("a", ["x"]), w("b", ["x"])] }, { calls, reply: l => okR(l, { summary: `SECRET-${l}` }) });
     expect(calls[1]!.prompt).not.toContain("SECRET-a");
   });
-  it("runs overlapping readOnly pieces together and chunks more than 16 ready pieces", async () => {
-    const waves: string[][] = [];
-    const pieces = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}`, title: `r${i}`, prompt: "p", readOnly: true, files: ["same.ts"] }));
-    await run({ pieces }, { waves, calls: [] });
-    expect(waves.map(x => x.length)).toEqual([16, 4]);
+  it("never runs more than 16 agents at once", async () => {
+    let live = 0, peak = 0;
+    const pieces = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}`, title: `r${i}`, prompt: "p", readOnly: true }));
+    const out: Out[] = await run({ pieces }, { reply: async l => { live++; peak = Math.max(peak, live); await new Promise(r => setTimeout(r, 5)); live--; return okR(l); } });
+    expect(peak).toBe(16);
+    expect(out.every(o => o.status === "ok")).toBe(true);
   });
 });
 
@@ -96,6 +116,7 @@ describe("jev-fanout agents and prompts", () => {
     expect(t("x").opts.agentType).toBe("jev-builder");
     expect(t("x").prompt).toContain("Read-only: do not edit any file");
     expect(t("e").prompt).toContain("Edit only these files: f");
+    expect(t("e").opts.schema).toBeTruthy();
   });
   it("passes model/effort only when supplied", async () => {
     const calls: Calls = [];
@@ -103,78 +124,180 @@ describe("jev-fanout agents and prompts", () => {
     expect(calls[0]!.opts).toMatchObject({ model: "haiku", effort: "low" });
     expect("model" in calls[1]!.opts || "effort" in calls[1]!.opts).toBe(false);
   });
-  it("injects the dependency's Handoff section or a 600-char head, capped at 2000 total", async () => {
+  it("does not repeat the Edit-only line when the piece prompt has it", async () => {
+    const calls: Calls = [];
+    await run({ pieces: [w("a", ["a"], { prompt: "do a\nEdit only these files: a" })] }, { calls });
+    expect(calls[0]!.prompt.match(/Edit only these files/g)).toHaveLength(1);
+  });
+  it("keeps the plan marker as the first line of the prompt", async () => {
+    const calls: Calls = [];
+    await run({ planId: "P1", pieces: [w("a", ["a"], { prompt: "<!--jev-plan:P1:a-->\ndo a" }), w("b", ["b"], { prompt: "<!--jev-plan:P1:b-->\ndo b", dependsOn: ["a"] })] }, { calls });
+    expect(calls[0]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:a-->");
+    expect(calls[1]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:b-->");
+  });
+  it("gives a dependent only the dependency's summary, files and checks, capped at 2000 total", async () => {
     const calls: Calls = [];
     const long = "x".repeat(5000);
     await run({ pieces: [
       w("a", ["a"]), w("b", ["b"]), w("c", ["c"]), w("d", ["d"]), w("e", ["e"]),
       w("z", ["z"], { dependsOn: ["a", "b", "c", "d", "e"] }),
-    ] }, { calls, reply: l => l === "a" ? `huge log ${long}\nfiles changed: a.ts\nHandoff: use fnA in a.ts` : long });
+    ] }, { calls, reply: l => l === "a" ? okR("a", { summary: "use fnA", files: ["a.ts"], checks: [{ cmd: "npm test", pass: true }], followups: ["SECRETFOLLOW"] }) : okR(l, { summary: long }) });
     const z = calls.find(c => c.opts.label === "z")!.prompt;
-    expect(z).toContain("use fnA in a.ts");
-    expect(z).not.toContain("huge log");
+    expect(z).toContain("use fnA");
+    expect(z).toContain("files: a.ts");
+    expect(z).toContain("npm test:pass");
+    expect(z).not.toContain("SECRETFOLLOW");
     expect(z).toContain("trimmed to 2000 chars");
-    const injected = z.slice(0, z.indexOf("do z"));
+    const injected = z.slice(z.indexOf("Facts from"), z.indexOf("Edit only"));
     expect(injected.length).toBeLessThan(2000 + 200);
     expect(injected).not.toContain("x".repeat(601));
   });
 });
 
-describe("jev-fanout failure handling", () => {
-  it("holds only transitive dependents of a failed piece; unrelated pieces still run", async () => {
+describe("jev-fanout result judgement and isolation", () => {
+  it("null, throw, ok:false and empty string are failed with a reason", async () => {
+    const replies: Record<string, () => unknown> = {
+      a: () => null, b: () => { throw new Error("schema failed"); }, c: () => ({ ok: false, summary: "tests broke" }), d: () => "  ", e: () => okR("e"),
+    };
+    const out: Out[] = await run({ pieces: Object.keys(replies).map(i => w(i, [i])) }, { reply: l => replies[l]!() });
+    expect(st(out)).toEqual({ a: "failed", b: "failed", c: "failed", d: "failed", e: "ok" });
+    expect(out.map(o => o.reason)).toEqual(["no result", "schema failed", "tests broke", "empty result", undefined]);
+  });
+  it("a failure holds only its transitive dependents; independent pieces still run", async () => {
     const calls: Calls = [];
-    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] }), w("c", ["c"], { dependsOn: ["b"] }), w("u", ["u"])] }, {
-      calls, reply: l => { if (l === "a") throw new Error("boom"); return `r:${l}`; } });
-    const st = Object.fromEntries(out.map((o: { id: string; status: string }) => [o.id, o.status]));
-    expect(st).toEqual({ a: "failed", b: "held", c: "held", u: "ok" });
+    const out: Out[] = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] }), w("c", ["c"], { dependsOn: ["b"] }), w("u", ["u"])] }, {
+      calls, reply: l => { if (l === "a") throw new Error("boom"); return okR(l); } });
+    expect(st(out)).toEqual({ a: "failed", b: "held", c: "held", u: "ok" });
     expect(calls.map(c => c.opts.label).sort()).toEqual(["a", "u"]);
-    expect(out[0].reason).toBe("boom");
+    expect(out[0]!.reason).toBe("boom");
+    expect(out[1]!.reason).toBe("held: dependency a failed");
   });
   it("a writer serialized behind a failed writer (no dependsOn) still runs", async () => {
-    const out = await run({ pieces: [w("a", ["x"]), w("b", ["x"])] }, { reply: l => { if (l === "a") throw new Error("boom"); return "ok"; } });
-    expect(out.map((o: { status: string }) => o.status)).toEqual(["failed", "ok"]);
-    expect(out[1].serializedBy).toEqual(["a"]);
+    const out: Out[] = await run({ pieces: [w("a", ["x"]), w("b", ["x"])] }, { reply: l => { if (l === "a") throw new Error("boom"); return okR(l); } });
+    expect(out.map(o => o.status)).toEqual(["failed", "ok"]);
+    expect(out[1]!.serializedBy).toEqual(["a"]);
   });
-  it("empty/null/error-flag results fail", async () => {
-    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"]), w("c", ["c"])] }, { reply: l => ({ a: null, b: "  ", c: { error: "x" } }[l as "a"]) });
-    expect(out.map((o: { status: string }) => o.status)).toEqual(["failed", "failed", "failed"]);
+  it("a string result is unknown: dependents held unless continueOnUnknown", async () => {
+    const mk = (extra: object) => run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"], ...extra })] }, { reply: l => l === "a" ? "done, I think" : okR(l) });
+    const held: Out[] = await mk({});
+    expect(held.map(o => o.status)).toEqual(["unknown", "held"]);
+    expect(held[1]!.reason).toBe("held: dependency a unknown");
+    const cont: Out[] = await mk({ continueOnUnknown: true });
+    expect(cont.map(o => o.status)).toEqual(["unknown", "ok"]);
   });
-  it("unknown result is not success: dependents held unless continueOnUnknown", async () => {
-    const mk = (extra: object) => run({ pieces: [w("a", ["a"], extra), w("b", ["b"], { dependsOn: ["a"] })] }, { reply: l => l === "a" ? {} : "done" });
-    const held = await mk({});
-    expect(held.map((o: { status: string }) => o.status)).toEqual(["unknown", "held"]);
-    expect(held[1].reason).toBe("held: dependency unknown");
-    const cont = await mk({ continueOnUnknown: true });
-    expect(cont.map((o: { status: string }) => o.status)).toEqual(["unknown", "ok"]);
+  it("outputs files, checks, followups and timestamps", async () => {
+    const [o] = await run({ pieces: [w("a", ["a"])] }, { reply: l => okR(l, { files: ["a.ts"], checks: [{ cmd: "t", pass: true }], followups: ["f"] }) });
+    expect(o).toMatchObject({ id: "a", status: "ok", result: "r:a", files: ["a.ts"], checks: [{ cmd: "t", pass: true }], followups: ["f"] });
+    expect(o.endedAt).toBeGreaterThanOrEqual(o.startedAt);
   });
 });
 
 describe("jev-fanout reviewer", () => {
-  it("runs only when requested and sees a compact summary, not worker output", async () => {
+  it("is off by default; when on it sees only {id,status,files,checks}", async () => {
+    const none: Out[] = await run({ pieces: [w("a", ["a"])] });
+    expect(none.map(o => o.id)).toEqual(["a"]);
     const calls: Calls = [];
-    const big = `first line\n${"LOGLINE ".repeat(200)}\nfiles changed: a.ts`;
-    const none = await run({ pieces: [w("a", ["a"])] }, { calls: [], reply: () => big });
-    expect(none.map((o: { id: string }) => o.id)).toEqual(["a"]);
-    const out = await run({ reviewer: true, pieces: [w("a", ["a"])] }, { calls, reply: l => l === "review" ? "ok" : big });
+    const out: Out[] = await run({ reviewer: true, pieces: [w("a", ["a"])] }, { calls, reply: l => l === "review" ? okR("review") : okR(l, { summary: "SECRETTEXT", files: ["a.ts"], checks: [{ cmd: "t", pass: true }] }) });
     const rv = calls.find(c => c.opts.label === "review")!;
     expect(rv.opts.agentType).toBe("jev-reviewer");
-    expect(rv.prompt).toContain("first line");
-    expect(rv.prompt).toContain("files changed: a.ts");
-    expect(rv.prompt).not.toContain("LOGLINE LOGLINE");
-    expect(out.at(-1).id).toBe("review");
+    expect(rv.prompt).toContain('"files":["a.ts"]');
+    expect(rv.prompt).toContain('"checks"');
+    expect(rv.prompt).not.toContain("SECRETTEXT");
+    expect(out.at(-1)!.id).toBe("review");
   });
-});
-
-describe("jev-fanout reviewer failure", () => {
   it("keeps piece results and reports a failed reviewer entry when the reviewer throws", async () => {
-    const out = await run({ reviewer: true, pieces: [w("a", ["a"])] }, { reply: l => { if (l === "review") throw new Error("usage limit"); return "done"; } });
-    expect(out[0]).toMatchObject({ id: "a", status: "ok", result: "done" });
+    const out: Out[] = await run({ reviewer: true, pieces: [w("a", ["a"])] }, { reply: l => { if (l === "review") throw new Error("usage limit"); return okR(l); } });
+    expect(out[0]).toMatchObject({ id: "a", status: "ok" });
     expect(out.at(-1)).toMatchObject({ id: "review", status: "failed", reason: "usage limit" });
   });
 });
 
 describe("jev-fanout source", () => {
-  it("uses no nondeterministic APIs", () => {
-    expect(src).not.toMatch(/Date\.now|Math\.random|new Date\(/);
+  it("uses no random or argless-Date APIs", () => {
+    expect(src).not.toMatch(/Math\.random|new Date\(\)/);
+  });
+});
+
+// Request mode runs against a stub of the bundled core, so these tests do not depend on src/workflow-core.ts.
+const STUB = `var JEV = {
+  CANDIDATE_SCHEMA: { type: 'object', title: 'stub' },
+  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'] } : { ok: false, error: 'bad' },
+  planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
+    pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement, agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
+  recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', effort: 'high', reason: 'capability gap' } : { retry: false, reason: 'env' },
+};`;
+const reqSrc = src.replace(/\/\/ <jev-core:begin>[\s\S]*?\/\/ <jev-core:end>/, () => STUB);
+const task = (id: string, extra: object = {}) => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}.ts`], ...extra });
+const runReq = (args: unknown, o: { calls?: Calls; events?: string[]; plan?: unknown; reply?: (label: string) => unknown } = {}) =>
+  new AsyncFunction("args", "agent", "parallel", "log", reqSrc)(args, async (prompt: string, opts: Opts) => {
+    o.calls?.push({ prompt, opts });
+    o.events?.push(`start:${opts.label}`);
+    const v = opts.label === "plan" ? ("plan" in o ? o.plan : { tasks: [task("a"), task("b")] }) : await (o.reply ? o.reply(opts.label) : okR(opts.label));
+    o.events?.push(`end:${opts.label}`);
+    return v;
+  }, () => {}, () => {});
+type Req = { plan: { strategy: string; reason: string; notes: string[] }; results: (Out & { retried?: boolean; retryReason?: string })[] };
+
+describe("jev-fanout request mode", () => {
+  it("plans with one read-only explorer, then runs a parallel plan concurrently", async () => {
+    const calls: Calls = [], events: string[] = [];
+    const g = gate();
+    const p: Promise<Req> = runReq({ request: "build X" }, { calls, events, reply: l => l === "a" ? g.p.then(() => okR("a")) : okR(l) });
+    await vi.waitFor(() => expect(events).toContain("end:b"));
+    expect(events).not.toContain("end:a");
+    g.open();
+    const out = await p;
+    expect(calls[0]!.opts).toMatchObject({ label: "plan", phase: "Plan", agentType: "jev-explorer", effort: "medium", schema: { title: "stub" } });
+    expect(calls[0]!.prompt.startsWith("build X")).toBe(true);
+    expect(out.plan).toMatchObject({ strategy: "parallel", reason: "stub", notes: ["n1"] });
+    expect(st(out.results)).toEqual({ a: "ok", b: "ok" });
+  });
+  it("a single plan calls exactly one builder", async () => {
+    const calls: Calls = [];
+    const out: Req = await runReq({ request: "x" }, { calls, plan: { tasks: [task("a")] } });
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
+    expect(out.plan.strategy).toBe("single");
+  });
+  it.each([["null", null], ["invalid", { tasks: [] }]])("a %s planner result falls back to one builder with the whole request", async (_n, plan) => {
+    const calls: Calls = [];
+    const out: Req = await runReq({ request: "do it all" }, { calls, plan });
+    expect(out.plan).toMatchObject({ strategy: "single", reason: "planner returned no usable candidates" });
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
+    expect(calls[1]!.prompt).toContain("do it all");
+  });
+  it("a thrown planner error falls back the same way", async () => {
+    const out: Req = await new AsyncFunction("args", "agent", "parallel", "log", reqSrc)({ request: "r" },
+      async (_p: string, o: Opts) => { if (o.label === "plan") throw new Error("schema"); return okR(o.label); }, () => {}, () => {});
+    expect(out.plan.reason).toBe("planner returned no usable candidates");
+    expect(out.results).toHaveLength(1);
+  });
+  it("retries a capability failure once with the recovery model; env failures are not retried; others are not re-run", async () => {
+    const calls: Calls = [];
+    let n = 0;
+    const out: Req = await runReq({ request: "x", reviewer: false }, { calls, plan: { tasks: [task("a"), task("b"), task("c", { dependsOn: ["a"] })] },
+      reply: l => { if (l === "a" && n++ === 0) return { ok: false, summary: "capability: too hard" }; if (l === "b") return { ok: false, summary: "EACCES denied" }; return okR(l); } });
+    const ran = (l: string) => calls.filter(c => c.opts.label === l);
+    expect(ran("a")).toHaveLength(2);
+    expect(ran("a")[1]!.opts).toMatchObject({ model: "opus", effort: "high" });
+    expect(ran("b")).toHaveLength(1);
+    expect(ran("c")).toHaveLength(1);
+    expect(st(out.results)).toEqual({ a: "ok", b: "failed", c: "ok" });
+    expect(out.results[0]).toMatchObject({ retried: true, retryReason: "capability gap" });
+    expect(out.results[1]!.retried).toBeUndefined();
+  });
+  it("a piece that fails again after its retry stays failed and holds dependents", async () => {
+    const out: Req = await runReq({ request: "x" }, { plan: { tasks: [task("a"), task("c", { dependsOn: ["a"] })] }, reply: l => l === "a" ? { ok: false, summary: "capability" } : okR(l) });
+    expect(st(out.results)).toEqual({ a: "failed", c: "held" });
+  });
+  it("forwards model and effort locks to the planner and the planned pieces", async () => {
+    const calls: Calls = [];
+    await runReq({ request: "x", model: "haiku", effort: "low" }, { calls });
+    expect(calls.every(c => c.opts.model === "haiku" && c.opts.effort === "low")).toBe(true);
+  });
+  it("pieces mode keeps its plain array and never calls the planner", async () => {
+    const calls: Calls = [];
+    const out = await runReq({ request: "ignored", pieces: [w("a", ["a"])] }, { calls });
+    expect(Array.isArray(out)).toBe(true);
+    expect(calls.map(c => c.opts.label)).toEqual(["a"]);
   });
 });
