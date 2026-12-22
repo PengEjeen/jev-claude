@@ -29,15 +29,15 @@ describe("policy context budget", () => {
   it("gives the adaptive strategy, verification and selective reviewer wording, and never tells the lead to create a worktree", () => {
     const ctx = hook("Implement a retry in the HTTP client");
     expect(ctx).toContain("Probe first");
-    for (const word of ["Direct:", "One worker:", "Parallel:", "Pipeline:", "built-in Workflow tool"]) expect(ctx).toContain(word);
+    for (const word of ["Direct:", "Delegate:", "Parallel:", "Pipeline:"]) expect(ctx).toContain(word);
     expect(ctx).not.toContain("whole test collection");
     expect(ctx).toContain("existing tests of touched modules");
     expect(ctx).toContain("widen to the whole suite only for shared/public interfaces or high risk");
-    expect(ctx).toContain("many same-kind items (roughly 10+)".replace("many","Many"));
-    expect(ctx).toContain("starting heuristics");
+    expect(ctx).toContain("Strategy undecided");
     expect(ctx).not.toMatch(/3\+ files|~150 lines/);
     expect(ctx).toContain("rerun at most twice");
-    expect(ctx).toContain("jev-reviewer when risk is high");
+    expect(ctx).toContain("jev-reviewer only when independent review is needed");
+    expect(ctx).toContain("never to repeat tests already run");
     expect(ctx).toContain('"review skipped: <reason>"');
     expect(ctx).toContain("ask the user before using worktree isolation");
     expect(ctx).not.toMatch(/create (a )?(git )?worktree/i);

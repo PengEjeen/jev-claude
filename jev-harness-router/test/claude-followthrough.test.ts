@@ -90,7 +90,7 @@ describe("the prompt hook with a router answer", () => {
   it("gives the same strategy paragraph without self-routing, and logs the injected size", () => {
     const { output } = prompt("Implement a retry in the HTTP client");
     expect(output.additionalContext).toContain("Probe first");
-    expect(output.additionalContext).toContain("Parallel: 2+ independent pieces");
+    expect(output.additionalContext).toContain("Parallel: 2+ independent, sizeable pieces");
     expect(output.additionalContext).not.toContain("SELF-ROUTING");
     const row = events().filter(event => event.event === "route_context").at(-1);
     expect(row?.injectedChars).toBe(output.additionalContext.length);
@@ -138,21 +138,23 @@ describe("the prompt hook leaves harness messages alone", () => {
 describe("skill follow-through", () => {
   const TASK = "Write the tests first, then implement the login feature";
 
-  it("requires the recommended skill or a reason it does not fit", () => {
+  it("requires a skill the user named or the classifier picked, and names it in one line only", () => {
+    const named = prompt(`${TASK}, using ${SKILL}`, { FAKE_SKILL: SKILL }).output.additionalContext;
+    expect(named).toContain(`Required: before other work, call the Skill tool with ${SKILL}, or state in one line why it does not fit.`);
     const { output } = prompt(TASK, { FAKE_SKILL: SKILL });
     expect(output.additionalContext).toContain(`Skill: ${SKILL}`);
-    expect(output.additionalContext).toContain(
-      `Required: before other work, call the Skill tool with ${SKILL}, or state in one line why it does not fit.`);
+    expect(output.additionalContext.match(/^Required: .*$/gm)).toHaveLength(1);
+    expect(output.additionalContext.split("\n").filter((line: string) => line.includes(SKILL) && !line.startsWith("Source:"))).toHaveLength(1);
   }, 15_000);
 
   const FOLLOW = `call the Skill tool with ${SKILL}, or state in one line why it does not fit.`;
 
-  it("asks the lead the same way when the worker cannot use Skill", () => {
+  it("still asks for the skill when the worker cannot use Skill", () => {
     for (const name of ["jev-explorer", "jev-architect", "jev-builder"]) {
       write(join(config, "agents", `${name}.md`), `---\nname: ${name}\ntools: Read, Glob, Grep, Edit, Write, Bash\n---\n`);
     }
     const { output } = prompt(TASK, { FAKE_SKILL: SKILL });
-    expect(output.additionalContext).toContain(`If the lead has Skill, ${FOLLOW}`);
+    expect(output.additionalContext).toContain(`Required: before other work, ${FOLLOW}`);
   }, 15_000);
 
   const fork = (toolInput: object, extra: object = {}) => run("bin/claude-fork.ts",

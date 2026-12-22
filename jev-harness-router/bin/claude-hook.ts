@@ -1,10 +1,10 @@
 import { exitAfterFlush, loadEnv } from "./util.ts";
-import { routeClaudeTask, useSkill } from "../src/claude-routing.ts";
+import { recommendationLines, routeClaudeTask } from "../src/claude-routing.ts";
 import { checkoutOf, record, worstQaFail } from "../src/claude-telemetry.ts";
 import { isHarnessPrompt, userText } from "../src/claude-intent.ts";
 import { banKey } from "../src/claude-ban.ts";
 import { writeTurn } from "../src/claude-turn.ts";
-import { pickStrategy, saveStrategy, strategyLine, unrouted } from "../src/claude-strategy.ts";
+import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
 import { statSync } from "node:fs";
 import { boardDisabled, formatEntries, openItems } from "./board-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -46,9 +46,6 @@ async function main() {
   // Board and turn files are per session: never a made-up id that would join unrelated sessions.
   const sessionId = typeof input.session_id === "string" ? input.session_id : "";
 
-  // An older verdict must never guard a turn that is not routed (or whose routing throws).
-  saveStrategy(sessionId, unrouted("unrouted turn"));
-
   // A notification or another agent's report is not a task: nothing to route or record.
   if (!prompt || isHarnessPrompt(prompt)) return;
   if (prompt.startsWith("/")) {
@@ -62,7 +59,7 @@ async function main() {
 
   const cwd = input.cwd ?? process.cwd();
 
-  const { route, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins, candidateSkill, readOnly, reason, disableQa, djangoReview } = await routeClaudeTask(
+  const { route, agent, codexMode, pluginAgent, recommendation, readOnly, reason, disableQa, djangoReview } = await routeClaudeTask(
     prompt,
     cwd,
     sessionId,
@@ -70,7 +67,9 @@ async function main() {
     typeof input.transcript_path === "string" ? input.transcript_path : undefined,
   );
 
-  const { streak: failStreak, unit: failUnit } = readOnly ? { streak: 0, unit: "" } : worstQaFail(checkoutOf(cwd), Date.now());
+  // Old Codex QA failures count only while Codex QA is in use: disabled QA must not push the model up.
+  const qaOn = !disableQa && process.env.JEV_CODEX_DISABLED !== "1";
+  const { streak: failStreak, unit: failUnit } = readOnly || !qaOn ? { streak: 0, unit: "" } : worstQaFail(checkoutOf(cwd), Date.now());
   const failScope = failUnit ? ` for unit "${failUnit}"` : "";
   const failOnly = failUnit ? ` This applies to unit "${failUnit}" only: other units may proceed.` : "";
 
@@ -80,27 +79,18 @@ async function main() {
     || (!codexMode && !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1");
 
   const decision = pickStrategy(prompt, { readOnly });
-  saveStrategy(sessionId, decision);
   const decided = strategyLine(decision);
-
+  const direct = decided !== undefined && decision.strategy === "direct";
   const context = [
     "[JEV ORCHESTRATION POLICY]",
-    `Source: ${route.source}${codexMode ? ` | Primary runner: Codex (${codexMode})` : ""} | Agent: ${pluginAgent ?? agent} | Model: ${route.model} | Effort: ${route.effort} | Skill: ${route.skill ?? "none"}${selfRouting ? "" : ` | Tools: ${route.tools.join(", ") || "default"}`}`,
-    ...(route.skill ? [`Required: before other work, ${useSkill(route.skill)}`] : []),
-    ...(!route.skill && candidateSkill ? [
-      `The installed ${agent} definition does not allow Skill, so the lead uses it. If the lead has Skill, ${useSkill(candidateSkill)}`,
-    ] : []),
-    ...(selfRouting ? [
+    `Source: ${route.source}${codexMode ? ` | Primary runner: Codex (${codexMode})` : ""} | Agent: ${direct ? "lead" : pluginAgent ?? agent} | Model: ${route.model} | Effort: ${route.effort} | Skill: ${route.skill ?? "none"}${selfRouting ? "" : ` | Tools: ${route.tools.join(", ") || "default"}`}`,
+    ...(selfRouting && !direct ? [
       `${classifierOff() ? "Classifier off" : `JEV routing unavailable${reason ? ` (${reason})` : ""}`}. SELF-ROUTING by task: explore jev-explorer; implement, debug, test jev-builder; research before planning jev-researcher; design, root cause jev-architect; review jev-reviewer.`,
-    ] : reason && !classifierOff() ? [
+    ] : reason && !classifierOff() && !selfRouting ? [
       `JEV routing fell back (${reason}).`,
     ] : []),
     ...(disableQa ? ["Honor the latest user instruction to skip QA. Do not recommend, invoke or delegate QA."] : []),
-    ...(mcpServers.length ? [`MCP servers: ${mcpServers.join(", ")}. Use ToolSearch to find their live tools.`] : []),
-    ...(!readOnly && fallbackPlugins?.skills.length ? [`${classifierOff() ? "Keyword-matched plugin skills" : "Plugin skills to consider"}: ${fallbackPlugins.skills.join(", ")}.`] : []),
-    ...(!readOnly && fallbackPlugins?.agents.length ? [`Plugin subagent to consider: ${fallbackPlugins.agents.join(", ")}.`] : []),
-    ...(!readOnly && fallbackPlugins?.mcpServers.length ? [`Installed MCP servers (look up via ToolSearch): ${fallbackPlugins.mcpServers.join(", ")}.`] : []),
-    ...(!readOnly && fallbackPlugins?.tools.length ? [`MCP tools seen in this project (check availability): ${fallbackPlugins.tools.join(", ")}.`] : []),
+    ...recommendationLines(recommendation, { classifierOff: classifierOff(), direct, readOnly }),
     ...(codexMode ? [
       `Run ${codexCommand} ${codexMode} once via Bash from the target checkout, passing the task on stdin through a quoted heredoc with the delimiter JEV_TASK_EOF (<<'JEV_TASK_EOF').`,
       ...(codexMode === "verify" ? [
@@ -120,14 +110,13 @@ async function main() {
       `The last Codex QA${failScope} here failed. Send the fix to jev-builder (it will run on opus).${failOnly}`,
     ] : []),
     ...(readOnly ? [
-      "This turn is read-only: do not modify files. Answer directly, with local read-only tools when needed; for several independent searches dispatch one read-only agent per piece in one message.",
+      `This turn is read-only: do not modify files. ${decision.strategy === "delegate" || direct ? decided : "Answer directly, with local read-only tools when needed; for several independent searches dispatch one read-only agent per piece in one message."}`,
     ] : [
-      ...(pluginAgent ? [`If delegating, prefer the installed subagent ${pluginAgent} when permitted.`] : []),
-      decided ?? "Probe first (files, independent pieces, dependencies). Direct: coupled, sequential or small work. One worker: one self-contained, read-heavy piece. Parallel: 2+ independent pieces if it saves time, one message, one jev-builder each; you write shared files (exports, indexes) last. Pipeline: B needs A's output. Many same-kind items (roughly 10+): built-in Workflow tool. Numbers: starting heuristics, your judgment decides.",
+      decided ?? "Strategy undecided. Probe first: read only the scope you need (files, independent pieces, dependencies), then pick. Direct: small, coupled or script-able work. Delegate: one read-heavy piece to one worker. Parallel: 2+ independent, sizeable pieces with disjoint files, one message, one jev-builder each. Pipeline: B needs A's output.",
       "Workers must not share files; if unavoidable, ask the user before using worktree isolation.",
       "Before reporting done, map each requirement to a check; run existing tests of touched modules too; widen to the whole suite only for shared/public interfaces or high risk; on failure fix and rerun at most twice, then report what still fails.",
       ...(djangoReview ? [] : [
-        `jev-reviewer when risk is high (e.g. many files, large diff, security/auth/money/concurrency/deletion/migration/public API, untested code)${hasQaGate ? " (before the QA gate)" : ""}; small edits: say "review skipped: <reason>". Fix Must-fix.`,
+        `jev-reviewer only when independent review is needed (security/auth/money/concurrency/data deletion/migration/public API, or doubt tests cannot settle), never to repeat tests already run${hasQaGate ? ", before the QA gate" : ""}; else say "review skipped: <reason>". Fix Must-fix.`,
       ]),
     ]),
     "Never override permissions or user constraints.",

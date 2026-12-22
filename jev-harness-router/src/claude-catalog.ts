@@ -4,7 +4,7 @@ import {
   type ToolCard,
 } from "./catalog/index.ts";
 import {
-  discoverClaudeCapabilities, observedPluginTools, pluginToolCards, rankCapabilities, recommendServers, recommendSkills, shortlist, strongMatch,
+  cachedCapabilities, requestText, observedPluginTools, pluginToolCards, rankCapabilities, recommendServers, recommendSkills, shortlist, strongMatch,
   PLUGIN_AGENT, PLUGIN_MCP, type CapabilityCard,
 } from "./claude-plugins.ts";
 import { isQaCapability } from "./claude-intent.ts";
@@ -26,13 +26,15 @@ export function createClaudeCatalog(...args: Parameters<typeof createClaudeCandi
 }
 
 /** The catalog, plus what in it actually matched the message. The rest only fills the list. */
-export function createClaudeCandidates(cwd: string, includeCodex = false, message = "", transcriptPath?: string, disableQa = false) {
-  const discovered = discoverClaudeCapabilities(cwd);
-  if (disableQa) {
-    for (const capabilities of [discovered.skills, discovered.agents, discovered.servers]) {
-      for (const id of capabilities.keys()) if (isQaCapability(id)) capabilities.delete(id);
-    }
-  }
+export function createClaudeCandidates(cwd: string, includeCodex = false, fullMessage = "", transcriptPath?: string, disableQa = false) {
+  // Matching reads the request, not whatever was pasted around it; one ranking per message is shared below.
+  const { text: message, bounded } = requestText(fullMessage);
+  const found = cachedCapabilities(cwd);
+  const discovered = disableQa ? {
+    skills: new Map([...found.skills].filter(([id]) => !isQaCapability(id))),
+    agents: new Map([...found.agents].filter(([id]) => !isQaCapability(id))),
+    servers: new Map([...found.servers].filter(([id]) => !isQaCapability(id))),
+  } : found;
   const observed = observedPluginTools(transcriptPath, discovered.servers);
   const tools: Record<string, ToolCard> = {
     ...DEFAULT_CATALOG.spec.tools,
@@ -60,5 +62,5 @@ export function createClaudeCandidates(cwd: string, includeCodex = false, messag
   });
   return { catalog, matched, strongSkill: strongMatch(discovered.skills, message),
     // What is worth naming in a hint: few and sure, where `matched` is anything that shares a word.
-    hintedSkills: recommendSkills(discovered.skills, message), hintedServers: recommendServers(discovered.servers, message) };
+    hintedSkills: recommendSkills(discovered.skills, message, 3, bounded), hintedServers: recommendServers(discovered.servers, message) };
 }

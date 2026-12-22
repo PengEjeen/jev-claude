@@ -24,6 +24,10 @@ type Event = {
   skill?: string | null;
   candidateSkill?: string | null;
   skillDropReason?: string | null;
+  toolUseId?: string;
+  routedModel?: string;
+  applied?: boolean | "unknown";
+  modelApplied?: boolean;
 };
 
 const events: Event[] = [];
@@ -121,4 +125,25 @@ for (const e of events) {
 }
 console.log("\nModel per agent (requested -> resolved):");
 if (Object.keys(applied).length) console.table(applied);
+else console.log("No applied models recorded yet.");
+
+// Recommended (fork routedModel) vs actual (resolvedModel), joined by toolUseId. applied: the event's
+// own value when present, else computed from the alias family; anything not knowable is counted as unknown.
+const family = (m?: string) => ["opus", "sonnet", "haiku"].find(f => m?.toLowerCase().includes(f));
+const recommended = new Map<string, string>();
+const notApplied = new Set<string>(); // auto mode: the fork hook did not set the model, so a family match proves nothing
+for (const e of events) if (e.event === "fork" && e.toolUseId && e.routedModel) { recommended.set(e.toolUseId, e.routedModel); if (e.modelApplied === false) notApplied.add(e.toolUseId); }
+const verdicts: Record<string, Record<string, number | string>> = {};
+for (const e of events) {
+  if (e.event !== "agent_applied") continue;
+  const rec = (e.toolUseId && recommended.get(e.toolUseId)) || undefined;
+  const a = family(rec), b = family(e.resolvedModel);
+  const verdict = typeof e.applied === "boolean" ? String(e.applied) : e.applied === "unknown" || !a || !b || notApplied.has(e.toolUseId ?? "") ? "unknown" : String(a === b);
+  const row = (verdicts[e.agent ?? "unknown"] ??= { recommended: "", actual: "", true: 0, false: 0, unknown: 0 });
+  row[verdict] = (row[verdict] as number) + 1;
+  row.recommended = [...new Set([...String(row.recommended).split(",").filter(Boolean), rec ?? "unknown"])].join(",");
+  row.actual = [...new Set([...String(row.actual).split(",").filter(Boolean), e.resolvedModel ?? "unknown"])].join(",");
+}
+console.log("\nRecommended vs actual model per agent (applied true/false/unknown):");
+if (Object.keys(verdicts).length) console.table(verdicts);
 else console.log("No applied models recorded yet.");

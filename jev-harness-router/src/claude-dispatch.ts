@@ -51,9 +51,13 @@ export function claimDispatch(sessionId: unknown, id: string) {
 }
 
 /**
- * Claims the oldest unclaimed task line of this agent type (a `{claim: id}` line marks it taken).
- * shortcut: same-type parallel agents may receive each other's lines, and two starts racing can
- * claim the same one; upgrade only if the board text must be exact.
+ * Gives the task line of this agent type's one pending dispatch, and claims it.
+ * SubagentStart carries no tool_use_id, so with two or more pending dispatches of one type
+ * (parallel agents) no start can be matched to its own line: all of them are claimed and
+ * nothing is returned. Nothing task-specific is better than another agent's task, and this
+ * link must never be the basis of any enforcement.
+ * shortcut: two starts racing on one pending row may both get it; a start that runs before
+ * its sibling's PreToolUse sees one pending row and takes it. Upgrade only with a real id link.
  */
 export function takeDispatch(sessionId: unknown, type: string): string | undefined {
   try {
@@ -63,9 +67,8 @@ export function takeDispatch(sessionId: unknown, type: string): string | undefin
     const text = read(path);
     const all = rows(text);
     // A claim covers only the rows before it, so a reused id queued later stays open.
-    const row = all.find((r, i) => live(r) && r.type === type && !all.slice(i + 1).some(c => c.claim === r.id));
-    if (!row) return;
-    append(path, { claim: row.id }, text);
-    return row.task as string;
+    const pending = all.filter((r, i) => live(r) && r.type === type && !all.slice(i + 1).some(c => c.claim === r.id));
+    for (const r of pending) append(path, { claim: r.id }, text);
+    return pending.length === 1 ? pending[0]!.task as string : undefined;
   } catch { /* no queue */ }
 }

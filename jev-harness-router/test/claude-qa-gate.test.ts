@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -84,8 +84,8 @@ describe("prompt hook QA gate", () => {
 
   it("points a writable turn at the reviewer and the researcher", () => {
     const context = hookContext("로그인 기능 추가해줘");
-    expect(context).toContain("jev-reviewer when risk is high");
-    expect(context).toContain("(before the QA gate)");
+    expect(context).toContain("jev-reviewer only when independent review is needed");
+    expect(context).toContain(", before the QA gate;");
     expect(context).toContain("research before planning jev-researcher");
     expect(context).toContain("QA GATE");
   });
@@ -98,14 +98,14 @@ describe("prompt hook QA gate", () => {
 
   it("asks for a report on the change when QA is disabled by the environment", () => {
     const context = hookContext("로그인 기능 추가해줘", temp, { JEV_CODEX_DISABLED: "1" });
-    expect(context).toContain("jev-reviewer when risk is high");
-    expect(context).not.toContain("(before the QA gate)");
+    expect(context).toContain("jev-reviewer only when independent review is needed");
+    expect(context).not.toContain(", before the QA gate;");
     expect(context).not.toContain("QA GATE");
   });
 
   it("keeps the reviewer line without naming a QA gate when QA is turned off", () => {
     const context = hookContext("QA 꺼줘. 로그인 기능 추가해줘");
-    expect(context).toContain("jev-reviewer when risk is high");
+    expect(context).toContain("jev-reviewer only when independent review is needed");
     expect(context).not.toContain("before the QA gate");
     expect(context).not.toContain("QA GATE");
   });
@@ -119,7 +119,28 @@ describe("prompt hook QA gate", () => {
   it("gives a Django review turn no extra reviewer line", () => {
     const dir = mkdtempSync(join(temp, "django-"));
     writeFileSync(join(dir, "manage.py"), "");
-    expect(hookContext("이 뷰 리뷰해줘", dir)).not.toContain("jev-reviewer when risk is high");
+    expect(hookContext("이 뷰 리뷰해줘", dir)).not.toContain("jev-reviewer only when independent review is needed");
+  });
+});
+
+describe("Codex QA fail streak", () => {
+  const dir = join(temp, "streak-project");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(temp, "jev-router"), { recursive: true });
+  const row = JSON.stringify({ event: "qa_verdict", checkout: realpathSync(dir), verdict: "FAIL", timestamp: new Date().toISOString() });
+  writeFileSync(join(temp, "jev-router", "events.jsonl"), (row + "\n").repeat(3));
+
+  it("is reported while Codex QA is in use", () => {
+    expect(hookContext("로그인 기능 추가해줘", dir)).toContain("has failed 3 times in a row");
+  });
+
+  it.each([
+    ["JEV_CODEX_DISABLED=1", "로그인 기능 추가해줘", { JEV_CODEX_DISABLED: "1" }],
+    ["a skip-QA instruction", "QA 꺼줘. 로그인 기능 추가해줘", {}],
+  ])("is ignored with %s", (_name, prompt, env) => {
+    const context = hookContext(prompt, dir, env);
+    expect(context).not.toContain("times in a row");
+    expect(context).not.toContain("Codex QA");
   });
 });
 
@@ -163,9 +184,8 @@ describe("prompt hook policy text", () => {
   it("tells the lead to split work and run several workers of one type", () => {
     const context = hookContext("Implement a retry in the HTTP client");
     expect(context).toContain("Probe first");
-    expect(context).toContain("Parallel: 2+ independent pieces");
+    expect(context).toContain("Parallel: 2+ independent, sizeable pieces with disjoint files");
     expect(context).toContain("one jev-builder each");
-    expect(context).toContain("you write shared files (exports, indexes) last");
     expect(context).toContain("Workers must not share files");
     expect(context).not.toContain("must be delegated in parallel");
   });
@@ -173,7 +193,7 @@ describe("prompt hook policy text", () => {
   it("lets a read-only turn fan out several agents of one type", () => {
     const context = hookContext("캐시는 어떻게 동작해?");
     expect(context).toContain("read-only");
-    expect(context).toContain("one read-only agent per piece in one message");
+    expect(context).toContain("Strategy: direct");
   });
 
   it("keeps a question short: no QA gate, no self-routing", () => {

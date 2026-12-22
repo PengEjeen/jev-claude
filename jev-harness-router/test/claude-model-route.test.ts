@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { routeModel } from "../src/claude-model-route.ts";
+import { classifyFailure, routeModel } from "../src/claude-model-route.ts";
 
 const route = (agent: string, prompt: string, rest: object = {}) => routeModel({ agent, prompt, env: {}, ...rest });
 
@@ -14,15 +14,18 @@ describe("routeModel", () => {
     ["fix the typo in the README", "jev-builder", { effort: "low" }],
     ["문서 오타 수정", "jev-builder", { effort: "low" }],
     ["Fix the race condition in the queue", "jev-builder", { effort: "high" }],
-    ["Fix the race condition and the auth bypass", "jev-builder", { model: "opus", effort: "high" }],
-    ["동시성 문제와 보안 취약점 수정", "jev-builder", { model: "opus", effort: "high" }],
+    ["Fix the race condition and the auth bypass", "jev-builder", { model: "opus", effort: "high", direction: "up" }],
+    ["동시성 문제와 보안 취약점 수정", "jev-builder", { model: "opus", effort: "high", direction: "up" }],
     ["Fix the failing parser test", "jev-builder", {}],
     ["find where foo is defined", "jev-explorer", { effort: "low" }],
     ["Where is X? Where is Y? Where is Z?", "jev-explorer", { effort: "high" }],
     ["Map the security-relevant call paths and summarise how each module reads configuration, caches it and invalidates it when the file changes on disk, across all packages in the repository", "jev-explorer", {}],
     ["Compare the auth libraries", "jev-researcher", { effort: "xhigh" }],
     ["Review the migration plan", "jev-architect", { effort: "xhigh" }],
-    ["Check the docs wording, simple pass", "jev-reviewer", { effort: "medium" }],
+    ["Check the docs wording, simple pass", "jev-reviewer", { model: "sonnet", effort: "medium", direction: "down" }],
+    ["find where foo is defined", "jev-researcher", { model: "haiku", effort: "low", direction: "down" }],
+    ["Fix the race condition, auth bypass and migration across modules? Why? How? What?", "jev-explorer", { model: "sonnet", effort: "high", direction: "up" }],
+    ["Compare auth and migration and crypto options? Which? Why? How?", "jev-researcher", { model: "opus", effort: "xhigh", direction: "up" }],
     ["Design the storage layer", "jev-architect", {}],
   ])("%s (%s)", (prompt, agent, expected) => {
     const result = route(agent, prompt);
@@ -31,16 +34,41 @@ describe("routeModel", () => {
     if (!("effort" in expected)) expect(result.effort).toBeUndefined();
     expect(result.applied).toBe(Object.keys(expected).length > 0);
     expect(result.reason).toBeTruthy();
+    if (!("direction" in expected)) expect(result.direction).toBe("none");
   });
 
-  it("never changes the model of researcher, architect or reviewer", () => {
-    for (const agent of ["jev-researcher", "jev-architect", "jev-reviewer"]) {
+  it("never moves researcher, architect or reviewer up, and never down on high-stakes work", () => {
+    for (const agent of ["jev-architect", "jev-reviewer"]) {
       expect(route(agent, "race condition, auth, migration, root cause", { failStreak: 2 }).model).toBeUndefined();
+    }
+    expect(route("jev-researcher", "race condition, auth, migration, root cause", { failStreak: 2 }).model).toBeUndefined();
+  });
+
+  it.each([
+    ["Review the uncommitted diff; it is a simple change to the payment rounding in src/money.ts", "jev-reviewer"],
+    ["Review the change to src/format.ts for correctness", "jev-reviewer"],
+    ["Simple check of the billing price update", "jev-architect"],
+    ["Simple review of the delete endpoint", "jev-reviewer"],
+  ])("never routes %s down", (prompt, agent) => {
+    expect(route(agent, prompt).model).toBeUndefined();
+  });
+
+  it("still routes a docs-wording review down", () => {
+    expect(route("jev-reviewer", "Review the README wording, simple pass")).toMatchObject({ model: "sonnet", direction: "down" });
+  });
+
+  it("a single hard signal changes effort, never the model", () => {
+    for (const agent of ["jev-builder", "jev-explorer", "jev-researcher", "jev-architect"]) {
+      expect(route(agent, "Look into the race condition").model).toBeUndefined();
     }
   });
 
+  it("keeps a mechanical builder on sonnet and never goes to haiku", () => {
+    expect(route("jev-builder", "fix the typo in the README").model).toBeUndefined();
+  });
+
   it("moves a builder to opus after a QA failure and keeps tiers otherwise", () => {
-    expect(route("jev-builder", "Fix the failing parser test", { failStreak: 1 })).toMatchObject({ model: "opus" });
+    expect(route("jev-builder", "Fix the failing parser test", { failStreak: 1 })).toMatchObject({ model: "opus", direction: "up" });
     expect(route("jev-builder", "Fix the failing parser test", { failStreak: 0 }).applied).toBe(false);
   });
 
@@ -140,7 +168,7 @@ describe("fork hook model routing", () => {
   it("never rewrites in auto mode and records the decision as not applied", () => {
     const output = hook("bin/claude-fork.ts", { tool_input: hard, permission_mode: "auto" });
     expect(output?.updatedInput).toBeUndefined();
-    expect(events().find(e => e.event === "fork")).toMatchObject({ routedModel: "opus", routedEffort: "high", modelApplied: false });
+    expect(events().find(e => e.event === "fork")).toMatchObject({ routedModel: "opus", routedEffort: "high", direction: "up", modelApplied: false, appliedReason: "auto-mode" });
   }, 20_000);
 });
 
@@ -160,6 +188,35 @@ describe("result hook", () => {
     expect(events().filter(e => e.event === "agent_result")).toHaveLength(1);
   }, 30_000);
 
+  it.each([
+    [{ resolvedModel: "claude-opus-5-1", modelsUsed: ["claude-opus-5-1"] }, true],
+    [{ resolvedModel: "claude-sonnet-5-5" }, false],
+    [{ modelsUsed: ["claude-opus-5-1"] }, true],
+    [{ status: "async_launched" }, "unknown"],
+  ])("marks applied from the model that ran: %j", (response, expected) => {
+    hook("bin/claude-fork.ts", { tool_input: hard, tool_use_id: "toolu_a" });
+    post(response, { tool_use_id: "toolu_a" });
+    expect(applied()[0].applied).toBe(expected);
+  }, 30_000);
+
+  it("is unknown when no model was requested", () => {
+    post({ resolvedModel: "claude-sonnet-5-5" });
+    expect(applied()[0].applied).toBe("unknown");
+  }, 20_000);
+
+  it("is unknown for a request made in auto mode, as nothing was applied", () => {
+    hook("bin/claude-fork.ts", { tool_input: hard, tool_use_id: "toolu_b", permission_mode: "auto" });
+    post({ resolvedModel: "claude-opus-5-1" }, { tool_use_id: "toolu_b" });
+    expect(applied()[0].applied).toBe("unknown");
+  }, 30_000);
+
+  it("records the failure kind and does not push escalation for an env failure", () => {
+    const out = hook("bin/claude-result.ts", { hook_event_name: "PostToolUseFailure", tool_name: "Agent", tool_input: hard, error: "EACCES: permission denied" });
+    expect(events().find(e => e.event === "agent_result")).toMatchObject({ failed: true, failureKind: "env" });
+    expect(out.additionalContext).toContain("do not escalate");
+    expect(out.additionalContext).not.toContain("Consider escalation");
+  }, 20_000);
+
   it("reads a background launch", () => {
     post({ status: "async_launched", agentId: "b1", resolvedModel: "sonnet" });
     expect(applied()[0]).toMatchObject({ status: "async_launched", resolvedModel: "sonnet" });
@@ -172,4 +229,19 @@ describe("result hook", () => {
     expect(row.totalTokens).toBeUndefined();
     expect(row.modelsUsed).toBeUndefined();
   }, 20_000);
+});
+
+describe("classifyFailure", () => {
+  it.each([
+    ["EACCES: permission denied, open 'x'", "env"],
+    ["bash: foo: command not found", "env"],
+    ["request timed out", "env"],
+    ["Cannot find module 'x'", "env"],
+    ["the requirement is unclear and ambiguous", "spec"],
+    ["AssertionError: expected 3 but received 4", "capability"],
+    ["tests still fail after the fix", "capability"],
+    ["TypeError: x is not a function", "implementation"],
+    ["error TS2345", "implementation"],
+    ["something odd", "unknown"],
+  ])("%s -> %s", (text, kind) => expect(classifyFailure(text)).toBe(kind));
 });

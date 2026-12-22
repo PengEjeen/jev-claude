@@ -39,12 +39,23 @@ describe("dispatch queue", () => {
     recordDispatch("s1", "a", "jev-builder", `Explain the ${ROUTING_MARKER} block`);
     expect(takeDispatch("s1", "jev-builder")).toBe(`Explain the ${ROUTING_MARKER} block`);
   });
-  it("hands out the oldest unclaimed entry of the type, once each", () => {
+  it("hands out a type's only pending entry once, and other types are not affected", () => {
     recordDispatch("s1", "a", "jev-builder", "one");
     recordDispatch("s1", "b", "jev-explorer", "other");
-    recordDispatch("s1", "c", "jev-builder", "two");
-    expect([takeDispatch("s1", "jev-builder"), takeDispatch("s1", "jev-builder"), takeDispatch("s1", "jev-builder")]).toEqual(["one", "two", undefined]);
+    expect([takeDispatch("s1", "jev-builder"), takeDispatch("s1", "jev-builder")]).toEqual(["one", undefined]);
     expect(takeDispatch("s1", "jev-explorer")).toBe("other");
+  });
+  it("hands out no task line when two dispatches of one type are pending, and claims both", () => {
+    recordDispatch("s1", "a", "jev-builder", "edit the parser");
+    recordDispatch("s1", "b", "jev-builder", "edit the printer");
+    recordDispatch("s1", "c", "jev-explorer", "other type");
+    // Either start could belong to either dispatch: nothing task-specific, for both starts.
+    expect(takeDispatch("s1", "jev-builder")).toBeUndefined();
+    expect(takeDispatch("s1", "jev-builder")).toBeUndefined();
+    expect(takeDispatch("s1", "jev-explorer")).toBe("other type");
+    // A later, lone dispatch is unambiguous again.
+    recordDispatch("s1", "d", "jev-builder", "later");
+    expect(takeDispatch("s1", "jev-builder")).toBe("later");
   });
   it("never hands out a dispatch that was claimed as denied, by its id", () => {
     recordDispatch("s1", "toolu_1", "jev-builder", "denied");
@@ -62,8 +73,8 @@ describe("dispatch queue", () => {
   it("skips a malformed line instead of losing the queue", () => {
     recordDispatch("s1", "a", "jev-builder", "first");
     appendFileSync(file(), "{not json\n");
-    recordDispatch("s1", "b", "jev-builder", "second");
     expect(takeDispatch("s1", "jev-builder")).toBe("first");
+    recordDispatch("s1", "b", "jev-builder", "second");
     expect(takeDispatch("s1", "jev-builder")).toBe("second");
   });
   it("ignores entries older than ten minutes", () => {

@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 import { checkoutOf, qaFailStreak, record, worstQaFail } from "../src/claude-telemetry.ts";
 
+// worstQaFail ignores failures while Codex QA is off, so the suite fixes it on whatever the shell has.
+process.env.JEV_CODEX_DISABLED = "0";
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "jev-escalate-")));
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
@@ -447,5 +449,48 @@ describe("prompt hook after a failed QA run", () => {
     writeEvents([JSON.stringify({ event: "qa_verdict", checkout: project, unit: "alpha", verdict: "FAIL", timestamp: new Date().toISOString() })]);
     expect(context()).toMatch(/last Codex QA for unit "alpha" .*failed.*jev-builder.*opus/i);
     expect(context()).toMatch(/applies to unit "alpha" only.*other units may proceed/i);
+  }, 15_000);
+});
+
+describe("failure records that must not escalate", () => {
+  const row = (extra: object) => JSON.stringify({ event: "qa_verdict", checkout: project, verdict: "FAIL", timestamp: new Date().toISOString(), ...extra });
+
+  it("ignores every failure while Codex QA is disabled", () => {
+    writeEvents([row({})]);
+    process.env.JEV_CODEX_DISABLED = "1";
+    try { expect(worstQaFail(project, Date.now())).toEqual({ streak: 0, unit: "" }); }
+    finally { process.env.JEV_CODEX_DISABLED = "0"; }
+    expect(worstQaFail(project, Date.now()).streak).toBe(1);
+  });
+
+  it("ignores another session's record but keeps its own and unscoped ones", () => {
+    writeEvents([row({ sessionId: "other" }), row({ sessionId: "me" }), row({})]);
+    expect(worstQaFail(project, Date.now(), "me").streak).toBe(2);
+  });
+
+  it.each(["EACCES: permission denied", "command not found: pytest", "request timed out", "requirement is unclear"])(
+    "does not count an env or spec failure: %s", (text) => {
+      writeEvents([row({ text })]);
+      expect(worstQaFail(project, Date.now()).streak).toBe(0);
+    });
+
+  it("counts a capability failure", () => {
+    writeEvents([row({ text: "AssertionError: expected 1 but received 2" })]);
+    expect(worstQaFail(project, Date.now()).streak).toBe(1);
+  });
+
+  it("does not escalate the fork when the failure was an env one", () => {
+    writeEvents([row({ text: "EACCES: permission denied" })]);
+    expect(fork(builder)).toBeNull();
+    expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 0 });
+  }, 15_000);
+
+  it("does not escalate the fork when the user switched QA off", () => {
+    failures(1);
+    const transcript = join(temp, "skip-qa.jsonl");
+    writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "test", message: { content: "QA는 하지 마. 파서 테스트 고쳐줘" } }));
+    const output = hook("bin/claude-fork.ts", { tool_input: builder, transcript_path: transcript }, offline);
+    expect(output?.updatedInput?.model).toBeUndefined();
+    expect(forkEvent()).toMatchObject({ escalated: false, qaFailStreak: 0 });
   }, 15_000);
 });

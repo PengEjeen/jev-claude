@@ -1,0 +1,5 @@
+node_modules
+db.sqlite3
+__pycache__
+dist
+.pytest_cache

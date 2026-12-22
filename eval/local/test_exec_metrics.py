@@ -269,5 +269,59 @@ class D(unittest.TestCase):
             self.assertIn("ZeroDivisionError", em.render_detail(bad))
 
 
+class RouterView(unittest.TestCase):
+    def evs(self):
+        return [
+            {"event": "route_context", "sessionId": "S", "injectedChars": 400, "strategy": "parallel/high/workflow"},
+            {"event": "route_context", "sessionId": "S", "injectedChars": 100, "strategy": "direct/high"},
+            {"event": "fork", "sessionId": "S", "toolUseId": "t1", "routedModel": "haiku", "routedEffort": "low", "modelApplied": True, "direction": "down"},
+            {"event": "fork", "sessionId": "S", "toolUseId": "t2", "routedModel": "opus", "modelApplied": False},
+            {"event": "fork", "sessionId": "S", "toolUseId": "t3", "routedModel": "sonnet"},
+            {"event": "agent_applied", "sessionId": "S", "toolUseId": "t1", "agent": "jev-explorer", "resolvedModel": "claude-haiku-5-5", "status": "completed", "durationMs": 5, "totalTokens": 9},
+            {"event": "agent_applied", "sessionId": "S", "toolUseId": "t2", "agent": "jev-builder", "resolvedModel": "claude-sonnet-5-5", "applied": "unknown", "status": "failed"},
+        ]
+
+    def test_applied_and_unknown(self):
+        rv = em.router_view(self.evs(), {"t3": "claude-opus-5-6"})
+        self.assertEqual((rv["strategy"], rv["injected_chars_total"]), ("parallel", 500))
+        by = {c["tool_use_id"]: c for c in rv["calls"]}
+        self.assertIs(by["t1"]["applied"], True)           # computed from alias family
+        self.assertEqual(by["t2"]["applied"], "unknown")   # event field wins when present
+        self.assertIs(by["t3"]["applied"], False)          # sonnet recommended, opus ran (stream model)
+        self.assertEqual(by["t3"]["agent"], "unknown")
+        self.assertTrue(rv["agent_failed"])
+
+    def test_unknown_when_fork_did_not_apply(self):
+        evs = [{"event": "fork", "toolUseId": "x", "routedModel": "opus", "modelApplied": False}]
+        rv = em.router_view(evs, {"x": "claude-opus-5-6"})  # families match by chance, nothing was applied
+        self.assertEqual(rv["calls"][0]["applied"], "unknown")
+        evs.append({"event": "agent_applied", "toolUseId": "x", "resolvedModel": "claude-opus-5-6"})
+        self.assertEqual(em.router_view(evs, {})["calls"][0]["applied"], "unknown")
+
+    def test_unknown_when_model_missing(self):
+        rv = em.router_view([{"event": "fork", "toolUseId": "x", "routedModel": "opus"}], {})
+        self.assertEqual((rv["strategy"], rv["calls"][0]["applied"], rv["injected_chars_total"]), ("undecided", "unknown", "unknown"))
+
+    def test_trial_correlates_by_session_and_degrades(self):
+        with tempfile.TemporaryDirectory() as r:
+            d = mk(r, "jev-on", "t__r0", [agent_ev("m1", "t1", "jev-explorer"), sub_ev("t1", "claude-haiku-5-5"), RESULT])
+            (d / "jev.json").write_text(json.dumps({"session_id": "S", "errored": True, "errored_reason": "timeout"}))
+            ev = Path(r) / "ev.jsonl"
+            ev.write_text("{bad\n" + "".join(json.dumps(e) + "\n" for e in self.evs()))
+            x = em.trial_metrics("jev-on", d, True, str(ev))
+            self.assertEqual((x["exec_style"], x["failure_cause"], x["router"]["strategy"]), ("one agent", "timeout", "parallel"))
+            self.assertIn("recommended=haiku actual=claude-haiku-5-5 applied=true", em.render_detail(x))
+            (d / "jev.json").write_text(json.dumps({"session_id": "other"}))
+            y = em.trial_metrics("jev-on", d, True, str(ev))
+            self.assertEqual((y["router"], y["failure_cause"]), (em.NO_EVENTS, "none"))
+            self.assertIn(em.NO_EVENTS, em.render_detail(y))
+
+    def test_exec_style(self):
+        f = em.exec_style
+        self.assertEqual(f({"agent_calls": 0}), "no agents")
+        self.assertEqual(f({"agent_calls": 3, "peak_concurrent_agents": 2}), "parallel agents (peak 2)")
+        self.assertEqual(f({"agent_calls": 1, "peak_concurrent_agents": 1, "workflow_calls": 1}), "workflow")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -73,7 +73,7 @@ function fork(toolInput: object, { preload = offline, mode = "auto", userSaid = 
       tool_input: toolInput, cwd: project, session_id: "test", transcript_path: transcript,
       permission_mode: mode, tool_use_id: `toolu_${++calls}`, ...extra,
     }),
-    env: { ...process.env, HOME: config, CLAUDE_CONFIG_DIR: config, MOCK: "0", JEV_PROVIDER: "inference", INFERENCE_API_KEY: "test-key" },
+    env: { ...process.env, HOME: config, CLAUDE_CONFIG_DIR: config, MOCK: "0", JEV_PROVIDER: "inference", INFERENCE_API_KEY: "test-key", JEV_CODEX_DISABLED: "0" },
     encoding: "utf8",
     timeout: 10_000,
   });

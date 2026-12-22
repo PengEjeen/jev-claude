@@ -1,4 +1,6 @@
 import { createRouter } from "./router.ts";
+import { heuristicRoute, isShortcut } from "./heuristic.ts";
+import { classifierOff } from "./jev.ts";
 import { DEFAULT_THRESHOLDS } from "./policy.ts";
 import type { RouteDecision } from "./types.ts";
 import { createClaudeCandidates } from "./claude-catalog.ts";
@@ -27,6 +29,32 @@ const NEGATED = /^(?:don['’]?t|do not|never|not yet)\b|하지\s*마|말고|[�
 /** How the lead or a worker is asked to use a recommended skill, everywhere one is recommended. */
 export const useSkill = (skill: string) => `call the Skill tool with ${skill}, or state in one line why it does not fit.`;
 
+/** One skill/MCP/agent recommendation per turn, built once from the route; the hook prints it with `recommendationLines`. */
+export interface Recommendation {
+  /** `forced` only on a name-level keyword match or the classifier's own pick: a hint is never forced. */
+  skill?: { name: string; forced: boolean };
+  /** Other skills worth considering, never repeating `skill`. */
+  hints: string[];
+  /** MCP servers, each once, as "name (tool prefix)". */
+  mcp: string[];
+  /** MCP tools seen in this project. */
+  mcpTools: string[];
+  /** A separate field so a Direct strategy can drop it. */
+  pluginAgent?: string;
+}
+
+/** The lines the hook adds for a recommendation; each skill, server and tool is named once. */
+export function recommendationLines(rec: Recommendation, o: { classifierOff?: boolean; direct?: boolean; readOnly?: boolean } = {}): string[] {
+  const out: string[] = [];
+  if (rec.skill) out.push(rec.skill.forced ? `Required: before other work, ${useSkill(rec.skill.name)}` : `Suggested skill: ${rec.skill.name}. If it fits, ${useSkill(rec.skill.name)}`);
+  if (rec.mcp.length) out.push(`MCP servers: ${rec.mcp.join(", ")}. Use ToolSearch to find their live tools.`);
+  if (o.readOnly) return out;
+  if (rec.hints.length) out.push(`${o.classifierOff ? "Keyword-matched plugin skills" : "Plugin skills to consider"}: ${rec.hints.join(", ")}.`);
+  if (rec.mcpTools.length) out.push(`MCP tools seen in this project (check availability): ${rec.mcpTools.join(", ")}.`);
+  if (rec.pluginAgent && !o.direct) out.push(`If delegating, prefer the installed subagent ${rec.pluginAgent} when permitted.`);
+  return out;
+}
+
 /** Built from our own labels and the status code only: anything a provider says may echo a credential. */
 // "implement and review" asks for both, which the tier decides.
 const MIXED_ASK = /(?:\band\b|\bthen\b|하고|한\s*뒤|후에?)\s*\S*\s*(?:review|리뷰|검토|검증)/i;
@@ -54,6 +82,8 @@ function governingAsk(typed: string, banned: boolean): "review" | "research" | "
   const asks = typed.split(CLAUSE_BREAK).map(clause => clauseAsk(clause, banned));
   return asks.includes("work") ? "work" : asks.find(Boolean);
 }
+
+const mcpLabel = (id: string) => `${id.startsWith(USER_SERVER) ? id.slice(USER_SERVER.length) : id} (${mcpPrefix(id)})`;
 
 function telemetryReason(route: Pick<RouteDecision, "failure" | "providerFailures">): string | null {
   if (!route.failure) return null;
@@ -86,7 +116,9 @@ export async function routeClaudeTask(
   const includeCodex = stage === "prompt" && !intent.djangoReview && process.env.JEV_CODEX_DISABLED !== "1";
   const relevance = intent.djangoReview ? "Django code review\n" + message : message;
   const { catalog, matched, strongSkill, hintedSkills, hintedServers } = createClaudeCandidates(cwd, includeCodex, relevance, transcriptPath, intent.disableQa);
-  const router = createRouter({
+  // JEV_PROVIDER=none: no classifier, so no router, state or question text is built; the keyword route below is the whole answer.
+  const off = classifierOff();
+  const router = off ? undefined : createRouter({
     catalog,
     deadlineMs: Number(
       process.env.HARNESS_ROUTER_DEADLINE_MS || 7000
@@ -98,8 +130,17 @@ export async function routeClaudeTask(
 
   // Without the router's judgment, only an unmistakable keyword match names a skill. A status
   // question uses the words of the work it asks about but needs no skill for it.
+  type Decided = Awaited<ReturnType<NonNullable<typeof router>["route"]>>;
+  const localRoute = (): Decided => {
+    const input = { message: relevance };
+    const picked = heuristicRoute(input, catalog);
+    const telemetry = { totalMs: 0, jevMs: 0, hops: 0, inputTokens: 0, outputTokens: 0, model: null };
+    if (isShortcut(input, catalog)) return { ...picked, source: "shortcut", telemetry } as unknown as Decided;
+    return { ...picked, source: "fallback", telemetry, failure: "config", providerFailures: [],
+      why: ["jev config: JEV classifier is off (JEV_PROVIDER=none)", ...picked.why] } as unknown as Decided;
+  };
   const judge = async () => {
-    const own = await router.route({ message: relevance });
+    const own = router ? await router.route({ message: relevance }) : localRoute();
     return own.source === "fallback" && !intent.statusQuery ? { ...own, skill: own.skill ?? strongSkill } : own;
   };
   // A bare QA toggle asks for nothing, so there is nothing to restrict.
@@ -171,9 +212,17 @@ export async function routeClaudeTask(
   const fallbackPlugins = route.source === "fallback" && !djangoSkill ? {
     skills: allowed.has("Skill") && !intent.statusQuery ? hintedSkills.filter(skill => skill.includes(":") && catalog.isSkillId(skill)) : [],
     agents: suggested.filter(tool => tool.startsWith(PLUGIN_AGENT)).slice(0, 1).map(tool => tool.slice(PLUGIN_AGENT.length)),
-    mcpServers: hintedServers.map(id => `${id.startsWith(USER_SERVER) ? id.slice(USER_SERVER.length) : id} (${mcpPrefix(id)})`),
+    mcpServers: hintedServers.map(mcpLabel),
     tools: suggested.filter(tool => tool.startsWith("mcp__plugin_")).slice(0, 4),
   } : null;
+  const forcedSkill = Boolean(candidateSkill) && (candidateSkill === strongSkill || route.source === "jev" || route.source === "cache" || djangoSkill);
+  const servers = [...new Set([...mcpServers.map(id => mcpLabel(id)), ...(fallbackPlugins?.mcpServers ?? [])])];
+  const recommendation: Recommendation = {
+    ...(candidateSkill ? { skill: { name: candidateSkill, forced: forcedSkill } } : {}),
+    hints: (fallbackPlugins?.skills ?? []).filter(name => name !== candidateSkill),
+    mcp: servers, mcpTools: fallbackPlugins?.tools ?? [],
+    ...((pluginAgent ?? fallbackPlugins?.agents[0]) ? { pluginAgent: pluginAgent ?? fallbackPlugins!.agents[0]! } : {}),
+  };
   const namedPluginSkill = candidateSkill?.includes(":") && message.toLowerCase().includes(candidateSkill.toLowerCase());
   const requiresClaude = Boolean(pluginAgent || mcpServers.length || namedPluginSkill ||
     (candidateSkill === "ecc:orch-fix-defect" && /\bfix\b|수정|고쳐/i.test(message)) ||
@@ -236,7 +285,7 @@ export async function routeClaudeTask(
     reason: telemetryReason(route),
   });
 
-  return { route: { ...route, model, effort, skill, tools, mutability }, banned, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins,
+  return { route: { ...route, model, effort, skill, tools, mutability }, banned, agent, codexMode, pluginAgent, mcpServers, fallbackPlugins, recommendation,
     reason: telemetryReason(route), candidateTools: offered, candidateSkill, skillDropReason, ...intent, readOnly,
     // The classifier's mutability decides whether its turn is a status question. A fallback route
     // is never read-only, yet it already treats a status question as one (no skill), so say so.

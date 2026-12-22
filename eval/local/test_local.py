@@ -28,7 +28,7 @@ if argv == ["--version"]:
     sys.exit(0)
 with open(os.path.join(here, "scenario.json")) as f:
     sc = json.load(f)
-keys = ["JEV_DISABLED", "JEV_CODEX_DISABLED", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_EFFORT_LEVEL"]
+keys = ["JEV_DISABLED", "JEV_CODEX_DISABLED", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_EFFORT_LEVEL", "ENABLE_CLAUDEAI_MCP_SERVERS"]
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
     f.write(json.dumps({{
         "argv": argv,
@@ -206,6 +206,7 @@ class TestEnv(Base):
         self.assertEqual([e["CLAUDE_CONFIG_DIR"] for e in configured], [os.path.join(self.tmp, "c-on")])
         for e in envs:
             self.assertEqual(e["DISABLE_AUTOUPDATER"], "1")
+            self.assertEqual(e["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
         self.assertIn("without an isolated config directory", err)
         self.assertIn("jev-off", err)
 
@@ -2007,6 +2008,13 @@ class TestMetadataBounds(Base):
         self.assertEqual(trial._scannable({"type": "system", "x": deep}).count("rate limit"), 1)
         self.assertEqual(trial._scannable({"type": "system", "a": ["1", {"b": "2"}], "c": "3"}),
                          ["system", "1", "2", "3"])
+
+    def test_success_result_skips_echoed_permission_denials(self):
+        ok = {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+              "permission_denials": [{"tool_input": {"content": "assert r.status_code == 401"}}]}
+        self.assertIsNone(trial.matches_error_pattern(" ".join(trial._scannable(ok))))
+        bad = dict(ok, is_error=True)
+        self.assertEqual(trial.matches_error_pattern(" ".join(trial._scannable(bad))), "401")
 
     def test_readme_documents_metadata_dropped_and_the_token_bound(self):
         with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:

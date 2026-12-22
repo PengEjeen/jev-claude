@@ -73,9 +73,9 @@ describe.each(["jev-explorer", "jev-architect", "jev-researcher", "jev-reviewer"
 describe("lean rules and unchanged tiers", () => {
   const rules = readFileSync(new URL("../rules/superpowers.md", import.meta.url));
   const text = rules.toString("utf8");
-  // Fixed ceiling: about 75% of the old 4904 bytes, leaving room for safety rules.
-  it("rules file stays under 3700 bytes", () => {
-    expect(rules.length).toBeLessThanOrEqual(3700);
+  // Ceiling raised 3700 -> 3900: the risk-based reviewer rule and the trivial-change rule need ~150 bytes.
+  it("rules file stays under 3900 bytes", () => {
+    expect(rules.length).toBeLessThanOrEqual(3900);
   });
 
   it("keeps the QA, mapping and forbidden-changes review rules", () => {
@@ -92,9 +92,15 @@ describe("lean rules and unchanged tiers", () => {
   });
 
   it("lists the strategies and a selective reviewer rule", () => {
-    for (const s of ["Direct:", "One worker:", "Parallel:", "Pipeline:"]) expect(text).toContain(s);
-    expect(text).toContain("starting heuristics");
+    for (const s of ["Direct:", "Delegate", "Parallel:", "Pipeline:"]) expect(text).toContain(s);
+    expect(text).toContain("File or diff counts alone never decide");
     expect(text).toContain("review skipped: <reason>");
+    expect(text).not.toMatch(/3\+ files|~150/);
+  });
+
+  it("treats Needs: as a request, not an automatic dispatch", () => {
+    expect(text).toContain("request: act on it when it helps");
+    expect(text).not.toContain("dispatch that agent");
   });
 
   const TIERS: Record<string, [string, string | null]> = {

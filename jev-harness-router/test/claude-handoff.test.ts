@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { boardSize, entriesSince, getCursor, post } from "../bin/board-lib.mjs";
-import { reportLines, saveReport, startContext } from "../src/claude-handoff.ts";
+import { reportLines, reusable, saveReport, startContext } from "../src/claude-handoff.ts";
 import { recordDispatch } from "../src/claude-dispatch.ts";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -133,7 +133,7 @@ describe("handoff at agent start", () => {
     handback({ agent_id: "new", agent_type: "jev-builder" }, "Mine routing hooks dispatch");
     hook({ hook_event_name: "PostToolUse", session_id: "s2", agent_id: "b1", agent_type: "jev-explorer", tool_input: { message: "Routing hooks of another session" } });
     const context = startFor("Explore the routing hooks and dispatch queue").additionalContext as string;
-    expect(context).toContain("Earlier reports that may already answer this (read the file instead of re-exploring");
+    expect(context).toContain("Earlier reports that may already answer this (facts and files only; read the file instead of re-exploring");
     const rows = context.split("\n").filter(line => line.startsWith("- /"));
     expect(rows).toHaveLength(2);
     expect(rows[0]).toContain("a1.md - ");
@@ -141,6 +141,17 @@ describe("handoff at agent start", () => {
     expect(rows[1]).toContain("a3.md");
     expect(context).not.toContain("a2.md");
     expect(context).not.toContain("new.md");
+  });
+
+  it("passes facts and file paths of a report, not its body, within 300 characters", () => {
+    const body = ["Routing hooks map", "long narrative ".repeat(200), "FACT: dispatch queue lives in src/claude-dispatch.ts", "see bin/claude-handoff.ts and notes.md"].join("\n");
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, body);
+    const context = startFor("Explore the routing hooks and dispatch queue").additionalContext as string;
+    expect(context).toContain("FACT: dispatch queue lives in src/claude-dispatch.ts");
+    expect(context).toContain("src/claude-dispatch.ts");
+    expect(context).toContain("bin/claude-handoff.ts");
+    expect(context).not.toContain("long narrative");
+    expect(reusable(body).length).toBeLessThanOrEqual(300);
   });
 
   it("injects no report rows when the task shares nothing, or when no task is known", () => {
@@ -201,6 +212,28 @@ describe("handoff at agent start", () => {
     expect(start({ agent_id: "x2" }).additionalContext).not.toMatch(/Session board|plain fact|Running agents/);
     post("s1", { by: "a0", role: "jev-builder", kind: "NEED", text: "needs a lead" });
     expect(start({ agent_id: "x3" }).additionalContext).toMatch(/Open needs and questions[\s\S]*needs a lead/);
+  });
+
+  it("injects open items only: resolved needs, running agents and facts stay out", () => {
+    post("s1", { by: "a0", role: "jev-builder", kind: "NEED", text: "still open need" });
+    post("s1", { by: "a1", role: "jev-builder", kind: "NEED", text: "resolved need" });
+    post("s1", { by: "main", role: "main", kind: "ANSWER", text: "ok", re: "a1#2" } as never);
+    post("s1", { by: "a2", role: "jev-builder", kind: "FACT", text: "old fact" });
+    post("s1", { by: "a3", role: "jev-builder", kind: "RUNNING", text: "busy" });
+    const { text } = startContext("s1", "none");
+    expect(text).toContain("still open need");
+    expect(text).not.toMatch(/resolved need|old fact|busy|Running agents|Recent facts/);
+  });
+
+  it("injects no task line for same-type parallel starts: the link cannot be told", () => {
+    recordDispatch("s1", "t1", "jev-builder", "edit the parser module");
+    recordDispatch("s1", "t2", "jev-builder", "edit the printer module");
+    handback({ agent_id: "a1", agent_type: "jev-explorer" }, "Parser module map\nFACT: parser is in src/parser.ts");
+    const context = start({ agent_id: "p1" }).additionalContext as string;
+    expect(context).not.toMatch(/a1\.md|parser module/i);
+    start({ agent_id: "p2" });
+    const running = entriesSince("s1", 0).entries.filter((e: { kind: string }) => e.kind === "RUNNING");
+    expect(running.map((e: { text: string }) => e.text)).toEqual(["jev-builder", "jev-builder"]);
   });
 
   it("start summary covers only the board up to the sampled offset", () => {

@@ -7,7 +7,6 @@ import { claudeForkIntent, hardBan, latestClaudeUserMessage } from "../src/claud
 import { userBan } from "../src/claude-ban.ts";
 import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 import { routeModel, type ModelRoute } from "../src/claude-model-route.ts";
-import { directGuard } from "../src/claude-strategy.ts";
 import { claimDispatch, recordDispatch } from "../src/claude-dispatch.ts";
 
 loadEnv();
@@ -77,15 +76,6 @@ async function main() {
   const userBanned = userBan(ownSession, latestUser);
   let banned = userBanned || hardBan(task);
 
-  // Soft guard against agents on a simple turn: ban paths decide first, a resume or a non-jev agent is not judged.
-  const guard = directGuard(ownSession, banned ? "ban" : tool.resume ? "resume" : previousAgent.startsWith("jev-") ? undefined : "not-jev");
-  const guardField = { directGuard: guard.verdict };
-  if (guard.reason) {
-    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, source: "direct-guard", ...guardField });
-    deny(guard.reason);
-    return;
-  }
-
   // Per-call model and effort. In auto mode the decision is only logged, as the input is never rewritten.
   const modelRoute = (agent: string, readOnly: boolean, streak: number) => routeModel({
     agent, prompt: task.split(ROUTING_MARKER)[0]!, failStreak: streak, readOnly,
@@ -93,13 +83,14 @@ async function main() {
   });
   const routeFields = (r: ModelRoute) => ({ ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }) });
   const routeLog = (r: ModelRoute) => ({
-    routedModel: r.model, routedEffort: r.effort, modelReason: r.reason, modelApplied: r.applied && !auto,
+    routedModel: r.model, routedEffort: r.effort, modelReason: r.reason, direction: r.direction,
+    modelApplied: r.applied && !auto, ...(auto ? { appliedReason: "auto-mode" } : {}),
   });
   // For agents the routing below leaves alone: only model and effort may change.
   const modelOnly = (agent: string) => {
     const r = modelRoute(agent, false, 0);
     if (tool.resume || !task || !r.applied) return;
-    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, selectedAgent: agent, source: "model-only", ...guardField, ...routeLog(r) });
+    record("fork", { sessionId, toolUseId: input.tool_use_id, previousAgent, selectedAgent: agent, source: "model-only", ...routeLog(r) });
     if (!auto) reply({ updatedInput: { ...tool, ...routeFields(r) } });
   };
 
@@ -152,7 +143,9 @@ async function main() {
     return true;
   };
 
-  const { streak: failStreak, unit: failUnit } = worstQaFail(checkoutOf(cwd), Date.now());
+  const worst = worstQaFail(checkoutOf(cwd), Date.now(), ownSession);
+  const failUnit = worst.unit;
+  let failStreak = worst.streak;
   // A named unit's streak holds back that unit only; runs without --unit keep the old wording.
   const failScope = failUnit ? ` for unit "${failUnit}"` : "";
   const failOnly = failUnit ? ` This applies to unit "${failUnit}" only: other units may proceed.` : "";
@@ -214,10 +207,9 @@ async function main() {
       previousAgent,
       selectedAgent: previousAgent,
       source: "preserved",
-      ...guardField,
       ...escalationFields(escalated, asked),
     });
-    finish(escalated, asked, context, { reason: "preserved", applied: false });
+    finish(escalated, asked, context, { reason: "preserved", applied: false, direction: "none" });
     return;
   }
 
@@ -234,6 +226,8 @@ async function main() {
   const { route, agent, candidateTools, candidateSkill, skillDropReason, readOnly, disableQa, statusQuery } = routed;
   // The classifier has now read the task: its answer on a ban replaces the regex's guess.
   banned = routed.banned;
+  // The user switched QA off: its old failures say nothing about this call.
+  if (disableQa) failStreak = 0;
   if (!restrict()) return;
 
   // Do not rewrite execution based on failed inference. A ban does not depend on it, and
@@ -248,7 +242,6 @@ async function main() {
       previousAgent,
       selectedAgent: previousAgent,
       source: route.source,
-      ...guardField,
       ...escalationFields(escalated, asked),
       ...routeLog(r),
     });
@@ -282,7 +275,6 @@ async function main() {
     recommendedAgent: agent,
     selectedAgent,
     source: route.source,
-    ...guardField,
     ...escalationFields(escalated, asked),
     ...routeLog(r),
     candidateSkill,

@@ -178,6 +178,49 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
   return { skills, agents, servers, plugins };
 }
 
+/** Counters for tests: how often discovery and ranking really ran in this process. */
+export const cacheStats = { discoveries: 0, rankings: 0 };
+const discovered = new Map<string, ReturnType<typeof discoverClaudeCapabilities>>();
+/**
+ * One discovery per config dir and cwd for the life of the process (a hook process lives for one prompt).
+ * Callers must not change the maps they get back; copy first.
+ */
+export function cachedCapabilities(cwd: string, configDir = claudeConfigDir()) {
+  const key = `${configDir}\0${resolve(cwd)}`;
+  let found = discovered.get(key);
+  if (!found) { cacheStats.discoveries++; discovered.set(key, found = discoverClaudeCapabilities(cwd, configDir)); }
+  return found;
+}
+export function clearCapabilityCache() { discovered.clear(); }
+
+const HEAD_CHARS = 600;
+const CLOSING_CHARS = 300;
+/**
+ * What the user is actually asking, for matching skills. A pasted spec or log carries headings,
+ * tables, quotes and code blocks that say nothing about the request: those are dropped, then a
+ * bounded head of the rest plus its closing instruction lines is kept. `bounded` says text was
+ * dropped, so only name-level matches may be recommended from it.
+ * shortcut: a request buried mid-paste is missed; name the skill or put the ask first or last.
+ */
+export function requestText(message: string): { text: string; bounded: boolean } {
+  const all = message.replace(/```[\s\S]*?(?:```|$)/g, "\n").split("\n").filter(line => line.trim());
+  const pasted = (line: string) => /^\s*(?:#{1,6}\s|\||>|[-*_]{3,}\s*$)/.test(line);
+  // Under a document's headings, its list items are the document's, not the request.
+  const document = all.some(pasted) || all.length < message.split("\n").filter(line => line.trim()).length;
+  const lines = all.filter(line => !pasted(line) && !(document && /^\s*(?:[-*+]|\d+[.)])\s/.test(line)));
+  const flat = lines.join("\n");
+  if (!flat) return { text: message, bounded: false };
+  const head = flat.slice(0, HEAD_CHARS);
+  const closing: string[] = [];
+  for (let i = lines.length - 1, size = 0; i >= 0 && closing.length < 3; i--) {
+    size += lines[i]!.length;
+    if (size > CLOSING_CHARS || head.includes(lines[i]!)) break;
+    closing.unshift(lines[i]!);
+  }
+  const text = [head, ...closing].join("\n");
+  return { text, bounded: text.trim() !== message.trim() };
+}
+
 const TERMS: readonly [RegExp, string][] = [
   [/리뷰|검토/, "code review reviewer"], [/계획|기획|설계/, "plan architecture planner"],
   [/테스트/, "test tests testing tdd"], [/검증/, "review verification verify validation"], [/브라우저|크롬|스크린샷/, "browser chrome devtools screenshot"],
@@ -235,14 +278,28 @@ const INTENTS: readonly { ask: RegExp; skill: RegExp; unless?: RegExp }[] = [
 /** A skill about receiving feedback only applies when the message is about feedback received. */
 const GATES: readonly { skill: RegExp; need: RegExp }[] = [{ skill: /receiving/, need: RECEIVING }];
 
+const ranked = new WeakMap<object, Map<string, unknown>>();
+/** Same cards, message and term list: one ranking per process. Only the two shared term lists are keyed. */
 export function rankCapabilities<T extends CapabilityCard>(cards: Map<string, T>, message: string, terms = TERMS) {
+  if (!cards.size) return [];
+  const key = terms === TERMS ? `t\0${message}` : terms === SHORTLIST_TERMS ? `s\0${message}` : undefined;
+  const memo = key === undefined ? undefined : ranked.get(cards) ?? ranked.set(cards, new Map()).get(cards)!;
+  if (key !== undefined && memo!.has(key)) return memo!.get(key) as ReturnType<typeof rankUncached<T>>;
+  const result = rankUncached(cards, message, terms);
+  memo?.set(key!, result);
+  return result;
+}
+
+function rankUncached<T extends CapabilityCard>(cards: Map<string, T>, message: string, terms: readonly [RegExp, string][]) {
+  cacheStats.rankings++;
   const query = new Set(words(`${message} ${terms.filter(([pattern]) => pattern.test(message)).map(([, text]) => text).join(" ")}`));
   const raw = message.toLowerCase();
   return [...cards].map(([id, card]) => {
     const base = id.replace(/^[^:]+:/, "");
     const idWords = new Set(words(base));
     const description = new Set(words(card.description));
-    const named = id.includes(":") && raw.includes(id.toLowerCase());
+    // A plugin skill by its full name, or any skill as /name.
+    const named = id.includes(":") ? raw.includes(id.toLowerCase()) : raw.includes(`/${id.toLowerCase()}`) && new RegExp(`(?:^|\\s)/${id.toLowerCase().replace(/[^\w-]/g, "")}(?![\\w:-])`).test(raw);
     const gated = GATES.some(g => g.skill.test(base) && !g.need.test(message));
     let score = named ? 100 : 0;
     let nameHit = named;
@@ -266,8 +323,8 @@ export function strongMatch(cards: Map<string, CapabilityCard>, message: string)
 }
 
 /** Skills worth naming in a hint: named, fitting the kind of request, or two distinct description words. Few and sure beats many. */
-export function recommendSkills(cards: Map<string, CapabilityCard>, message: string, limit = 3): string[] {
-  const ranked = rankCapabilities(cards, message).filter(r => r.score > 0 && (r.nameHit || r.intent || r.descHits >= 2));
+export function recommendSkills(cards: Map<string, CapabilityCard>, message: string, limit = 3, nameOnly = false): string[] {
+  const ranked = rankCapabilities(cards, message).filter(r => r.score > 0 && (r.nameHit || (!nameOnly && (r.intent || r.descHits >= 2))));
   const top = ranked[0]?.score ?? 0;
   // Far behind the best match is noise.
   return ranked.filter(r => r.score * 2 >= top).slice(0, limit).map(r => r.id);
@@ -299,9 +356,10 @@ export function recommendServers(servers: Map<string, SkillCard>, message: strin
   }).filter(r => r.hits > 0).sort((a, b) => b.hits - a.hits).slice(0, limit).map(r => r.id);
 }
 
+const SHORTLIST_TERMS = [...TERMS, ...RANKING_TERMS];
 export function shortlist<T extends CapabilityCard>(cards: Map<string, T>, message: string, limit: number): [string, T][] {
   const korean = koScores(message);
-  const ranked = rankCapabilities(cards, message, [...TERMS, ...RANKING_TERMS])
+  const ranked = rankCapabilities(cards, message, SHORTLIST_TERMS)
     .map(item => ({ ...item, score: item.score + (korean.get(item.id) ?? 0) }))
     .sort((a, b) => b.score - a.score || Number(a.card.command ?? false) - Number(b.card.command ?? false));
   // Commands get at most half the places while there are skills to fill the rest.

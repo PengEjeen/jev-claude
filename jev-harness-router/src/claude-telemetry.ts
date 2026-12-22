@@ -8,6 +8,7 @@ import {
 import { join, resolve } from "node:path";
 import { claudeConfigDir } from "./claude-plugins.ts";
 import { linesBackwards } from "./lines-backwards.ts";
+import { classifyFailure } from "./claude-model-route.ts";
 
 // Bounds the hooks' work if the log holds a burst of events or rows without a timestamp.
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
@@ -65,9 +66,15 @@ const UNIT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
  * latest pass. A pass in one unit does not clear another's, and a run without a verdict neither
  * adds nor resets. On a tie the unit that failed most recently wins. Rows are appended in time
  * order, so the scan stops at the first row older than the window.
+ * Not counted: anything while Codex QA is off (JEV_CODEX_DISABLED=1); rows of another session
+ * (when both name one); rows whose text says env, spec, implementation or unknown trouble. A row
+ * without text (what codex-task.sh writes today) counts as a FAIL of its unit.
+ * shortcut: codex-task.sh logs neither session nor text, so by default a record is only scoped to its
+ * checkout and unit; scope by session once it logs one.
  * Never throws: a broken log counts as no failures.
  */
-export function worstQaFail(checkout: string, now: number): { streak: number; unit: string } {
+export function worstQaFail(checkout: string, now: number, sessionId?: string): { streak: number; unit: string } {
+  if (process.env.JEV_CODEX_DISABLED === "1") return { streak: 0, unit: "" };
   // Per unit, in order of each unit's latest verdict; `done` once its latest pass is reached.
   const units = new Map<string, { streak: number; done: boolean }>();
   try {
@@ -75,13 +82,15 @@ export function worstQaFail(checkout: string, now: number): { streak: number; un
       let row: unknown;
       try { row = JSON.parse(line); } catch { continue; }
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-      const { event, checkout: rowCheckout, unit: rowUnit, verdict, timestamp } = row as Record<string, unknown>;
+      const { event, checkout: rowCheckout, unit: rowUnit, verdict, timestamp, sessionId: rowSession, text } = row as Record<string, unknown>;
       const time = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
       // A row that cannot be placed in time is corrupt: it neither ends the scan nor counts.
       if (Number.isNaN(time)) continue;
       if (now - time > STREAK_WINDOW) break;
       if (event !== "qa_verdict" || rowCheckout !== checkout) continue;
       if (verdict !== "PASS" && verdict !== "FAIL") continue;
+      if (sessionId && typeof rowSession === "string" && rowSession !== sessionId) continue;
+      if (verdict === "FAIL" && typeof text === "string" && text.trim() && classifyFailure(text) !== "capability") continue;
       const name = typeof rowUnit === "string" && UNIT_NAME.test(rowUnit) ? rowUnit : "";
       let state = units.get(name);
       if (!state) units.set(name, state = { streak: 0, done: false });

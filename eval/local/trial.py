@@ -139,6 +139,7 @@ def arm_env_names(arm, config_dir, parallel_team=False, effort=None):
     if config_dir:
         names.append("CLAUDE_CONFIG_DIR")
     names.append("DISABLE_AUTOUPDATER")
+    names.append("ENABLE_CLAUDEAI_MCP_SERVERS")
     return names
 
 
@@ -169,6 +170,9 @@ def build_env(base_env, arm, config_dir, parallel_team=False):
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = config_dir
     env["DISABLE_AUTOUPDATER"] = "1"
+    # Account connectors (claude.ai) connect asynchronously: one arm saw 73 tools, another 308 for the same
+    # config. Every arm runs without them so the tool set cannot depend on connection timing.
+    env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
     return env
 
 
@@ -195,7 +199,8 @@ def _scannable(obj):
     """Text of a stream value worth scanning for infrastructure errors. Top-level strings
     and arrays are scanned whole. Assistant/user messages are not scanned: the agent may
     write 'rate limit' in code. On a successful result line (subtype "success", is_error
-    not true) the agent's own `result` summary is skipped for the same reason; any other
+    not true) the agent's own `result` summary and `permission_denials` (echoed tool inputs)
+    are skipped for the same reason; any other
     result line is scanned fully."""
     if not isinstance(obj, dict):
         return list(_strings(obj))
@@ -209,7 +214,8 @@ def _scannable(obj):
         # The session's inventory (tool, skill, MCP names such as show_usage_limits), not an error.
         return []
     if t == "result" and obj.get("subtype") == "success" and obj.get("is_error") is not True:
-        obj = {k: v for k, v in obj.items() if k != "result"}
+        # permission_denials echo the denied tool inputs (code the agent tried to write).
+        obj = {k: v for k, v in obj.items() if k not in ("result", "permission_denials")}
     return list(_strings(obj))
 
 

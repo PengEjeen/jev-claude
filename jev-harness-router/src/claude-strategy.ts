@@ -1,64 +1,128 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { claudeConfigDir } from "./claude-plugins.ts";
-import { validId } from "./claude-turn.ts";
-import { claimFork } from "./claude-fork-claim.ts";
-
 export type Strategy = "direct" | "delegate" | "parallel" | "pipeline";
-export interface StrategyResult { strategy: Strategy; pieces: string[]; confidence: "high" | "low"; reason: string; workflow: boolean; explicitDelegation: boolean; turnId?: string; savedAt?: number; denied?: boolean }
+// parallel + low confidence means "candidate": independent areas were found in a spec, the lead checks the code before it splits.
+export interface StrategyResult { strategy: Strategy | "undecided"; pieces: string[]; confidence: "high" | "low"; reason: string; workflow: boolean; shared?: string[] }
 
 // shortcut: every number and word list here is a starting heuristic, not a rule; the lead's judgment decides. Tune from logged `strategy` fields.
 const LIST_ITEM = /^\s*(?:\d+[.)]|[-*•])\s+(\S.*)$/gm;
-const SEQUENTIAL = /\b(?:then|after that|afterwards|based on (?:the )?(?:result|output|finding)s?)\b|먼저|그다음|그 다음|이후|한 뒤|그런 뒤|하고 나서|결과를 (?:바탕|토대)/i;
+// Dependency: the later piece needs the earlier one's result.
+const SEQUENTIAL = /\b(?:then|after that|afterwards|followed by|once (?:that|this|it)|based on (?:the )?(?:result|output|finding)s?|(?:using|from) (?:the )?(?:result|output) of|(?:step|item) \d+'s)\b|먼저|그다음|그 다음|이후|한 뒤|그런 뒤|하고 나서|끝나면|결과를 (?:바탕|토대)|위 결과|앞 단계/i;
 const SEQ_SPLIT = /\s*(?:,\s*)?(?:\bthen\b|\bafter that\b|\bafterwards\b|먼저|그다음|그 다음|이후(?:에)?|한 뒤(?:에)?|그런 뒤(?:에)?)\s*/i;
 const QUESTION = /\?\s*$|^\s*(?:what|how|why|where|which|who|when|is|are|does|do|can|왜|무엇|뭐|어떻게|어디|언제|어느)\b/i;
 const HEAVY_READ = /\b(?:investigate|analy[sz]e|audit|survey|research)\b|조사|분석|리서치|감사/i;
-const ACTION = /\b(?:add|implement|create|fix|write|build|update|refactor|migrate|remove)\b|rename|구현|추가|수정|만들|작성|리팩|변경|고쳐|고치|바꿔/i;
+const BREADTH = /\b(?:across|entire|whole|codebase|monorepo|repo(?:sitory)?|modules?|packages?|all (?:the )?\w+s|every)\b|전체|전반|모든|여러|코드베이스|모듈|패키지/i;
+const ACTION = /\b(?:add|implement|create|fix|write|update|refactor|migrate|remove|rename|replace|convert|build (?:an?|me))\b|구현|추가|수정|만들|작성|리팩|변경|고쳐|고치|바꿔/i;
+// Same edit repeated in many places: a script or batch edit beats agents.
+const REPEAT = /\b(?:rename|replace|change|update|convert|migrate|swap)\b[^.\n]*\b(?:everywhere|all (?:occurrences|usages|uses|references|instances|files)|every (?:file|occurrence|usage|place)|across (?:the )?(?:repo|codebase|project)|\d{2,}\s+(?:files|modules|components|endpoints|tests|pages|items))\b|\b(?:replace|rename) all\b|\bupdate every\b|일괄|(?:전부|모두|다|전체)\s*(?:바꿔|바꾸|변경|교체|치환|수정)|\d{2,}\s*개\s*(?:의\s*)?(?:파일|모듈|컴포넌트|엔드포인트|테스트|페이지)/i;
 // direct/high needs a small named target and no sign of real work; shortcut: word lists, widen from logged strategies.
-const SMALL = /\b(?:typo|rename|comment|variable|import|spelling|wording|version)\b|오타|이름|주석|변수|문구|버전|철자|\w\.\w{1,5}\b/i;
+const SMALL = /\b(?:typo|rename|comment|variable|import|spelling|wording|version)\b|오타|이름|주석|변수|문구|버전|철자/i;
+// An item that builds on another's output; shortcut: wording list, widen from logged strategies.
+const DEPENDS = /\b(?:on top of|builds? on|(?:uses?|using|calls?) (?:that|this|those|it|the))\b|그걸 쓰는|그것을 쓰는|그\s+\S+[를을]\s*쓰는|위에/i;
 const BROAD = /\b(?:bugs?|fail\w*|flak\w*|crash\w*|errors?|perf\w*|faster|slow\w*|rewrite|refactor|feature|migrate|sdk|service)\b|버그|에러|오류|성능|느[리려]|빠르|재작성|기능|서비스/i;
-const ENDS_WITH_VERB = /\b(?:add|implement|create|fix|write|build|update|refactor|migrate|remove|rename)$/i;
 const SCOPE = /\b(?:implement|refactor|migrate|multiple|several|all|every|across|files?)\b|구현|리팩|여러|모든|전체|파일/i;
-const INLINE_SPLIT = /\s*(?:,|;|\band\b|및|그리고|[와과](?=\s))\s*/i;
-const EXPLICIT = /\bagents?\b|에이전트|subagent|jev-|병렬|parallel|delegat|위임|workflow|워크플로우|팀/i;
-const STALE = 10 * 60 * 1000; // not above the claimFork TTL
-const PRUNE = 24 * 60 * 60 * 1000;
+const FILE = /[\w./-]+\.\w{1,5}\b/g;
 const MANY = 10;
 const SHORT = 120;
+const LONG = 1500; // a longer message is read as a structured spec: free-text splitting would mine it for tasks
+// Structured specs (headings): each section is a candidate work area; every number here is a starting heuristic.
+const HEADING = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/gm;
+const NOT_AREA = /^(?:\d+[.)]\s*)?(?:(?:overview|background|context|goals?|non-goals?|out of scope|general|conventions?|constraints?|compat\w*|notes?|summary|references?|appendix|acceptance|rules?)(?![A-Za-z])|배경|개요|목표|공통|규칙|제약|호환|참고|연구|근거)/i;
+const LABEL = /^(?:ticket|task|phase|step|stage|part|feature|story|epic|티켓|작업|단계|기능)[ \t]*[A-Za-z0-9가-힣]{1,3}(?![A-Za-z가-힣])/i;
+const AREA_DEP = /\b(?:depends? on|builds? on|on top of|blocked by|prerequisite|requires? (?:the )?(?:result|output) of)\b|선행 작업|의존|전제 조건/i;
+const MIME = /^(?:application|text|image|multipart|audio|video)\//i;
+const AREA_MIN = 250; // a section shorter than this is a note, not a work area
+const SMALL_TOTAL = 1200; // all areas together this small: agents cost more than they save
+
+/** Code locations a section names: paths, endpoints and files in code spans or bare. A single bare word is not one. */
+function loci(text: string): Set<string> {
+  const out = new Set<string>();
+  const add = (raw: string, bare: boolean) => {
+    const t = raw.replace(/^[A-Z]{3,7}\s+/, "").replace(/[.,;:)]+$/, "");
+    if (!/^[\w./{}:*@-]+$/.test(t) || MIME.test(t) || /^\.+$/.test(t)) return;
+    const segs = t.split("/").filter(Boolean).length;
+    if (!(/\.[A-Za-z]\w{0,4}$/.test(t) || segs >= (bare ? 3 : 2))) return;
+    out.add(t.toLowerCase().replace(/\{[^}]*\}|:\w+/g, "*"));
+  };
+  for (const m of text.matchAll(/`([^`\n]+)`/g)) add(m[1] ?? "", false);
+  for (const m of text.matchAll(/(?<![\w`/.-])((?:[\w.-]+\/)+[\w.{}:-]+)/g)) add(m[1] ?? "", true);
+  return out;
+}
+
+interface Area { title: string; body: string; label: string | undefined; loci: Set<string> }
+
+/** Sibling sections that look like separate work items: a heading level with 2+ non-generic sections that name code and are long enough. */
+function specAreas(text: string): Area[] | undefined {
+  const hs = [...text.matchAll(HEADING)].map(m => ({ level: (m[1] ?? "").length, title: (m[2] ?? "").trim(), start: m.index ?? 0, end: (m.index ?? 0) + m[0].length }));
+  for (const level of [...new Set(hs.map(h => h.level))].sort((a, b) => a - b)) {
+    const shallow = hs.filter(h => h.level <= level);
+    const areas = hs.filter(h => h.level === level && !NOT_AREA.test(h.title)).map(h => {
+      const next = shallow.find(b => b.start > h.start);
+      const body = text.slice(h.end, next ? next.start : text.length);
+      return { title: h.title, body, label: LABEL.exec(h.title)?.[0].toLowerCase().replace(/\s+/g, " "), loci: loci(body) };
+    }).filter(a => a.body.length >= AREA_MIN && a.loci.size > 0);
+    if (areas.length >= 2) return areas;
+  }
+}
+
+/** A long or heading-structured request: analyse its areas instead of splitting its prose. */
+function structured(text: string, make: (...a: [Strategy | "undecided", "high" | "low", string, string[]?, boolean?]) => StrategyResult): StrategyResult {
+  if (!ACTION.test(text)) return make("undecided", "low", "reference material");
+  const areas = specAreas(text);
+  if (!areas) return make("undecided", "low", "no separate work areas found");
+  const titles = areas.map(a => a.title.slice(0, 60));
+  // Dependency: an area names another's label, or says it depends on something.
+  const edges = areas.flatMap((a, i) => areas.flatMap((b, j) => i !== j && b.label && new RegExp(`\\b${b.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(" ", "\\s*")}(?![A-Za-z0-9])`, "i").test(a.body) ? [`${a.title.slice(0, 20)} after ${b.title.slice(0, 20)}`] : []));
+  const dependent = edges.length > 0 || areas.some(a => AREA_DEP.test(a.body));
+  if (dependent) return make("pipeline", "high", `areas depend on each other${edges.length ? `: ${edges.slice(0, 3).join("; ")}` : ""}`, titles);
+  const count = new Map<string, number>();
+  for (const a of areas) for (const l of a.loci) count.set(l, (count.get(l) ?? 0) + 1);
+  const shared = [...count].filter(([, n]) => n > 1).map(([l]) => l);
+  if (areas.every(a => [...a.loci].some(l => shared.includes(l)))) return make("direct", "high", "areas share the same files");
+  if (areas.reduce((n, a) => n + a.body.length, 0) < SMALL_TOTAL) return make("direct", "high", "small areas");
+  return { ...make("parallel", "low", `${areas.length} independent areas, lead verifies the code`, titles, false), shared: shared.slice(0, 3) };
+}
 
 const clean = (items: (string | undefined)[]) => items.map(s => s?.replace(/[.\s]+$/, "").replace(/[,\s]+(?:and|및|그리고)$/i, "").trim()).filter((s): s is string => !!s && s.length >= 3);
 
 export function pickStrategy(prompt: string, opts: { readOnly?: boolean } = {}): StrategyResult {
   const text = prompt.trim();
-  const make = (strategy: Strategy, confidence: "high" | "low", reason: string, pieces: string[] = [], workflow = false): StrategyResult =>
-    ({ strategy, pieces, confidence, reason, workflow, explicitDelegation: EXPLICIT.test(text) });
-  if (opts.readOnly) return make("direct", "high", "read-only turn");
+  const make = (strategy: Strategy | "undecided", confidence: "high" | "low", reason: string, pieces: string[] = [], workflow = false): StrategyResult =>
+    ({ strategy, pieces, confidence, reason, workflow });
+  // Headings, tables or a very long message: never split the prose into tasks, analyse the structure instead.
+  if (text.length > LONG || /^#{1,6}\s|^\s*\|.*\|\s*$/m.test(text)) return structured(text, make);
 
   const listed = clean([...text.matchAll(LIST_ITEM)].map(m => m[1]));
-  const sequential = SEQUENTIAL.test(text);
-  if (listed.length >= 2) {
-    return sequential && !/^\s*(?:\d+[.)])/m.test(text) ? make("pipeline", "high", "sequential markers", listed)
-      : make("parallel", "high", `${listed.length} listed items`, listed, listed.length >= MANY);
-  }
-  if (sequential) {
-    const steps = clean(text.split(SEQ_SPLIT));
+  if (SEQUENTIAL.test(text)) {
+    const steps = listed.length >= 2 ? listed : clean(text.split(SEQ_SPLIT));
     if (steps.length >= 2) return make("pipeline", "high", "sequential markers", steps);
   }
-  const bulk = text.match(/\b(\d{2,})\s+(?:files|modules|components|endpoints|tests|pages|items)\b|(\d{2,})\s*개\s*(?:의\s*)?(?:파일|모듈|컴포넌트|엔드포인트|테스트|페이지)/i);
-  if (bulk && Number(bulk[1] ?? bulk[2]) >= MANY) return make("parallel", "high", `${bulk[1] ?? bulk[2]} same-kind items`, [], true);
+  if (!opts.readOnly && REPEAT.test(text)) return make("direct", "high", "same pattern in many places: script or batch edit");
+  if (HEAVY_READ.test(text) && BREADTH.test(text) && !ACTION.test(text)) return make("delegate", "high", "broad investigation, no edits");
   if (QUESTION.test(text) && !ACTION.test(text)) return make("direct", "high", "question");
-  if (HEAVY_READ.test(text)) return make("delegate", "high", "self-contained investigation");
-  if (ACTION.test(text)) {
-    const parts = clean(text.split(INLINE_SPLIT));
-    if (parts.filter(x => ACTION.test(x) && !ENDS_WITH_VERB.test(x)).length >= 2) return make("parallel", "low", "enumerated items", parts);
+  if (opts.readOnly) return make("undecided", "low", "read-only, unclear scope");
+  if (listed.length >= MANY && new Set(listed.map(s => s.split(/\s+/)[0]?.toLowerCase())).size === 1) return make("direct", "high", "same pattern in many places: script or batch edit");
+  if (listed.length >= 2) {
+    if (listed.some(s => DEPENDS.test(s))) return make("pipeline", "high", "items build on each other", listed);
+    // Independent and sizeable: every item names its own file, none a one-line tweak, no file named by two items.
+    const files = listed.map(s => new Set(s.match(FILE)));
+    const sharedFile = files.some((a, i) => files.some((b, j) => i < j && [...a].some(f => b.has(f))));
+    const sizeable = listed.every(s => s.length >= 6 && !(SMALL.test(s) && s.length < 30));
+    if (files.every(f => f.size) && !sharedFile && sizeable && new Set(listed.map(s => s.toLowerCase())).size === listed.length) {
+      return make("parallel", "high", `${listed.length} independent items`, listed, listed.length >= MANY);
+    }
+    return make("undecided", "low", "list items may overlap");
   }
   if (ACTION.test(text) && SMALL.test(text) && !BROAD.test(text) && text.length < SHORT && !SCOPE.test(text)) return make("direct", "high", "short and small");
-  return make("direct", "low", "unclear");
+  return make("undecided", "low", "unclear");
 }
 
-/** The one policy line for a decision; undefined when the generic paragraph should stay. */
+/** The one policy line for a decision; undefined when the generic probe line should stay. */
 export function strategyLine(r: StrategyResult): string | undefined {
-  if (r.confidence === "low") return;
+  if (r.strategy === "parallel" && r.confidence === "low") {
+    const short = (t: string) => (t.length <= 36 ? t : `${t.slice(0, 36).replace(/\s+\S*$/, "")}…`);
+    const named = r.pieces.slice(0, 4).map(short).join("; ");
+    return `Strategy: parallel candidate, ${r.pieces.length} areas (${named}). Read each area's code first: if their files are disjoint and none needs another's output, run one jev-builder per area in one message${r.pieces.length >= 3 ? ' (or Workflow({name:"jev-fanout"}))' : ""} and write shared files last yourself; if they share code or one worker is faster, do it directly.${r.shared?.length ? ` Shared: ${r.shared.join(", ")}.` : ""}`;
+  }
+  if (r.confidence === "low" || r.strategy === "undecided") return;
   const shown = r.pieces.slice(0, 4).map(p => p.slice(0, 40)).join("; ");
   const n = r.pieces.length;
   if (r.strategy === "direct") return "Strategy: direct, do not call agents.";
@@ -70,54 +134,4 @@ export function strategyLine(r: StrategyResult): string | undefined {
   return mode === "parallel"
     ? `Strategy: parallel, ${n} pieces (${shown}): one jev-builder each in one message, disjoint files, you write shared files last.`
     : `Strategy: pipeline${n ? ` (${shown})` : ""}: run in order, pass each report on.`;
-}
-
-const strategyPath = (sessionId: string) => join(claudeConfigDir(), "jev-router", "strategy", `${sessionId}.json`);
-
-function writeStrategy(sessionId: string, data: object): void {
-  const path = strategyPath(sessionId);
-  mkdirSync(join(path, ".."), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
-  renameSync(temp, path);
-}
-
-/** Verdict that never triggers the guard: for turns that are not routed. */
-export const unrouted = (reason: string): StrategyResult => ({ strategy: "direct", pieces: [], confidence: "low", reason, workflow: false, explicitDelegation: false });
-
-export function saveStrategy(sessionId: string, result: StrategyResult): void {
-  if (!validId(sessionId)) return;
-  try {
-    const savedAt = Date.now();
-    writeStrategy(sessionId, { ...result, savedAt, turnId: `${savedAt}-${process.pid}`, denied: false });
-    const dir = join(strategyPath(sessionId), "..");
-    for (const f of readdirSync(dir)) {
-      try { if (savedAt - statSync(join(dir, f)).mtimeMs > PRUNE) unlinkSync(join(dir, f)); } catch { /* raced */ }
-    }
-  } catch { /* an optimisation and a log: never fail the hook */ }
-}
-
-export function loadStrategy(sessionId: string): StrategyResult | undefined {
-  if (!validId(sessionId)) return;
-  try {
-    const r = JSON.parse(readFileSync(strategyPath(sessionId), "utf8"));
-    return typeof r?.strategy === "string" && Array.isArray(r.pieces) ? r : undefined;
-  } catch { return; }
-}
-
-export const DIRECT_DENY = (reason: string) =>
-  `This task was judged simple (${reason}). Do it directly. If an agent is truly needed, say why in one line and call again.`;
-
-/** Soft guard: the first jev-* agent call of a turn judged direct/high is denied once; the retry passes. */
-export function directGuard(sessionId: string, skip?: string): { verdict: string; reason?: string } {
-  if (skip) return { verdict: `skipped:${skip}` };
-  const r = loadStrategy(sessionId);
-  if (!r) return { verdict: "skipped:no-strategy" };
-  if (typeof r.savedAt !== "number" || Date.now() - r.savedAt > STALE || !r.turnId) return { verdict: "skipped:stale" };
-  if (r.strategy !== "direct" || r.confidence !== "high") return { verdict: "skipped:not-direct" };
-  if (r.explicitDelegation) return { verdict: "skipped:explicit" };
-  if (r.reason === "read-only turn") return { verdict: "skipped:read-only" };
-  if (r.denied || !claimFork(sessionId, `direct\0${r.turnId}`)) return { verdict: "passed" };
-  try { writeStrategy(sessionId, { ...r, denied: true }); } catch { /* the claim still limits a repeat */ }
-  return { verdict: "denied", reason: DIRECT_DENY(r.reason) };
 }

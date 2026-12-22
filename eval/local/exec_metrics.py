@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Per-trial execution metrics from the runner's logs (read-only, stdlib only).
 
-Usage: exec_metrics.py <out_dir> [<out_dir> ...] [--json] [--detail]
+Usage: exec_metrics.py <out_dir> [<out_dir> ...] [--json] [--detail] [--events <events.jsonl>]
 Layout: <out>/<arm>/<task>__r<N>/{jev.json,result.json,agent/stdout.jsonl}
 Only counts and booleans from structured stream events; no free-text judging.
 """
 import json
+import os
 import statistics
 import sys
 from collections import Counter
@@ -39,6 +40,7 @@ def parse_stream(path):
     workflow = skill = bad = 0
     sub_of = {}  # Agent tool_use id -> subagent_type
     sub_models = {}  # subagent_type -> Counter(model)
+    sub_model_by_id = {}  # Agent tool_use id -> first model seen in that subagent
     usage = {}
     setup = {}
     open_ids, async_ids, peak = set(), set(), 0  # agent calls running at once
@@ -71,6 +73,7 @@ def parse_stream(path):
         parent = e.get("parent_tool_use_id")
         if parent in sub_of and m.get("model"):
             sub_models.setdefault(sub_of[parent], Counter())[m["model"]] += 1
+            sub_model_by_id.setdefault(parent, m["model"])
         for b in m.get("content") or []:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
@@ -107,6 +110,7 @@ def parse_stream(path):
         "workflow_calls": workflow,
         "skill_calls": skill,
         "subagent_models": {k: dict(v) for k, v in sub_models.items()},
+        "sub_model_by_id": sub_model_by_id,
         "models_used": sorted(usage),
         "cost_by_model": {k: v.get("costUSD") if isinstance(v, dict) else None for k, v in usage.items()},
         "malformed_lines": bad,
@@ -347,6 +351,24 @@ def _v(x, f="{}"):
     return NA if x is None else f.format(x)
 
 
+def render_router(r):
+    rv = r.get("router")
+    out = [f"ROUTING recommended vs actual: strategy(selected)={_strategy(r)} exec_style(actual)={r.get('exec_style')} failure_cause={r.get('failure_cause')}"]
+    if not isinstance(rv, dict):
+        return out + [f"  {rv or NO_EVENTS}"]
+    share = r["detail"]["tokens"].get("injected_first_turn_share", "unknown") if isinstance(r.get("detail"), dict) and "tokens" in r["detail"] else "unknown"
+    out.append(f"  injected context chars={rv['injected_chars_total']} per_turn={rv['injected_per_turn']} first_turn_share~={share} (chars/4 over first-turn ctx)")
+    for c in rv["calls"]:
+        out.append(f"  call {c['agent']}: recommended={c['recommended_model']} actual={c['actual_model']} applied={str(c['applied']).lower()} "
+                   f"effort={c['effort']} direction={c['direction'] or 'unknown'} status={c['status'] or 'unknown'} "
+                   f"dur_ms={_u(c['duration_ms'])} tokens={_u(c['total_tokens'])}")
+    return out
+
+
+def _u(x):
+    return "unknown" if x is None else x
+
+
 def render_detail(r):
     out = [f"--- detail: {r['arm']} / {r['task']} / r{r['run']} ---"]
     if "detail" not in r:
@@ -368,12 +390,13 @@ def render_detail(r):
     for m, v in k["by_model"].items():
         out.append(f"  {m}: in={v['input']} out={v['output']} cache_create={v['cache_creation']} cache_read={v['cache_read']}")
     out.append("  hook-injected chars: " + ("; ".join(f"{i['hook']} {i['chars']}" for i in k["hook_injected_chars"]) + f" (total {k['hook_injected_total_chars']})" if k["hook_injected_chars"] else "none in stream"))
+    out += render_router(r)
     out.append("BOTTLENECK")
     out += ["  " + s for s in d["summary"]]
     return "\n".join(out)
 
 
-def trial_metrics(arm, tdir, detail=False):
+def trial_metrics(arm, tdir, detail=False, events=None):
     task, _, run = tdir.name.rpartition("__r")
     row = {"arm": arm, "task": task or tdir.name, "run": run}
     log = tdir / "agent" / "stdout.jsonl"
@@ -389,28 +412,38 @@ def trial_metrics(arm, tdir, detail=False):
         cost_usd=(res.get("agent_result") or {}).get("cost_usd"),
     )
     row.update(parse_stream(log))
+    row["exec_style"] = exec_style(row)
+    ef = find_events(tdir, events)
+    sid = jev.get("session_id")
+    rv = router_view(load_events(ef).get(sid) if ef and sid else None, row["sub_model_by_id"])
+    row["router"] = rv if rv else NO_EVENTS
+    row["failure_cause"] = failure_cause(jev, rv)
     if detail:
         try:
             row["detail"] = parse_detail(log, row["wall_s"])
+            ft = row["detail"]["tokens"]["first_turn_ctx"]
+            if rv and isinstance(rv["injected_chars_total"], int):  # approx: 4 chars per token
+                first = rv["injected_per_turn"][0] if rv["injected_per_turn"] else 0
+                row["detail"]["tokens"]["injected_first_turn_share"] = round(first / 4 / ft, 3) if ft else "unknown"
         except Exception as ex:  # keep the row; only the detail is lost
             row["detail"] = {"error": f"{type(ex).__name__}: {ex}"}
     return row
 
 
-def safe_trial(arm, tdir, detail=False):
+def safe_trial(arm, tdir, detail=False, events=None):
     try:
-        return trial_metrics(arm, tdir, detail) if detail else trial_metrics(arm, tdir)
+        return trial_metrics(arm, tdir, detail, events)
     except Exception as ex:  # one bad trial must not stop the report
         task, _, run = tdir.name.rpartition("__r")
         return {"arm": arm, "task": task or tdir.name, "run": run, "status": "bad", "reason": f"{type(ex).__name__}: {ex}"}
 
 
-def collect(out_dirs, detail=False):
+def collect(out_dirs, detail=False, events=None):
     rows = []
     for out in out_dirs:
         for arm in sorted(p for p in Path(out).iterdir() if p.is_dir()) if Path(out).is_dir() else []:
             for t in sorted(p for p in arm.iterdir() if p.is_dir() and "__r" in p.name):
-                rows.append(safe_trial(arm.name, t, detail))
+                rows.append(safe_trial(arm.name, t, detail, events))
     return rows
 
 
@@ -433,12 +466,124 @@ def aggregate(rows):
     return agg
 
 
+# --- recommended (router events) vs actual (stream) ---------------------------------------
+NO_EVENTS = "unknown (no router events)"
+FAMILIES = ("opus", "sonnet", "haiku")
+_EV_CACHE = {}
+
+
+def _family(name):
+    n = str(name or "").lower()
+    return next((f for f in FAMILIES if f in n), None)
+
+
+def applied_state(rec, actual):
+    """True/False when both sides have a known model family, else 'unknown'."""
+    a, b = _family(rec), _family(actual)
+    return "unknown" if a is None or b is None else a == b
+
+
+def load_events(path):
+    """sessionId -> events. Malformed lines skipped; missing file -> {}."""
+    try:
+        key = (str(path), os.stat(path).st_mtime_ns)
+    except (OSError, TypeError):
+        return {}
+    if key not in _EV_CACHE:
+        by = {}
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(e, dict) and isinstance(e.get("sessionId"), str):
+                        by.setdefault(e["sessionId"], []).append(e)
+        except OSError:
+            pass
+        _EV_CACHE[key] = by
+    return _EV_CACHE[key]
+
+
+def find_events(tdir, explicit=None):
+    for c in (tdir / "router-events.jsonl", tdir / "agent" / "events.jsonl", explicit,
+              os.environ.get("JEV_EVENTS"),
+              Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "jev-router" / "events.jsonl"):
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def exec_style(r):
+    """Actual execution style from the stream (not what the router recommended)."""
+    if r.get("workflow_calls"):
+        return "workflow"
+    n, peak = r.get("agent_calls", 0), r.get("peak_concurrent_agents", 0)
+    if n == 0:
+        return "no agents"
+    if peak >= 2:
+        return f"parallel agents (peak {peak})"
+    return "one agent" if n == 1 else f"sequential agents ({n})"
+
+
+def router_view(evs, sub_model_by_id):
+    """Recommended vs actual per agent call, strategy and injected chars for one session."""
+    if not evs:
+        return None
+    ctx = [e for e in evs if e.get("event") == "route_context"]
+    strat = next((str(e["strategy"]).split("/")[0] for e in ctx if e.get("strategy")), "undecided")
+    forks = {e["toolUseId"]: e for e in evs if e.get("event") == "fork" and e.get("routedModel") and e.get("toolUseId")}
+    app = {e["toolUseId"]: e for e in evs if e.get("event") == "agent_applied" and e.get("toolUseId")}
+    calls = []
+    for tid in dict.fromkeys([*forks, *app]):
+        f, a = forks.get(tid, {}), app.get(tid, {})
+        rec = f.get("routedModel")
+        act = a.get("resolvedModel") or sub_model_by_id.get(tid)
+        ap = a["applied"] if a.get("applied") in (True, False, "unknown") else (
+            "unknown" if f.get("modelApplied") is False else applied_state(rec, act))
+        calls.append({"tool_use_id": tid, "agent": a.get("agent") or f.get("selectedAgent") or "unknown",
+                      "recommended_model": rec or "unknown", "actual_model": act or "unknown", "applied": ap,
+                      "direction": f.get("direction"), "effort": f.get("routedEffort") or "unknown",
+                      "status": a.get("status"), "duration_ms": a.get("durationMs"), "total_tokens": a.get("totalTokens"),
+                      "tool_uses": a.get("toolUses"),
+                      "failed": a.get("status") == "failed"})
+    chars = [e["injectedChars"] for e in ctx if isinstance(e.get("injectedChars"), (int, float))]
+    return {"strategy": strat, "injected_chars_total": sum(chars) if chars else "unknown", "injected_per_turn": chars,
+            "calls": calls, "agent_failed": any(e.get("event") == "agent_result" and e.get("failed") for e in evs) or any(c["failed"] for c in calls)}
+
+
+def failure_cause(jev, rv):
+    """'none' when nothing failed; otherwise the recorded cause or 'unknown'."""
+    reason = jev.get("errored_reason")
+    if jev.get("errored") or reason:
+        return str(reason or "unknown")
+    if jev.get("permission_denied"):
+        return "permission_denied"
+    if rv and rv["agent_failed"]:
+        return "agent_failed (cause unknown)"
+    return "none"
+
+
+def _strategy(r):
+    rv = r.get("router", NO_EVENTS)
+    return "unknown" if isinstance(rv, str) else rv["strategy"]
+
+
+def _applied_sum(r):
+    rv = r.get("router", NO_EVENTS)
+    if isinstance(rv, str):
+        return "unknown"
+    c = Counter(str(x["applied"]).lower() for x in rv["calls"])
+    return "/".join(f"{k}:{c[k]}" for k in ("true", "false", "unknown") if c[k]) or "no routed calls"
+
+
 def _k(n):
     return "-" if n is None else f"{n / 1000:.1f}k"
 
 
 def render(rows, agg):
-    out = ["arm | task | run | reward | wall_s | cost_usd | new_tok | total_tok | agents | by_type | max/msg | peak | wf | skill | tools | skills | models | sub_models"]
+    out = ["arm | task | run | reward | wall_s | cost_usd | new_tok | total_tok | agents | by_type | max/msg | peak | wf | skill | tools | skills | models | sub_models | strategy | exec_style | model_applied | failure"]
     for r in rows:
         if r["status"] != "ok":
             out.append(f"{r['arm']} | {r['task']} | {r['run']} | {r['status']}" + (f" ({r['reason']})" if r.get("reason") else ""))
@@ -450,7 +595,8 @@ def render(rows, agg):
             ",".join(f"{k}:{v}" for k, v in r["agent_types"].items()) or "-",
             r["max_agent_calls_in_one_message"], r["peak_concurrent_agents"], r["workflow_calls"], r["skill_calls"],
             r["setup"].get("tools", "-"), r["setup"].get("skills", "-"),
-            ",".join(f"{k}=${v:.2f}" if v is not None else k for k, v in r["cost_by_model"].items()) or "-", sm]))
+            ",".join(f"{k}=${v:.2f}" if v is not None else k for k, v in r["cost_by_model"].items()) or "-", sm,
+            _strategy(r), r["exec_style"], _applied_sum(r), r["failure_cause"]]))
             + (f"  [malformed={r['malformed_lines']}]" if r["malformed_lines"] else ""))
     out.append("")
     out.append("arm | trials | no_log | solved | median_wall_s | mean_cost_usd | mean_new_tokens | mean_agent_calls | share(max/msg>=2)")
@@ -462,12 +608,13 @@ def render(rows, agg):
 
 def main(argv):
     as_json, detail = "--json" in argv, "--detail" in argv
-    dirs = [a for a in argv if a not in ("--json", "--detail")]
+    events = argv[argv.index("--events") + 1] if "--events" in argv and argv.index("--events") + 1 < len(argv) else None
+    dirs = [a for a in argv if a not in ("--json", "--detail", "--events", events)]
     if not dirs:
         sys.exit(__doc__)
     rows = []
     for d in dirs:
-        got = collect([d], detail)
+        got = collect([d], detail, events)
         if not got:
             sys.exit(f"no <arm>/<task>__rN trial dirs under {d}")
         rows += got

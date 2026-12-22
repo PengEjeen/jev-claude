@@ -1,6 +1,7 @@
 import { roleOf } from "../src/claude-agent-tools.ts";
 import { join } from "node:path";
 import { logDir, record } from "../src/claude-telemetry.ts";
+import { classifyFailure } from "../src/claude-model-route.ts";
 import { linesBackwards } from "../src/lines-backwards.ts";
 
 /** The model and effort the fork hook asked for on this call, read back from the log. */
@@ -18,6 +19,14 @@ function requestedOf(toolUseId: unknown): { requestedModel?: unknown; requestedE
     // No log yet: the request is simply not shown.
   }
   return {};
+}
+
+/** Did the model that ran match what was requested? Never true without proof. */
+function appliedFlag(requested: unknown, resolved: string | undefined, used: string[] | undefined): boolean | "unknown" {
+  if (typeof requested !== "string" || !/^(?:opus|sonnet|haiku)$/.test(requested)) return "unknown";
+  const ran = resolved ? [resolved] : used?.length ? used : [];
+  if (!ran.length) return "unknown";
+  return ran.every(m => m === requested || m.startsWith(`claude-${requested}`));
 }
 
 const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
@@ -64,21 +73,26 @@ async function main() {
 
   const failed = event === "PostToolUseFailure";
 
+  const failureKind = failed && typeof input.error === "string" ? classifyFailure(input.error) : undefined;
   record("agent_result", {
     sessionId: input.session_id,
     toolUseId: input.tool_use_id,
     agent,
     failed,
     interrupted: input.is_interrupt === true,
+    ...(failed ? { failureKind: failureKind ?? "unknown" } : {}),
   });
 
   if (event === "PostToolUse") {
+    const got = appliedOf(input.tool_response);
+    const asked = requestedOf(input.tool_use_id);
     record("agent_applied", {
       sessionId: input.session_id,
       toolUseId: input.tool_use_id,
       agent,
-      ...appliedOf(input.tool_response),
-      ...requestedOf(input.tool_use_id),
+      ...got,
+      ...asked,
+      applied: appliedFlag(asked.requestedModel, got.resolvedModel, got.modelsUsed),
     });
   }
 
@@ -95,7 +109,9 @@ async function main() {
       hookEventName: "PostToolUseFailure",
       additionalContext: [
         `[JEV] ${agent} failed.`,
-        nextAgent
+        failureKind === "env" || failureKind === "spec"
+          ? `This is a ${failureKind} problem, not a model one: fix the cause or ask the user, do not escalate.`
+          : nextAgent
           ? `Consider escalation to ${nextAgent}.`
           : "Stop automatic escalation and diagnose the failure.",
         "Do not retry permission-denied or cancelled operations.",

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createClaudeCatalog } from "../src/claude-catalog.ts";
-import { discoverClaudeCapabilities } from "../src/claude-plugins.ts";
+import { clearCapabilityCache, discoverClaudeCapabilities } from "../src/claude-plugins.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 
 vi.mock("../src/claude-telemetry.ts", () => ({ record: vi.fn() }));
@@ -115,6 +115,7 @@ describe("installed Claude plugin capabilities", () => {
     expect(catalog.toolIds).not.toContain("mcp__plugin_ecc_chrome-devtools__another_operation");
     expect(catalog.toolCard(tool).description).not.toContain("private-input");
     json(join(project, ".claude/settings.local.json"), { enabledPlugins: { "ecc@ecc": false } });
+    clearCapabilityCache(); // discovery is memoized per process; the config changed in place
     expect(createClaudeCatalog(project, true, "List the browser tabs", transcript).toolIds).not.toContain(tool);
   });
 

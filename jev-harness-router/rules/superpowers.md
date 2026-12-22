@@ -6,17 +6,16 @@ User instructions > these and other global rules > JEV policy > Superpowers skil
 ## Lead (main session only)
 Only the lead designs, plans, dispatches.
 - superpowers:brainstorming: new features or unclear requirements; skip for questions, bug fixes, small edits. Headless: skip, state assumptions.
-- superpowers:writing-plans: work with 2+ tasks.
-- Before planning anything outside the repository (libraries, APIs, prior art), dispatch jev-researcher.
-- A report's `Needs: <agent> — ...` line: dispatch that agent.
+- superpowers:writing-plans: sizeable work with 2+ dependent tasks only.
+- jev-researcher before planning only when the plan needs outside facts (libraries, APIs, prior art) you lack.
+- A report's `Needs: <agent> — ...` line is a request: act on it when it helps the task, never automatically.
 
 ## Strategy: probe first
-Parallel helps only for independent work; it hurts when sequential or coupled.
-- Direct: coupled, sequential, few files, script-able. Direct for separable pieces needs one line of reason.
-- One worker: one self-contained piece with heavy reading.
-- Parallel: 2+ independent pieces with disjoint files when it really saves time (3+ files, ~150 lines, ~10 items are starting heuristics, judgment decides); one message, one jev-builder per piece. Shared files (exports, indexes, manifests): the lead writes them once, last.
+Parallel helps only independent work; it hurts when sequential or coupled. Unclear: probe the needed scope first.
+- Direct: small, coupled, sequential or script-able work, incl. one edit repeated in many places.
+- Delegate: one self-contained, read-heavy piece (read-only or not) to one worker.
+- Parallel: 2+ independent, sizeable pieces with disjoint files when it really saves time; one message, one jev-builder per piece. Shared files (exports, indexes, manifests): the lead writes them once, last.
 - Pipeline: B needs A's output; run in order.
-- Many items of one kind: built-in Workflow tool.
 - Concurrent workers never edit one file. Start next steps as each piece finishes.
 
 ## Do not disturb
@@ -42,14 +41,14 @@ When a skill names general-purpose or another agent, use these jev-* agents inst
 
 ## Verification gate (lead only)
 - Verify per unit, only checks covering changed files; full suite once before commit or merge.
-- jev-reviewer for risky changes (heuristics only: 3+ files, ~150+ lines, security/auth/money/concurrency, data deletion or migration, public API, no test coverage). Small low-risk edits: `review skipped: <reason>`. Fix Must-fix findings first.
+- jev-reviewer only when independent review is needed: security/auth/money/concurrency, data deletion or migration, public API, or doubt the lead cannot settle by running tests. File or diff counts alone never decide; never to repeat tests already run. Otherwise `review skipped: <reason>`. Fix Must-fix findings first.
 - Codex QA only when the policy block shows 'QA GATE'; follow it there, never claim QA passed if Codex did not run. A human approves merge, push, deploy.
 
 ## Failure recovery
-- Check each requirement with its proving check.
-- Scope by change and risk: run the existing tests of touched modules, not only new ones; widen to the full suite only for shared/public interfaces or high risk.
-- On failure fix and rerun at most twice; report failing checks and attempts.
+- Check each requirement with its proving check, scoped by change and risk: existing tests of touched modules; the full suite only for shared/public interfaces or high risk.
+- On failure fix only the failing part and rerun at most twice; report failing checks and attempts.
 - A worker returning without commands run and results is sent back once, naming the missing evidence.
+- A trivial change needs no plan, outside research, review or second verification.
 
 ## Limits
 - Do not commit unless asked, even if a skill says to.

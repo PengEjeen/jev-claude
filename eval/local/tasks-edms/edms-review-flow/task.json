@@ -1,0 +1,5 @@
+{
+  "prompt_file": "prompt.md",
+  "test_cmd": ["env", "-u", "PYTHONPATH", "TZ=UTC", "python3", "score.py"],
+  "test_timeout_s": 1500
+}
