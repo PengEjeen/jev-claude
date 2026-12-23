@@ -19,9 +19,9 @@ describe("planRequest strategy", () => {
   });
   it("bundles four small tickets into one worker", () => {
     const p = plan(four("small"));
-    expect(p.strategy).toBe("single");
-    expect(p.pieces).toHaveLength(1);
-    for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.pieces[0]!.prompt).toContain(`Implement the ${n} module behaviour`);
+    expect(p.strategy).toBe("direct");
+    expect(p.pieces).toEqual([]);
+    for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.handoff!.text).toContain(`Implement the ${n} module behaviour`);
   });
   it("orders a reader after the writer of its file", () => {
     const p = plan([
@@ -47,19 +47,19 @@ describe("planRequest strategy", () => {
       { id: "A", title: "A", requirement: "do a", writes: ["a/"], size: "large" },
       { id: "B", title: "B", requirement: "do b", size: "large" },
     ]);
-    expect(p.strategy).toBe("single");
+    expect(p.strategy).toBe("delegate"); // was "single": the lone bundle is heavy (16), so one worker
     expect(p.pieces).toHaveLength(1);
     expect(p.notes.join()).toContain("no file information");
   });
   it("delegates one sizeable unit and keeps read-only work read-only", () => {
     expect(plan([{ id: "A", title: "A", requirement: "build it", writes: ["a/"], size: "large" }]).strategy).toBe("delegate");
-    const ro = plan([{ id: "R", title: "R", requirement: "look around", reads: ["src/"], size: "medium" }]).pieces[0]!;
+    const ro = plan([{ id: "R", title: "R", requirement: "look around", reads: ["src/"], size: "large" }]).pieces[0]!;
     expect(ro.agentType).toBe("jev-explorer");
     expect(ro.readOnly).toBe(true);
     expect(ro.prompt).toContain("Report findings only; leave all files as they are.");
   });
   it("accepts a natural-language request without headings", () => {
-    const p = plan({ tasks: [{ id: "x", title: "fix", requirement: "please fix the login button colour", writes: ["ui/"] }] }, { request: "please fix the login button colour" });
+    const p = plan({ tasks: [{ id: "x", title: "fix", requirement: "please fix the login button colour", writes: ["ui/"], size: "large" }] }, { request: "please fix the login button colour" });
     expect(p.pieces[0]!.prompt).toContain("Edit only these files: ui");
   });
 });
@@ -90,12 +90,13 @@ describe("planRequest finish-time decision", () => {
   });
   it("a pure chain gains nothing from workers and collapses to one", () => {
     const p = plan([t("A", "medium"), t("B", "medium", { dependsOn: ["A"] })]);
-    expect(p.strategy).toBe("single");
+    expect(p.strategy).toBe("direct");
+    expect(p.pieces).toEqual([]);
     expect(p.reason).toContain("critical path 6");
   });
   it("shared files add integration cost: light bundles merge, heavy ones stay parallel", () => {
     const light = plan([t("A", "medium", { shared: ["src/types.ts"] }), t("B", "medium", { shared: ["src/types.ts"] })]);
-    expect(light.strategy).toBe("single");
+    expect(light.strategy).toBe("direct");
     expect(light.reason).toContain("1 couplings");
     const heavy = plan([t("A", "large", { shared: ["src/types.ts"] }), t("B", "large", { shared: ["src/types.ts"] })]);
     expect(heavy.strategy).toBe("parallel");
@@ -108,13 +109,58 @@ describe("planRequest finish-time decision", () => {
   it("one heavy and several tiny bundles collapse", () => {
     const p = plan([t("A", "large"), t("b", "small"), t("c", "small")]);
     expect(p.pieces).toHaveLength(1);
-    expect(["single", "delegate"]).toContain(p.strategy);
+    expect(["direct", "delegate"]).toContain(p.strategy);
   });
   it("a merged bundle keeps the highest difficulty and risk of its members", () => {
-    const p = plan([t("A", "medium", { difficulty: "high", shared: ["s"] }), t("B", "medium", { risk: "medium", shared: ["s"] })]);
+    const p = plan([t("A", "large", { difficulty: "high", shared: ["s"] }), t("B", "medium", { risk: "medium", shared: ["s"] })]);
     expect(p.pieces).toHaveLength(1);
     expect(p.bundles[0]).toMatchObject({ difficulty: "high", risk: "medium" });
     expect(p.pieces[0]!.effort).toBe("high");
+  });
+});
+
+describe("planRequest direct handoff", () => {
+  const small = (pad = "") => [{ id: "a", title: "Add flag", requirement: `Add the --dry flag to cli.ts${pad}`, writes: ["src/cli.ts"], contract: "flag --dry:boolean", size: "small" }];
+  it("a small coupled request is direct: no pieces, handoff with verbatim requirement, contract, findings", () => {
+    const p = plan(small(), { shared: "SHARED RULE", findings: "cli.ts parses argv in main()" });
+    expect(p.strategy).toBe("direct");
+    expect(p.pieces).toEqual([]);
+    expect(p.routing).toEqual([]);
+    expect(p.reason).toContain("is small or coupled: the lead does it itself, no worker adds value");
+    expect(p.handoff!.tasks).toEqual([{ id: "a", title: "Add flag", requirement: "Add the --dry flag to cli.ts", files: ["src/cli.ts"], contract: "flag --dry:boolean" }]);
+    const t = p.handoff!.text;
+    for (const x of ["SHARED RULE", "Add the --dry flag to cli.ts", "flag --dry:boolean", "cli.ts parses argv in main()", "src/cli.ts"]) expect(t).toContain(x);
+    expect(t).not.toContain("```");
+    expect(t).not.toContain("complete original request");
+  });
+  it("lists tasks in dependency order with reads and writes as files", () => {
+    const p = plan([
+      { id: "B", title: "B", requirement: "use A", dependsOn: ["A"], reads: ["src/a.ts"], writes: ["src/b.ts"], size: "small" },
+      { id: "A", title: "A", requirement: "make A", writes: ["src/a.ts"], size: "small" },
+    ]);
+    expect(p.strategy).toBe("direct");
+    expect(p.handoff!.tasks.map(x => x.id)).toEqual(["A", "B"]);
+    expect(p.handoff!.tasks[1]!.files).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+  it("padding the requirement changes neither strategy nor handoff content", () => {
+    const base = plan(small(), { findings: "F" }), padded = plan(small(" ".repeat(3000)), { findings: "F" });
+    expect(padded.strategy).toBe(base.strategy);
+    expect(padded.handoff!.tasks.map(x => x.files)).toEqual(base.handoff!.tasks.map(x => x.files));
+    expect(padded.handoff!.text.replace(/ +/g, " ")).toBe(base.handoff!.text.replace(/ +/g, " "));
+  });
+  it("requestFile mode adds the pointer sentence", () => {
+    expect(plan(small(), { requestFile: "/t/r.md" }).handoff!.text).toContain("The complete original request is in /t/r.md; read it whenever a name, path or shape is unclear");
+  });
+  it("a lone heavy bundle stays delegate with one builder and no handoff", () => {
+    const p = plan([{ id: "A", title: "A", requirement: "big", writes: ["a/"], size: "large" }]);
+    expect(p.strategy).toBe("delegate");
+    expect(p.pieces).toHaveLength(1);
+    expect(p.handoff).toBeUndefined();
+  });
+  it("the schema and normalizer carry an optional findings string", () => {
+    expect(CANDIDATE_SCHEMA.properties.findings).toMatchObject({ type: "string" });
+    expect(CANDIDATE_SCHEMA.required).toEqual(["tasks"]);
+    expect(norm({ findings: " where things live ", tasks: [{ id: "a", title: "a", requirement: "r" }] }).findings).toBe("where things live");
   });
 });
 
@@ -189,11 +235,11 @@ describe("feature bundles and worker prompt", () => {
     expect(p.pieces.find(x => x.id === "x")).toBeTruthy();
   });
   it("orders shared, requirement, contract, done and the requestFile sentence", () => {
-    const p = plan([ft("A", "be", { done: "tests pass" })], { shared: "SHARED RULE", requestFile: "/t/r.md" }).pieces[0]!.prompt;
+    const p = plan([ft("A", "be", { done: "tests pass", size: "large" })], { shared: "SHARED RULE", requestFile: "/t/r.md" }).pieces[0]!.prompt;
     const at = ["SHARED RULE", "Your part of the request (verbatim):\nREQ A be", "Contract (exact, do not rename anything):\nPOST /api/A {name}", "Done when: tests pass", "Edit only these files", "The complete original request is in /t/r.md; read it whenever a name, path or shape here is unclear instead of guessing."].map(x => p.indexOf(x));
     expect(at.every(i => i >= 0)).toBe(true);
     expect([...at].sort((a, b) => a - b)).toEqual(at);
-    const bare = plan([{ id: "q", title: "q", requirement: "REQ Q", writes: ["q/"] }]).pieces[0]!.prompt;
+    const bare = plan([{ id: "q", title: "q", requirement: "REQ Q", writes: ["q/"], size: "large" }]).pieces[0]!.prompt;
     expect(bare).not.toMatch(/Contract|complete original/);
   });
   it("returns shared from normalizeCandidates", () => {
@@ -205,7 +251,7 @@ describe("feature bundles and worker prompt", () => {
 });
 
 describe("routing and catalog", () => {
-  const hard = [{ id: "s", title: "s", requirement: "fix the race condition deadlock in the concurrent payment queue", writes: ["q/"], size: "medium" }];
+  const hard = [{ id: "s", title: "s", requirement: "fix the race condition deadlock in the concurrent payment queue", writes: ["q/"], size: "large" }];
   it("routes by task text and honours locks", () => {
     const p = plan(hard);
     expect(p.pieces[0]!.model).toBe("opus");
@@ -215,7 +261,7 @@ describe("routing and catalog", () => {
     expect(locked.routing[0]!.reason).toMatch(/fixed/);
   });
   it("adds a skill line only when the catalog scores", () => {
-    const task = [{ id: "s", title: "s", requirement: "write the postgres migration for the invoices table", writes: ["db/"], size: "medium" }];
+    const task = [{ id: "s", title: "s", requirement: "write the postgres migration for the invoices table", writes: ["db/"], size: "large" }];
     const hit = plan(task, { catalog: { skills: { "postgres-patterns": "postgres migration and schema design" }, servers: { pg: "postgres database invoices queries" } } });
     expect(hit.pieces[0]!.prompt).toContain("Skill to use: postgres-patterns");
     expect(hit.pieces[0]!.prompt).toContain("MCP servers: pg");

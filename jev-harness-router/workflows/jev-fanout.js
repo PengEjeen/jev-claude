@@ -150,6 +150,7 @@ var JEV = (() => {
           required: ["id", "title", "requirement"]
         }
       },
+      findings: { type: "string", description: "what you learned reading the repository that the person doing the work needs: where the code lives, conventions to follow, interfaces to reuse, pitfalls; short, facts only" },
       shared: { type: "string" },
       // cross-cutting constraints copied verbatim from the request
       root: { type: "string" }
@@ -281,7 +282,8 @@ var JEV = (() => {
     if (errors.length) return { ok: false, error: errors };
     for (const t of tasks) for (const k of ["reads", "writes", "shared"]) if (t[k] && !t[k].length) delete t[k];
     const shared = isObj(raw) ? str(raw.shared) : void 0;
-    return { ok: true, tasks, notes, ...shared && { shared } };
+    const findings = isObj(raw) ? str(raw.findings) : void 0;
+    return { ok: true, tasks, notes, ...shared && { shared }, ...findings && { findings } };
   }
   var LV = ["low", "medium", "high"];
   var top = (xs) => LV[Math.max(-1, ...xs.map((x) => x ? LV.indexOf(x) : -1))];
@@ -451,7 +453,7 @@ var JEV = (() => {
       if (groups.length === 1) {
         const delegate = w(groups[0]) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
         const why = delegate ? `one self-contained unit of weight ${w(groups[0])}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
-        return build(groups, delegate ? "delegate" : "single", last ? `${last}; one worker` : why);
+        return build(groups, delegate ? "delegate" : "single", last ? `${last}${delegate ? "; one worker" : ""}` : why);
       }
       if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
       const ev = evaluate(groups);
@@ -466,7 +468,23 @@ var JEV = (() => {
       groups = [...groups.filter((g) => g !== x && g !== y), [...x, ...y]];
       notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
     }
-    function build(gs, strategy, why) {
+    function handoffFor(ts) {
+      const tasks2 = ts.map((t) => ({ id: t.id, title: t.title, requirement: t.requirement, files: [.../* @__PURE__ */ new Set([...t.reads ?? [], ...writes(t)])], ...t.contract && { contract: t.contract } }));
+      const lines = ["Do this work yourself: the plan found it small or tightly coupled, so no worker was started."];
+      if (opts.shared) lines.push(`Shared constraints:
+${opts.shared}`);
+      tasks2.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks2.length}: ${t.id} (${t.title})`, `Requirement (verbatim):
+${t.requirement}`, ...t.contract ? [`Contract (exact, do not rename anything):
+${t.contract}`] : [], ...t.files.length ? [`Files: ${t.files.join(", ")}`] : []].join("\n")));
+      if (opts.findings) lines.push(`Findings from reading the repository:
+${opts.findings}`);
+      if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape is unclear.`);
+      return { text: lines.join("\n\n"), tasks: tasks2 };
+    }
+    function build(gs, given, why) {
+      const direct = gs.length === 1 && w(gs[0]) < DELEGATE_MIN_WEIGHT;
+      const strategy = direct ? "direct" : gs.length === 1 ? "delegate" : given;
+      if (direct) why = `${why}; total ${total} is small or coupled: the lead does it itself, no worker adds value`;
       const bd = bundleDeps(gs);
       const usedIds = new Set(allIds);
       let n = 0;
@@ -483,7 +501,7 @@ var JEV = (() => {
       const routing = [];
       const difficulty = gs.map((g) => top(g.map((id) => byId.get(id).difficulty)));
       const risk = gs.map((g) => top(g.map((id) => byId.get(id).risk)));
-      gs.forEach((g, i) => {
+      if (!direct) gs.forEach((g, i) => {
         const ts = topo(g).map((id) => byId.get(id));
         const files = [...new Set(ts.flatMap(writes))];
         const readOnly = !files.length;
@@ -522,7 +540,8 @@ ${contract}`);
         });
         routing.push({ id: ids[i], ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: r.reason });
       });
-      return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i], taskIds: topo(g).flatMap((id) => members.get(id) ?? [id]), weight: w(g), ...difficulty[i] && { difficulty: difficulty[i] }, ...risk[i] && { risk: risk[i] } })), pieces, routing, notes };
+      const handoff = direct ? handoffFor(topo(gs[0]).map((id) => byId.get(id))) : void 0;
+      return { strategy, candidateStrategy, reason: why, ...handoff && { handoff }, bundles: gs.map((g, i) => ({ id: ids[i], taskIds: topo(g).flatMap((id) => members.get(id) ?? [id]), weight: w(g), ...difficulty[i] && { difficulty: difficulty[i] }, ...risk[i] && { risk: risk[i] } })), pieces, routing, notes };
     }
   }
   function recoveryFor(input) {
@@ -547,7 +566,7 @@ const JEV_CATALOG = {}
 // Request mode: args = {request: string, model?, effort?, reviewer?} (no pieces). One explorer proposes candidate tasks,
 // JEV.planRequest (code) picks the strategy and routing, then the same scheduler below runs the resulting pieces.
 // requestFile mode: args = {requestFile: path} - the request lives in that file and the planner reads it. Exactly one of request, requestFile, pieces.
-// It returns {plan, results}; pieces mode returns the plain array.
+// It returns {plan, results}; pieces mode returns the plain array. A "direct" plan starts no worker: results is [] and plan.handoff holds the work for the lead.
 const a = args || {}
 let pieces = a.pieces
 const given = ['request', 'requestFile', 'pieces'].filter(k => a[k] != null)
@@ -566,6 +585,7 @@ if (request) {
 - Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
 - Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract.${requestFile ? `
 - Return root: the repository root as an absolute path (your working directory). Every path you return must be repository-relative to it.` : ''}
+- Also return findings: what you learned reading the repository that the person doing the work needs (where the code lives, conventions to follow, interfaces to reuse, pitfalls); short, facts only.
 - Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).
 - Rule: copy requirements and contracts verbatim, never paraphrase. contract holds the exact API or data contract (paths, field names, status codes) the task implements or consumes.
 - dependsOn holds only ids from your own list (exact ids, nothing else).
@@ -590,7 +610,7 @@ if (request) {
   }
   if (n && n.ok) { found = n; errors = null }
   // an invalid list never runs: the single builder gets the whole request instead
-  plan = found ? JEV.planRequest(found.tasks, { request, shared: found.shared, ...(requestFile && { requestFile }), locks, catalog: JEV_CATALOG }) : {
+  plan = found ? JEV.planRequest(found.tasks, { request, shared: found.shared, findings: found.findings, ...(requestFile && { requestFile }), locks, catalog: JEV_CATALOG }) : {
     strategy: 'single', candidateStrategy: 'single', reason: errors ? `candidates invalid after ${attempts} planner call${attempts > 1 ? 's' : ''}: ${errors.join('; ')}` : 'planner returned no usable candidates', bundles: [], routing: [], notes: [],
     pieces: [{ id: 'p1', title: 'Implement request', prompt: requestFile ? `Read ${requestFile} first: it holds the full request. Carry it out.` : request, agentType: 'jev-builder', readOnly: false, files: ['.'], dependsOn: [], ...locks }],
   }
@@ -601,6 +621,15 @@ if (request) {
   // a worker without a declared scope may touch the whole checkout, so it is serialized against other writers
   pieces = plan.pieces.map(p => p.readOnly || (Array.isArray(p.files) && p.files.length) ? p : { ...p, files: ['.'] })
   log(`jev-fanout: strategy ${plan.strategy} (${plan.reason})`)
+}
+const planOut = () => {
+  const { source, planner, strategy, candidateStrategy, reason, bundles, routing, notes, errors, handoff } = plan
+  return { source, planner, strategy, candidateStrategy, reason, bundles, routing, notes, ...(errors && { errors }), ...(handoff && { handoff }) }
+}
+// direct: the plan shows the work is small or coupled, so the lead does it; no worker starts and the plan carries the handoff
+if (plan && plan.strategy === 'direct') {
+  log('jev-fanout: the lead executes this directly, no worker started')
+  return { plan: planOut(), results: [] }
 }
 const MAX_RUN = 16, MAX_INJECT = 4000, MAX_DEP = 600, MAX_CONTRACT = 1200
 if (a.mode != null && a.mode !== 'parallel' && a.mode !== 'pipeline') throw new Error("jev-fanout: args.mode must be 'parallel' or 'pipeline'")
@@ -771,5 +800,4 @@ if (a.reviewer) {
   out.push({ id: 'review', title: 'review', status: j.status, ...(j.summary ? { result: j.summary } : {}), ...(j.reason ? { reason: j.reason } : {}) })
 }
 if (!request) return out
-const { strategy, candidateStrategy, reason, bundles, routing, notes, source, planner, errors } = plan
-return { plan: { source, planner, strategy, candidateStrategy, reason, bundles, routing, notes, ...(errors && { errors }) }, results: out }
+return { plan: planOut(), results: out }

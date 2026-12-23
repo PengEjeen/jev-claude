@@ -135,12 +135,14 @@ const tiny = (s: string) => SMALL.test(s) && !BROAD.test(s);
 export function simpleEvidence(text: string, r: StrategyResult): string | undefined {
   if (r.complex) return;
   if (r.strategy === "direct" && r.confidence === "high") {
-    if (r.reason === "question") return "question";
     if (r.reason.startsWith("same pattern")) return "batch edit";
     if (r.reason === "short and small") return "small target";
   }
-  // One item on named files cannot be split across workers, and the request names its scope.
-  if (loci(text).size > 0 && !BREADTH.test(text) && !SCOPE.test(text)) return "named target";
+  // One item on concrete files only (no directory, glob or open-ended problem word) is a limited change.
+  const words = text.replace(FILE, " "); // a path like "service.ts" must not trip the word lists
+  const places = loci(text, true);
+  const concrete = [...places].every(l => /\.[A-Za-z]\w{0,4}$/.test(l) && !/[*{}:]/.test(l)) && !/[\w.-]\/(?![\w.{}:*@-])|\*/.test(text);
+  if (places.size > 0 && concrete && ACTION.test(text) && !BREADTH.test(words) && !SCOPE.test(words) && !BROAD.test(words)) return "named target";
 }
 
 export function pickStrategy(prompt: string, opts: { readOnly?: boolean } = {}): StrategyResult {

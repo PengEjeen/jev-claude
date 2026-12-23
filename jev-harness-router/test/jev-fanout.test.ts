@@ -303,7 +303,7 @@ describe("jev-fanout request mode", () => {
     for (const a of [{ request: "x" }, { requestFile: "/t/r.md" }]) {
       const calls: Calls = [];
       await runReq(a, { calls });
-      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared"]) expect(calls[0]!.prompt, t).toContain(t);
+      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared", "return findings"]) expect(calls[0]!.prompt, t).toContain(t);
     }
   });
   it("a dependent receives the predecessor's contract", async () => {
@@ -365,6 +365,47 @@ describe("jev-fanout request mode", () => {
     expect(out.plan).toMatchObject({ source: "request", planner: { agentType: "jev-explorer", model: "haiku", ok: true, attempts: 1 } });
     const nul: typeof out = await runReq({ request: "x" }, { plan: null });
     expect(nul.plan).toMatchObject({ planner: { model: "sonnet", ok: false } });
+  });
+});
+
+// The real bundled core: direct versus delegate is decided by planRequest, not by a stub.
+const runReal = (args: unknown, plan: unknown, calls: Calls = []) =>
+  new AsyncFunction("args", "agent", "parallel", "log", src)(args, async (prompt: string, opts: Opts) => { calls.push({ prompt, opts }); return opts.label === "plan" ? plan : okR(opts.label); }, () => {}, () => {});
+describe("jev-fanout direct outcome (real core)", () => {
+  const small = (pad = "") => ({ findings: "cli.ts parses argv in main()", tasks: [{ id: "a", title: "Add flag", requirement: `Add the --dry flag${pad}`, writes: ["src/cli.ts"], contract: "flag --dry:boolean", size: "small" }] });
+  it("a small coupled request makes only the planner call and returns the handoff", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ request: "x" }, small(), calls);
+    expect(calls.map(c => c.opts.label)).toEqual(["plan"]);
+    expect(out.results).toEqual([]);
+    expect(out.plan.strategy).toBe("direct");
+    expect(out.plan.handoff.tasks[0]).toMatchObject({ id: "a", requirement: "Add the --dry flag", contract: "flag --dry:boolean" });
+    expect(out.plan.handoff.text).toContain("cli.ts parses argv in main()");
+    expect(out.plan.planner).toMatchObject({ ok: true, attempts: 1 });
+  });
+  it("padding the requirement does not change the outcome; requestFile adds the pointer", async () => {
+    const out = await runReal({ requestFile: "/t/r.md" }, small(" ".repeat(3000)));
+    expect(out.plan.strategy).toBe("direct");
+    expect(out.plan.handoff.text).toContain("The complete original request is in /t/r.md");
+  });
+  it("a lone heavy bundle still runs exactly one builder", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ request: "x" }, { tasks: [{ id: "a", title: "a", requirement: "big", writes: ["a/"], size: "large" }] }, calls);
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
+    expect(out.plan.strategy).toBe("delegate");
+    expect(out.plan.handoff).toBeUndefined();
+  });
+  it("independent heavy tasks still run in parallel, one builder each", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ request: "x" }, { tasks: ["a", "b"].map(id => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}/`], size: "large" })) }, calls);
+    expect(out.plan.strategy).toBe("parallel");
+    expect(calls.filter(c => c.opts.agentType === "jev-builder")).toHaveLength(2);
+  });
+  it("a planner failure still falls back to one builder", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ request: "x" }, null, calls);
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
+    expect(out.plan.strategy).toBe("single");
   });
 });
 

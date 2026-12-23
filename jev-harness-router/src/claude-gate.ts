@@ -21,7 +21,9 @@ export type GateResult = { action: "pass"; why: string } | { action: "workflow";
 
 const NO_DELEGATION = /\b(?:do not|don't|dont|never|without|no)\s+(?:use\s+|call\s+|spawn\s+)?(?:any\s+)?(?:sub-?agents?|delegat\w*|workers?|agents?)\b|위임\s*(?:하지|금지)|에이전트[^.\n]{0,12}(?:쓰지|사용하지|말고)/i;
 const ACTION_VERB = /\b(?:add|implement|create|fix|write|update|refactor|migrate|remove|rename|replace|convert|build|debug|optimi[sz]e|improve|speed up|extend|integrate)\b|구현|추가|수정|만들|작성|리팩|변경|고쳐|고치|바꿔|개선|최적화|디버그|연동/i;
-const QUESTION = /\?\s*$/;
+const QUESTION = /\?\s*$|^\s*(?:what|how|why|where|which|who|when|is|are|does|do|should|왜|무엇|뭐|어떻게|어디|언제)\b/i;
+// A request worded as a question ("can you add ...?", "추가해줄래?"); asking to be told something is not one.
+const REQUEST_FORM = /\b(?:can|could|would|will)\s+(?:you|we)\b(?!\s+(?:please\s+)?(?:explain|tell|describe|clarify|show)\b)|\bplease\b|\blet'?s\b|\bgo ahead\b|해\s*줄래|해\s*줄\s*수|해\s*주세요|해\s*줘|할\s*수\s*있/i;
 
 /** True when the mod already routed this prompt (leading marker only). */
 export const isRouted = (text: string): boolean => text.trimStart().startsWith(MARKER);
@@ -35,6 +37,11 @@ export function needsPlanFor(o: { prompt: string; readOnly: boolean; banned: boo
   if (o.readOnly || o.banned || forbidsDelegation(o.prompt)) return false;
   return o.complex ? true : isShortContinuation(o.prompt, o.decision) ? null : false;
 }
+
+/** A request form together with an action verb: the prompt asks for work even when it ends with "?". */
+export const hasExecutionIntent = (text: string): boolean => REQUEST_FORM.test(text) && ACTION_VERB.test(text);
+/** Question-shaped and not a request: asks to be told something or to discuss, so no work starts. */
+export const isInformationQuestion = (text: string): boolean => QUESTION.test(text.trim()) && !hasExecutionIntent(text);
 
 /** Route when the strategy says complex, or when the request has a task and nothing shows it is simple: unknown scope is never Direct. */
 export function needsScopeAnalysis(prompt: string, decision: StrategyResult): { route: boolean; why: string } {
@@ -67,11 +74,11 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   if (input.hasAttachments) return pass("attachments");
   if (!prompt.trim() || isHarnessPrompt(prompt)) return pass("harness-or-empty");
   // The regex read-only/ban guess, not the classifier: the gate must cost nothing and finish in seconds.
-  const readOnly = claudeIntent(prompt, input.cwd).readOnly || hardBan(prompt);
+  const readOnly = hardBan(prompt) || (claudeIntent(prompt, input.cwd).readOnly && !hasExecutionIntent(prompt));
   if (readOnly) return pass("read-only");
   if (forbidsDelegation(prompt)) return pass("no-delegation");
   const decision = pickStrategy(prompt.trim(), { readOnly });
-  if (QUESTION.test(prompt.trim())) return pass("question", decision.complex);
+  if (isInformationQuestion(prompt)) return pass("question", decision.complex);
   const scope = needsScopeAnalysis(prompt, decision);
   if (!scope.route) return pass(scope.why);
 
@@ -84,7 +91,7 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   const abs = join(input.cwd, requestFile);
   writeFileSync(abs, prompt, { mode: 0o600 });
   chmodSync(abs, 0o600);
-  const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"${requestFile}"}. When it finishes, report the plan strategy and reason and each result row status. Nothing else.`;
+  const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"${requestFile}"}. When it finishes, if plan.strategy is "direct" the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise report the plan strategy and reason and each result row status. Nothing else.`;
   return { action: "workflow", requestFile, text, why: scope.why, complex: true };
 }
 

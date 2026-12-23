@@ -5,10 +5,12 @@ export type Size = "small" | "medium" | "large";
 export type Level = "low" | "medium" | "high";
 export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string };
 export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[] };
-export type Strategy = "single" | "delegate" | "parallel" | "dag";
+export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
-export type PlanOptions = { request: string; shared?: string; requestFile?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
-export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string }[]; notes: string[] };
+export type PlanOptions = { request: string; shared?: string; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
+/** What the lead needs to do a "direct" plan itself: no worker ran. */
+export type Handoff = { text: string; tasks: { id: string; title: string; requirement: string; files: string[]; contract?: string }[] };
+export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string }[]; notes: string[]; handoff?: Handoff };
 
 // Heuristic starting points, none is a hard rule.
 const WEIGHT: Record<Size, number> = { small: 1, medium: 3, large: 8 }; // work units per declared size
@@ -44,6 +46,7 @@ export const CANDIDATE_SCHEMA = {
         required: ["id", "title", "requirement"],
       },
     },
+    findings: { type: "string", description: "what you learned reading the repository that the person doing the work needs: where the code lives, conventions to follow, interfaces to reuse, pitfalls; short, facts only" },
     shared: { type: "string" }, // cross-cutting constraints copied verbatim from the request
     root: { type: "string" }, // repository root as an absolute path, so absolute task paths can be made relative
   },
@@ -67,7 +70,7 @@ function normPath(p: string): string | null {
 const overlaps = (a: string, b: string) => a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const anyOverlap = (xs: string[], ys: string[]) => xs.some(x => ys.some(y => overlaps(x, y)));
 
-export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string } | { ok: false; error: string[] } {
+export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string; findings?: string } | { ok: false; error: string[] } {
   const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
   if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
   const notes: string[] = [];
@@ -167,7 +170,8 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
   if (errors.length) return { ok: false, error: errors };
   for (const t of tasks) for (const k of ["reads", "writes", "shared"] as const) if (t[k] && !t[k]!.length) delete t[k];
   const shared = isObj(raw) ? str(raw.shared) : undefined;
-  return { ok: true, tasks, notes, ...(shared && { shared }) };
+  const findings = isObj(raw) ? str(raw.findings) : undefined;
+  return { ok: true, tasks, notes, ...(shared && { shared }), ...(findings && { findings }) };
 }
 
 const LV = ["low", "medium", "high"] as const;
@@ -349,7 +353,7 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
     if (groups.length === 1) {
       const delegate = w(groups[0]!) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
       const why = delegate ? `one self-contained unit of weight ${w(groups[0]!)}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
-      return build(groups, delegate ? "delegate" : "single", last ? `${last}; one worker` : why);
+      return build(groups, delegate ? "delegate" : "single", last ? `${last}${delegate ? "; one worker" : ""}` : why);
     }
     if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
     const ev = evaluate(groups);
@@ -366,7 +370,21 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
     notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
   }
 
-  function build(gs: string[][], strategy: Strategy, why: string): PlanResult {
+  function handoffFor(ts: Candidate[]): Handoff {
+    const tasks = ts.map(t => ({ id: t.id, title: t.title, requirement: t.requirement, files: [...new Set([...(t.reads ?? []), ...writes(t)])], ...(t.contract && { contract: t.contract }) }));
+    const lines = ["Do this work yourself: the plan found it small or tightly coupled, so no worker was started."];
+    if (opts.shared) lines.push(`Shared constraints:\n${opts.shared}`);
+    tasks.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks.length}: ${t.id} (${t.title})`, `Requirement (verbatim):\n${t.requirement}`, ...(t.contract ? [`Contract (exact, do not rename anything):\n${t.contract}`] : []), ...(t.files.length ? [`Files: ${t.files.join(", ")}`] : [])].join("\n")));
+    if (opts.findings) lines.push(`Findings from reading the repository:\n${opts.findings}`);
+    if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape is unclear.`);
+    return { text: lines.join("\n\n"), tasks };
+  }
+
+  function build(gs: string[][], given: Strategy, why: string): PlanResult {
+    // one bundle: worth a worker only when heavy; otherwise the lead does it itself
+    const direct = gs.length === 1 && w(gs[0]!) < DELEGATE_MIN_WEIGHT;
+    const strategy: Strategy = direct ? "direct" : gs.length === 1 ? "delegate" : given;
+    if (direct) why = `${why}; total ${total} is small or coupled: the lead does it itself, no worker adds value`;
     const bd = bundleDeps(gs);
     const usedIds = new Set(allIds);
     let n = 0;
@@ -376,7 +394,7 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
     const routing: PlanResult["routing"] = [];
     const difficulty = gs.map(g => top(g.map(id => byId.get(id)!.difficulty)));
     const risk = gs.map(g => top(g.map(id => byId.get(id)!.risk)));
-    gs.forEach((g, i) => {
+    if (!direct) gs.forEach((g, i) => {
       const ts = topo(g).map(id => byId.get(id)!);
       const files = [...new Set(ts.flatMap(writes))];
       const readOnly = !files.length;
@@ -408,7 +426,8 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       });
       routing.push({ id: ids[i]!, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: r.reason });
     });
-    return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i]!, taskIds: topo(g).flatMap(id => members.get(id) ?? [id]), weight: w(g), ...(difficulty[i] && { difficulty: difficulty[i] }), ...(risk[i] && { risk: risk[i] }) })), pieces, routing, notes };
+    const handoff = direct ? handoffFor(topo(gs[0]!).map(id => byId.get(id)!)) : undefined;
+    return { strategy, candidateStrategy, reason: why, ...(handoff && { handoff }), bundles: gs.map((g, i) => ({ id: ids[i]!, taskIds: topo(g).flatMap(id => members.get(id) ?? [id]), weight: w(g), ...(difficulty[i] && { difficulty: difficulty[i] }), ...(risk[i] && { risk: risk[i] }) })), pieces, routing, notes };
   }
 }
 

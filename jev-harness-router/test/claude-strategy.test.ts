@@ -329,13 +329,13 @@ describe("complexity comes from scope, not length", () => {
 describe("simpleEvidence", () => {
   const ev = (t: string) => simpleEvidence(t, pickStrategy(t));
   it("names the positive evidence", () => {
-    expect(ev("what does applyDiscount do?")).toBe("question");
+    expect(ev("what does applyDiscount do?")).toBeUndefined(); // information questions are the gate's call
     expect(ev("Replace foo with bar in all files under src/")).toBe("batch edit");
     expect(ev("Fix the typo in README.md")).toBe("small target");
     expect(ev("Add applyDiscount(amount, pct) to src/billing/service.ts")).toBe("named target");
   });
   it("is silent when the scope is unknown or broad", () => {
-    for (const t of ["Add a login button to the header", "Fix the flaky checkout tests", "Refactor the auth module", "Refactor src/auth/login.ts across all modules"]) expect(ev(t)).toBeUndefined();
+    for (const t of ["Add a login button to the header", "Fix the flaky checkout tests", "Refactor the auth module", "Refactor src/auth/login.ts across all modules", "Fix the failing test in src/foo.test.ts", "Refactor src/auth/session.ts", "Improve src/db.ts", "Add retries under src/net/", "Add retries to src/net/ and src/a.ts", "Add retries to src/**/*.ts"]) expect(ev(t)).toBeUndefined();
   });
   it("ignores whitespace padding", () => {
     expect(ev(`Add applyDiscount to src/billing/service.ts${" ".repeat(3000)}`)).toBe("named target");

@@ -39,8 +39,8 @@ describe("gate: pass reasons", () => {
     expect(existsSync(join(input.cwd, ".jev"))).toBe(false);
   });
 
-  it("a long question passes", () => {
-    expect(gate({ prompt: `${plain} Which of these should I do first?`, cwd: dir() }).action).toBe("pass");
+  it("a trailing question mark does not hide the earlier request", () => {
+    expect(gate({ prompt: `${plain} Which of these should I do first?`, cwd: dir() }).action).toBe("workflow");
   });
 });
 
@@ -131,6 +131,8 @@ describe("gate: simple passes, unknown scope routes", () => {
     "Fix the typo in README.md",
     "Replace foo with bar in all files under src/",
     "what does applyDiscount do?",
+    "How do I add a login button?",
+    "Should we add a login button to the header?",
     "ok proceed",
     "계속해",
   ];
@@ -139,6 +141,12 @@ describe("gate: simple passes, unknown scope routes", () => {
     "Optimize the report export",
     "결제 화면 성능 개선해줘",
     "Add a login button to the header",
+    "Can you add a login button to the header?",
+    "Could you refactor src/auth/session.ts?",
+    "이 함수에 캐시 추가해줄래?",
+    "Fix the failing test in src/foo.test.ts",
+    "Improve src/db.ts",
+    "Add retries under src/net/",
     "로그인 버그 고쳐줘",
     "Fix the flaky checkout tests",
     "Refactor the auth module",
@@ -153,6 +161,18 @@ describe("gate: simple passes, unknown scope routes", () => {
     const r = gate({ prompt: p, cwd: dir() });
     expect(r.action).toBe("workflow");
     expect(r.why).toMatch(/^(scope unknown|complex)/);
+  });
+  it("the routed text tells the lead what to do with each workflow outcome", () => {
+    const r = gate({ prompt: "Can you add a login button to the header?", cwd: dir() });
+    expect(r.action).toBe("workflow");
+    if (r.action !== "workflow") return;
+    expect(r.text.startsWith(MARKER)).toBe(true);
+    expect(r.text.match(/Call the Workflow tool/g)).toHaveLength(1);
+    expect(r.text).toContain(`"requestFile":"${r.requestFile}"`);
+    expect(r.text).toContain('plan.strategy is "direct"');
+    expect(r.text).toContain("plan.handoff");
+    expect(r.text).toContain("call no jev-builder");
+    expect(r.text).toContain("each result row status");
   });
   it("routes the labeled two-ticket prompt", () => {
     const prompt = "Please do two tickets.\n\nTicket A (billing): add applyDiscount to `src/billing/service.ts`.\n\nTicket B (reports): add summarize to `src/reports/summary.ts`.\n";
