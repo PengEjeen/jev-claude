@@ -1,0 +1,4 @@
+{
+  "description": "JEV gate: complex prompts become one jev-fanout request-mode Workflow call",
+  "modules": ["./register.js"]
+}

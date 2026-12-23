@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# request files written by the jev-gate mod (original prompt text)
+.jev/

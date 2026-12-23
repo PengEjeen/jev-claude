@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
+import { pickStrategy, simpleEvidence, strategyLine } from "../src/claude-strategy.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), "jev-strategy-"));
@@ -26,7 +26,7 @@ const cases: [string, string, "high" | "low", boolean?][] = [
   ["Do these:\n1. add a login form in login.tsx\n2. add a logout button in logout.tsx\n3. add a profile page in profile.tsx", "parallel", "high"],
   ["- docs/api.md 문서 작성\n- test/api.test.ts 테스트 추가", "parallel", "high"],
   // items without their own files, or building on each other: not parallel
-  ["Do these:\n1. add a login form\n2. add a logout button\n3. add a profile page", "undecided", "low"],
+  ["Do these:\n1. add a login form\n2. add a logout button\n3. add a profile page", "parallel", "low"],
   ["1. Create the DB schema\n2. Build the API on top of the schema\n3. Write the UI that calls the API", "pipeline", "high"],
   ["1. Design the DB schema\n2. Implement the repository layer using that schema\n3. Expose it via REST", "pipeline", "high"],
   ["1. 스키마 마이그레이션 작성\n2. 그 스키마를 쓰는 API 수정", "pipeline", "high"],
@@ -52,8 +52,8 @@ const cases: [string, string, "high" | "low", boolean?][] = [
   ["전체 인증 흐름을 분석해줘", "delegate", "high"],
   // unclear, overlapping or pasted: no decision
   ["Implement a retry in the HTTP client", "undecided", "low"],
-  ["Add the cache layer, update the README, and write the changelog entry", "undecided", "low"],
-  ["- change parser.ts to accept dates\n- add tests for parser.ts dates", "undecided", "low"],
+  ["Add the cache layer, update the README, and write the changelog entry", "parallel", "low"],
+  ["- change parser.ts to accept dates\n- add tests for parser.ts dates", "direct", "high"],
   ["Refactor the billing module so that invoices and refunds share one pricing path while keeping the public API stable for all callers in the repository", "undecided", "low"],
   [spec, "undecided", "low"],
   [`${spec}\n${spec}\n${spec}\nplease do the above`, "undecided", "low"],
@@ -95,7 +95,7 @@ describe("pickStrategy confidence", () => {
     expect(pickStrategy("Update the README and then commit")).toMatchObject({ strategy: "pipeline", pieces: ["Update the README", "commit"] });
   });
   it("an undecided result never emits a strategy line", () => {
-    expect(strategyLine(pickStrategy("Add the cache layer, update the README, and write the changelog entry"))).toBeUndefined();
+    expect(strategyLine(pickStrategy("Implement a retry in the HTTP client"))).toBeUndefined();
     expect(strategyLine(pickStrategy(spec))).toBeUndefined();
   });
 });
@@ -103,7 +103,7 @@ describe("pickStrategy confidence", () => {
 describe("no direct guard", () => {
   it("the strategy module exports no guard, claim or saved verdict", async () => {
     const mod = await import("../src/claude-strategy.ts");
-    expect(Object.keys(mod).sort()).toEqual(["pickStrategy", "strategyLine"]);
+    expect(Object.keys(mod).sort()).toEqual(["pickStrategy", "simpleEvidence", "strategyLine"]);
   });
 });
 
@@ -199,11 +199,13 @@ describe("structured specs", () => {
     expect(pickStrategy(intro + ticket("A", "edms", shared) + ticket("B", "schedule", shared) + tail)).toMatchObject({ strategy: "direct", confidence: "high" });
   });
 
-  it("small areas are direct", () => {
-    const small = (id: string, path: string) => `## Ticket ${id}\nAdd \`backend/${path}/api.py\` with one endpoint that returns the saved object, and a test for it. Add the page \`frontend/src/${path}/Page.tsx\` that lists the objects and shows an error message when the request fails, nothing else is needed here at all. The list is ordered by id and the page reloads it after each change.\n`;
+  it("short areas are areas too: the length of a section never makes it a note", () => {
+    const small = (id: string, path: string) => `## Ticket ${id}\nAdd \`backend/${path}/api.py\` with one endpoint.\n`;
     const text = intro + small("A", "edms") + small("B", "schedule");
-    expect(pickStrategy(text)).toMatchObject({ strategy: "direct", confidence: "high", reason: "small areas" });
-    expect(strategyLine(pickStrategy(text))).toBe("Strategy: direct, do not call agents.");
+    expect(text.length - intro.length).toBeLessThan(300 * 2);
+    expect(pickStrategy(text)).toMatchObject({ strategy: "parallel", confidence: "low" });
+    expect(pickStrategy(text).reason).not.toBe("small areas");
+    expect(pickStrategy(text).complex).toBe(true);
   });
 
   it("reference material and prose-only sections decide nothing", () => {
@@ -250,13 +252,14 @@ describe("plan tasks and complex", () => {
     expect(a?.difficulty).toMatch(/medium|high/);
   });
   it("complex matrix", () => {
-    const nl = "Please make the checkout flow better for returning customers. ".repeat(14);
+    const nl = "Please make the checkout flow better for returning customers. ".repeat(40);
     expect(pickStrategy("Rename foo to bar in utils.ts").complex).toBe(false);
     expect(pickStrategy("How does the retry in the HTTP client work and why add it?").complex).toBe(false);
     expect(pickStrategy(three, { readOnly: true }).complex).toBe(false);
     expect(pickStrategy(three).complex).toBe(true);
     const n = pickStrategy(`Implement ${nl}`);
-    expect(n.complex).toBe(true);
+    expect(nl.length).toBeGreaterThan(2000);
+    expect(n.complex).toBe(false);
     expect(n.tasks).toBeUndefined();
     expect(pickStrategy("Convert 30 files from CommonJS to ESM").complex).toBe(false);
     expect(pickStrategy("Implement a retry in the HTTP client").complex).toBe(false);
@@ -267,5 +270,75 @@ describe("plan tasks and complex", () => {
     expect(r.complex).toBe(true);
     expect(r.tasks).toHaveLength(4);
     for (const t of r.tasks ?? []) { expect(t.requirement.length).toBeGreaterThan(500); expect(t.expectedFiles.length).toBeGreaterThan(0); }
+  });
+});
+
+describe("complexity comes from scope, not length", () => {
+  const ticketA = "Ticket A (billing): add applyDiscount to `src/billing/service.ts` so that a coupon lowers the invoice total, and update `src/billing/service.test.ts` for it.";
+  const ticketB = "Ticket B (reports): add a summarize function to `src/reports/summary.ts` that totals paid invoices per month, and write `src/reports/summary.test.ts`.";
+  const two = `Please do these two tickets.\n\n${ticketA}\n\n${ticketB}\n`;
+  it("a short two-ticket prompt with disjoint modules is complex", () => {
+    expect(two.length).toBeLessThan(700);
+    const r = pickStrategy(two);
+    expect(r).toMatchObject({ strategy: "parallel", confidence: "high", complex: true });
+    expect(r.pieces).toHaveLength(2);
+  });
+  it.each([
+    "Add applyDiscount to src/billing/service.ts and add summarize to src/reports/summary.ts",
+    "src/billing/service.ts에 할인 함수를 추가하고 src/reports/summary.ts에 요약 함수를 추가해줘",
+  ])("a short two-item request routes: %s", prompt => {
+    expect(pickStrategy(prompt)).toMatchObject({ strategy: "parallel", confidence: "high", complex: true });
+  });
+  it("two items on the same file are direct but still complex", () => {
+    expect(pickStrategy("Add applyDiscount to src/billing/service.ts and add refund handling to src/billing/service.ts"))
+      .toMatchObject({ strategy: "direct", confidence: "high", reason: "areas share the same files", complex: true });
+  });
+  it.each([
+    "먼저 A 모듈에 스키마를 추가하고 그다음 그 스키마를 쓰는 API를 만들어줘",
+    "First add the schema to module A, then create the API that uses that schema",
+  ])("dependency wording is a pipeline: %s", prompt => {
+    expect(pickStrategy(prompt)).toMatchObject({ strategy: "pipeline", complex: true });
+  });
+  it("one long feature request, a one-liner, a question, a read-only ask and two tiny edits are not complex", () => {
+    const prose = "Make the checkout page feel faster for returning customers by caching what we already know about them and keeping the experience smooth. ".repeat(16);
+    expect(prose.length).toBeGreaterThan(2000);
+    expect(pickStrategy(`Implement this feature: ${prose}`).complex).toBe(false);
+    expect(pickStrategy("Add a retry to src/http.ts").complex).toBe(false);
+    expect(pickStrategy("How does src/billing/service.ts compute totals?").complex).toBe(false);
+    expect(pickStrategy(two, { readOnly: true }).complex).toBe(false);
+    expect(pickStrategy("fix typo in a.ts and bump the version").complex).toBe(false);
+    expect(pickStrategy("fix typo in a.ts and rename the variable foo in b.ts").complex).toBe(false);
+  });
+  it("labeled blocks and enumerators are work items", () => {
+    expect(pickStrategy("Task 1: add a login form in login.tsx\nTask 2: add a logout button in logout.tsx")).toMatchObject({ strategy: "parallel", confidence: "high", complex: true });
+    expect(pickStrategy("A) implement export in lib/export.py\nB) implement sync in lib/sync.py")).toMatchObject({ strategy: "parallel", complex: true });
+  });
+  it("heading areas of any length that name code and actions are areas", () => {
+    const area = (id: string, path: string) => `## Ticket ${id}\nImplement \`${path}/api.py\`.\n`;
+    expect(pickStrategy(area("A", "backend/a") + area("B", "backend/b")).tasks).toHaveLength(2);
+  });
+  it("task difficulty ignores whitespace padding", () => {
+    const base = intro + ticket("A", "edms") + ticket("B", "schedule") + tail;
+    const bodyPadded = base.replace(/(## Ticket A.*\n)/, `$1${" ".repeat(2000)}`);
+    const d = (t: string) => pickStrategy(t).tasks?.map(x => x.difficulty);
+    expect(d(base)).toHaveLength(2);
+    expect(d(bodyPadded)).toEqual(d(base));
+  });
+});
+
+describe("simpleEvidence", () => {
+  const ev = (t: string) => simpleEvidence(t, pickStrategy(t));
+  it("names the positive evidence", () => {
+    expect(ev("what does applyDiscount do?")).toBe("question");
+    expect(ev("Replace foo with bar in all files under src/")).toBe("batch edit");
+    expect(ev("Fix the typo in README.md")).toBe("small target");
+    expect(ev("Add applyDiscount(amount, pct) to src/billing/service.ts")).toBe("named target");
+  });
+  it("is silent when the scope is unknown or broad", () => {
+    for (const t of ["Add a login button to the header", "Fix the flaky checkout tests", "Refactor the auth module", "Refactor src/auth/login.ts across all modules"]) expect(ev(t)).toBeUndefined();
+  });
+  it("ignores whitespace padding", () => {
+    expect(ev(`Add applyDiscount to src/billing/service.ts${" ".repeat(3000)}`)).toBe("named target");
+    expect(ev(`Add a login button${" ".repeat(3000)}`)).toBeUndefined();
   });
 });

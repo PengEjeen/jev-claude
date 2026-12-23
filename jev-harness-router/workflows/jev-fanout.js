@@ -115,8 +115,7 @@ var JEV = (() => {
   var DELEGATE_MIN_WEIGHT = 8;
   var SINGLE_TOTAL_MAX = 4;
   var COORDINATION_COST = 2;
-  var LARGE_TEXT = 700;
-  var SMALL_TEXT = 200;
+  var INTEGRATION_COST = 1;
   var LARGE_WRITES = 6;
   var SMALL_WRITES = 2;
   var MIN_RANK_SCORE = 2;
@@ -144,11 +143,17 @@ var JEV = (() => {
             difficulty: LEVEL,
             risk: LEVEL,
             deliverable: { type: "string" },
-            done: { type: "string" }
+            done: { type: "string" },
+            feature: { type: "string" },
+            contract: { type: "string" }
           },
           required: ["id", "title", "requirement"]
         }
-      }
+      },
+      shared: { type: "string" },
+      // cross-cutting constraints copied verbatim from the request
+      root: { type: "string" }
+      // repository root as an absolute path, so absolute task paths can be made relative
     },
     required: ["tasks"]
   };
@@ -167,8 +172,17 @@ var JEV = (() => {
   var anyOverlap = (xs, ys) => xs.some((x) => ys.some((y) => overlaps(x, y)));
   function normalizeCandidates(raw) {
     const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
-    if (!list) return { ok: false, error: "expected {tasks:[...]} or an array of candidates" };
+    if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
     const notes = [];
+    const errors = [];
+    const root = isObj(raw) && typeof raw.root === "string" ? raw.root.trim().replace(/\\/g, "/").replace(/\/+$/, "") : "";
+    let converted = 0;
+    const rel = (p) => {
+      const s = p.trim().replace(/\\/g, "/");
+      if (!root.startsWith("/") || s !== root && !s.startsWith(root + "/")) return p;
+      converted++;
+      return s.slice(root.length + 1) || ".";
+    };
     const tasks = [];
     const used = /* @__PURE__ */ new Set();
     const idMap = /* @__PURE__ */ new Map();
@@ -177,6 +191,7 @@ var JEV = (() => {
       const requirement = isObj(item) ? str(item.requirement) : void 0;
       if (!isObj(item) || !requirement) return void notes.push(`dropped candidate ${i + 1}: no requirement text`);
       const given = str(item.id);
+      if (given && used.has(given)) errors.push(`duplicate task id ${JSON.stringify(given)}`);
       let id = given && new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_ID}}$`).test(given) && !used.has(given) ? given : "";
       if (!id) {
         id = `t${i + 1}`;
@@ -190,7 +205,7 @@ var JEV = (() => {
         if (!Array.isArray(v)) return void 0;
         const out = [];
         for (const p of v) {
-          const n = typeof p === "string" ? normPath(p) : null;
+          const n = typeof p === "string" ? normPath(rel(p)) : null;
           if (n === null) notes.push(`${id}: unsafe ${key} path ${JSON.stringify(p)} rejected`);
           else if (!out.includes(n)) out.push(n);
         }
@@ -208,41 +223,73 @@ var JEV = (() => {
         difficulty: oneOf(item.difficulty, ["low", "medium", "high"]),
         risk: oneOf(item.risk, ["low", "medium", "high"]),
         deliverable: str(item.deliverable),
-        done: str(item.done)
+        done: str(item.done),
+        feature: str(item.feature),
+        contract: str(item.contract)
       }));
     });
-    if (!tasks.length) return { ok: false, error: "no usable candidate tasks" };
+    if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
+    if (converted) notes.push(`${converted} absolute path${converted > 1 ? "s" : ""} under ${root} made repo-relative`);
+    const lower = /* @__PURE__ */ new Map();
+    for (const [g, f] of idMap) if (!lower.has(g.toLowerCase())) lower.set(g.toLowerCase(), f);
+    const finals = new Set(tasks.map((t) => t.id));
+    const titles = /* @__PURE__ */ new Map();
+    for (const t of tasks) titles.set(t.title, [...titles.get(t.title) ?? [], t.id]);
+    const resolve = (d) => {
+      const e = idMap.get(d);
+      if (e) return { id: e, how: "" };
+      const text = d.trim();
+      const ci = lower.get(text.toLowerCase());
+      if (ci) return { id: ci, how: "case-insensitive id" };
+      const lead = text.match(/^[A-Za-z0-9_.-]+/)?.[0]?.replace(/[.-]+$/, "");
+      const lh = lead && (idMap.get(lead) ?? lower.get(lead.toLowerCase()));
+      if (lh) return { id: lh, how: "leading id" };
+      const hit = new Set((text.match(/[A-Za-z0-9_.-]+/g) ?? []).map((w) => idMap.get(w.replace(/[.-]+$/, "")) ?? idMap.get(w)).filter((x) => !!x));
+      if (hit.size === 1) return { id: [...hit][0], how: "the only id named in the text" };
+      const tt = titles.get(text);
+      if (tt?.length === 1) return { id: tt[0], how: "exact title" };
+      return null;
+    };
     tasks.forEach((t, i) => {
       const deps = [];
       for (const d of rawDeps[i] ?? []) {
-        const to = idMap.get(d);
-        if (!to || to === t.id) notes.push(`${t.id}: dependsOn ${JSON.stringify(d)} dropped (${to ? "self" : "unknown id"})`);
-        else if (!deps.includes(to)) deps.push(to);
+        const r = resolve(d);
+        if (!r || !finals.has(r.id)) {
+          errors.push(`${t.id}: dependsOn ${JSON.stringify(d)} matches no task id (use ids from your own list)`);
+          continue;
+        }
+        if (r.how) notes.push(`${t.id}: dependsOn ${JSON.stringify(d)} repaired to ${r.id} (${r.how})`);
+        if (r.id === t.id) errors.push(`${t.id}: dependsOn ${JSON.stringify(d)} is a dependency on itself`);
+        else if (!deps.includes(r.id)) deps.push(r.id);
       }
       t.dependsOn = deps;
     });
     const state = /* @__PURE__ */ new Map();
     const byId = new Map(tasks.map((t) => [t.id, t]));
+    const trail = [];
     const visit = (id) => {
       state.set(id, 1);
-      const t = byId.get(id);
-      for (const d of t.dependsOn) {
-        if (state.get(d) === 1) {
-          t.dependsOn = t.dependsOn.filter((x) => x !== d);
-          notes.push(`${id}: dependsOn ${d} dropped to break a cycle`);
-        } else if (!state.has(d)) visit(d);
+      trail.push(id);
+      for (const d of byId.get(id).dependsOn) {
+        if (state.get(d) === 1) errors.push(`dependency cycle: ${[...trail.slice(trail.indexOf(d)), d].join(" -> ")}`);
+        else if (!state.has(d)) visit(d);
       }
+      trail.pop();
       state.set(id, 2);
     };
     tasks.forEach((t) => state.has(t.id) || visit(t.id));
+    if (errors.length) return { ok: false, error: errors };
     for (const t of tasks) for (const k of ["reads", "writes", "shared"]) if (t[k] && !t[k].length) delete t[k];
-    return { ok: true, tasks, notes };
+    const shared = isObj(raw) ? str(raw.shared) : void 0;
+    return { ok: true, tasks, notes, ...shared && { shared } };
   }
+  var LV = ["low", "medium", "high"];
+  var top = (xs) => LV[Math.max(-1, ...xs.map((x) => x ? LV.indexOf(x) : -1))];
   function weightOf(t) {
     if (t.size) return WEIGHT[t.size];
     const w = t.writes?.length ?? 0;
-    if (t.requirement.length > LARGE_TEXT || w >= LARGE_WRITES) return WEIGHT.large;
-    if (t.requirement.length < SMALL_TEXT && w <= SMALL_WRITES) return WEIGHT.small;
+    if (w >= LARGE_WRITES || t.difficulty === "high" && t.risk === "high") return WEIGHT.large;
+    if (w <= SMALL_WRITES && !t.dependsOn?.length && t.difficulty !== "high" && t.risk !== "high") return WEIGHT.small;
     return WEIGHT.medium;
   }
   var words = (s) => new Set((s.toLowerCase().match(/[a-z0-9가-힣]{3,}/g) ?? []).filter((w) => !STOP.has(w)));
@@ -250,11 +297,65 @@ var JEV = (() => {
     const q = words(query);
     return Object.entries(cat ?? {}).map(([id, text]) => ({ id, score: [...words(`${id} ${text}`)].filter((w) => q.has(w)).length })).filter((r) => r.score >= MIN_RANK_SCORE).sort((a, b) => b.score - a.score).map((r) => r.id);
   }
-  function planRequest(tasks, opts) {
+  function mergeFeatures(input) {
+    const weights = /* @__PURE__ */ new Map();
+    const members = /* @__PURE__ */ new Map();
+    const byFeature = /* @__PURE__ */ new Map();
+    for (const t of input) if (t.feature) byFeature.set(t.feature, [...byFeature.get(t.feature) ?? [], t]);
+    const taken = new Set(input.map((t) => t.id));
+    const remap = /* @__PURE__ */ new Map();
+    const merged = /* @__PURE__ */ new Map();
+    for (const [f, ms] of byFeature) {
+      if (ms.length < 2) continue;
+      let id = f;
+      for (let n = 2; taken.has(id); n++) id = `${f}_${n}`;
+      taken.add(id);
+      const left = [...ms], ordered = [];
+      while (left.length) {
+        const i = left.findIndex((t) => !(t.dependsOn ?? []).some((d) => left.some((u) => u.id === d)));
+        ordered.push(...left.splice(i < 0 ? 0 : i, 1));
+      }
+      const uniq = (xs) => [...new Set(xs.filter((x) => !!x))];
+      const union = (k) => uniq(ordered.flatMap((t) => t[k] ?? []));
+      const ids = new Set(ms.map((t) => t.id));
+      const b = clean({
+        id,
+        title: ordered.map((t) => t.title).join(" + "),
+        feature: f,
+        requirement: ordered.map((t) => t.requirement).join("\n\n"),
+        contract: uniq(ordered.map((t) => t.contract)).join("\n\n") || void 0,
+        reads: union("reads"),
+        writes: union("writes"),
+        shared: union("shared"),
+        dependsOn: uniq(ordered.flatMap((t) => t.dependsOn ?? [])).filter((d) => !ids.has(d)),
+        done: uniq(ordered.map((t) => t.done ?? t.deliverable)).join("; ") || void 0,
+        difficulty: top(ordered.map((t) => t.difficulty)),
+        risk: top(ordered.map((t) => t.risk))
+      });
+      for (const k of ["reads", "writes", "shared"]) if (!b[k].length) delete b[k];
+      weights.set(id, ordered.reduce((n, t) => n + weightOf(t), 0));
+      members.set(id, ordered.map((t) => t.id));
+      for (const m of ms) remap.set(m.id, id);
+      merged.set(f, b);
+    }
+    const tasks = [];
+    for (const t of input) {
+      const m = t.feature && merged.get(t.feature);
+      if (m && remap.has(t.id)) {
+        if (!tasks.includes(m)) tasks.push(m);
+        continue;
+      }
+      tasks.push(t);
+    }
+    for (const t of tasks) t.dependsOn = [...new Set((t.dependsOn ?? []).map((d) => remap.get(d) ?? d))].filter((d) => d !== t.id);
+    return { tasks, weights, members };
+  }
+  function planRequest(input, opts) {
+    const { tasks, weights, members } = mergeFeatures(input.map((t) => ({ ...t })));
     const notes = [];
     const byId = new Map(tasks.map((t) => [t.id, t]));
     const order = new Map(tasks.map((t, i) => [t.id, i]));
-    const weight = new Map(tasks.map((t) => [t.id, weightOf(t)]));
+    const weight = new Map(tasks.map((t) => [t.id, weights.get(t.id) ?? weightOf(t)]));
     const deps = new Map(tasks.map((t) => [t.id, new Set((t.dependsOn ?? []).filter((d) => byId.has(d)))]));
     const reaches = (from, to, seen = /* @__PURE__ */ new Set()) => (
       // does `from` depend on `to`, transitively
@@ -296,7 +397,7 @@ var JEV = (() => {
     };
     const bundleDeps = (gs) => gs.map((g) => gs.map((h, j) => h !== g && g.some((id) => [...deps.get(id)].some((d) => h.includes(d))) ? j : -1).filter((j) => j >= 0));
     const allIds = tasks.map((t) => t.id);
-    const single = (reason2, note) => (note && notes.push(note), build([allIds], "single", reason2));
+    const single = (reason, note) => (note && notes.push(note), build([allIds], "single", reason));
     const blind = tasks.filter((t) => !writes(t).length && !(t.reads ?? []).length);
     if (blind.length && tasks.length > 1) return single(`${blind.map((t) => t.id).join(", ")} name no files, so independence is unknown`, `${blind.map((t) => t.id).join(", ")}: no file information, running everything as one worker`);
     let groups = [];
@@ -326,31 +427,45 @@ var JEV = (() => {
       groups = groups.filter((g) => g !== light);
       moved = true;
     }
-    let reason = "";
+    const couplings = (gs) => {
+      const bd = bundleDeps(gs);
+      const names = gs.map((g) => new Set(g.flatMap((id) => byId.get(id).shared ?? [])));
+      let n = bd.reduce((s, d) => s + d.length, 0);
+      gs.forEach((g, i) => {
+        for (let j = i + 1; j < gs.length; j++) n += [...names[i]].filter((x) => names[j].has(x)).length;
+        n += new Set(g.flatMap((id) => [...deps.get(id)]).filter((d) => !g.includes(d) && byId.get(d).contract)).size;
+      });
+      return n;
+    };
+    const evaluate = (gs) => {
+      const bd = bundleDeps(gs);
+      const cp = [];
+      const path = (i) => cp[i] ??= w(gs[i]) + Math.max(0, ...bd[i].map(path));
+      const critical = Math.max(...gs.map((_, i) => path(i)));
+      const ties = couplings(gs);
+      const par = critical + COORDINATION_COST * (gs.length - 1) + INTEGRATION_COST * ties;
+      return { par, text: `total ${total}, critical path ${critical}, ${gs.length} workers, ${ties} couplings: parallel finish ${par} vs single ${total}` };
+    };
+    let last = "";
     for (; ; ) {
-      const bd = bundleDeps(groups);
-      const ws = groups.map(w);
       if (groups.length === 1) {
-        const delegate = ws[0] >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
-        return build(groups, delegate ? "delegate" : "single", delegate ? `one self-contained unit of weight ${ws[0]}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`);
+        const delegate = w(groups[0]) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
+        const why = delegate ? `one self-contained unit of weight ${w(groups[0])}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
+        return build(groups, delegate ? "delegate" : "single", last ? `${last}; one worker` : why);
       }
       if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
-      if (bd.some((d) => d.length)) {
-        reason = `bundles weigh ${ws.join("/")} with dependencies, independent ones run together`;
-        break;
-      }
-      const gain = total - Math.max(...ws);
-      if (gain > COORDINATION_COST * (groups.length - 1) && ws.every((x) => x >= MIN_PARALLEL_WEIGHT)) {
-        reason = `${groups.length} independent bundles weigh ${ws.join("/")}, ${gain} units run beside the heaviest`;
-        break;
-      }
+      const ev = evaluate(groups);
+      const light = groups.filter((g) => w(g) < MIN_PARALLEL_WEIGHT);
+      if (ev.par < total && !light.length) return build(groups, bundleDeps(groups).some((d) => d.length) ? "dag" : "parallel", `${ev.text}: parallel`);
+      last = `${ev.text}: ${light.length ? "a bundle is too light" : "not clearly faster"}`;
       const lightest = [...groups].sort((a, b) => w(a) - w(b))[0];
-      const rest = groups.filter((g) => g !== lightest);
-      rest.sort((a, b) => w(b) - w(a))[0].push(...lightest);
-      groups = rest;
-      notes.push("parallel gain below coordination cost: lightest bundle merged into another");
+      const pairs = groups.flatMap((g, i) => groups.slice(i + 1).map((h) => [g, h])).filter(([g, h]) => !cyclic([...groups.filter((x2) => x2 !== g && x2 !== h), [...g, ...h]]));
+      const pool = light.length ? pairs.filter((p) => p.includes(lightest)) : pairs;
+      const [x, y] = [...pool.length ? pool : pairs].sort((p, q) => couplings([q[0], q[1]]) - couplings([p[0], p[1]]) || w([...p[0], ...p[1]]) - w([...q[0], ...q[1]]))[0] ?? [];
+      if (!x || !y) return build([allIds], "single", `${last}; no safe merge, one worker`);
+      groups = [...groups.filter((g) => g !== x && g !== y), [...x, ...y]];
+      notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
     }
-    return build(groups, groups.some((_, i) => bundleDeps(groups)[i].length) ? "dag" : "parallel", reason);
     function build(gs, strategy, why) {
       const bd = bundleDeps(gs);
       const usedIds = new Set(allIds);
@@ -366,13 +481,19 @@ var JEV = (() => {
       const locks = opts.locks ?? {};
       const pieces = [];
       const routing = [];
+      const difficulty = gs.map((g) => top(g.map((id) => byId.get(id).difficulty)));
+      const risk = gs.map((g) => top(g.map((id) => byId.get(id).risk)));
       gs.forEach((g, i) => {
         const ts = topo(g).map((id) => byId.get(id));
         const files = [...new Set(ts.flatMap(writes))];
         const readOnly = !files.length;
         const body = ts.map((t, k) => (ts.length > 1 ? `Step ${k + 1} (${t.title}): ` : "") + t.requirement).join("\n\n");
         const done = ts.map((t) => t.done ?? t.deliverable).filter(Boolean).join("; ");
-        const lines = [body];
+        const contract = [...new Set(ts.map((t) => t.contract).filter(Boolean))].join("\n\n");
+        const lines = [...opts.shared ? [opts.shared] : [], `Your part of the request (verbatim):
+${body}`];
+        if (contract) lines.push(`Contract (exact, do not rename anything):
+${contract}`);
         if (done) lines.push(`Done when: ${done}`);
         lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
         const query = `${body} ${files.join(" ")}`;
@@ -380,8 +501,14 @@ var JEV = (() => {
         const servers = rank(opts.catalog?.servers, query).slice(0, MAX_SERVERS);
         if (skill) lines.push(`Skill to use: ${skill}`);
         if (servers.length) lines.push(`MCP servers: ${servers.join(", ")}`);
+        if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
         const agentType = readOnly ? "jev-explorer" : "jev-builder";
         const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
+        const hi = (x) => x === "high";
+        if (!readOnly && (hi(difficulty[i]) || hi(risk[i]))) {
+          if (!locks.effort && !r.effort) r.effort = "high";
+          if (!locks.model && !r.model && hi(difficulty[i]) && hi(risk[i])) r.model = "opus";
+        }
         pieces.push({
           id: ids[i],
           title: ts.map((t) => t.title).join(" + "),
@@ -395,7 +522,7 @@ var JEV = (() => {
         });
         routing.push({ id: ids[i], ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: r.reason });
       });
-      return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i], taskIds: topo(g), weight: w(g) })), pieces, routing, notes };
+      return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i], taskIds: topo(g).flatMap((id) => members.get(id) ?? [id]), weight: w(g), ...difficulty[i] && { difficulty: difficulty[i] }, ...risk[i] && { risk: risk[i] } })), pieces, routing, notes };
     }
   }
   function recoveryFor(input) {
@@ -419,38 +546,63 @@ const JEV_CATALOG = {}
 // mode 'pipeline' = each piece also depends on the previous one; 'parallel' (default) adds no implicit deps.
 // Request mode: args = {request: string, model?, effort?, reviewer?} (no pieces). One explorer proposes candidate tasks,
 // JEV.planRequest (code) picks the strategy and routing, then the same scheduler below runs the resulting pieces.
+// requestFile mode: args = {requestFile: path} - the request lives in that file and the planner reads it. Exactly one of request, requestFile, pieces.
 // It returns {plan, results}; pieces mode returns the plain array.
 const a = args || {}
 let pieces = a.pieces
-const request = typeof a.request === 'string' && a.request.trim() && pieces == null ? a.request : null
+const given = ['request', 'requestFile', 'pieces'].filter(k => a[k] != null)
+if (given.length > 1) throw new Error(`jev-fanout: give exactly one of args.request, args.requestFile, args.pieces (got ${given.join(' and ')})`)
+const requestFile = typeof a.requestFile === 'string' && a.requestFile.trim() ? a.requestFile.trim() : null
+if (a.requestFile != null && !requestFile) throw new Error('jev-fanout: args.requestFile must be a non-empty string')
+const request = requestFile ? `(request stored in ${requestFile})` : typeof a.request === 'string' && a.request.trim() ? a.request : null
 const locks = {}
 if (a.model) locks.model = a.model
 if (a.effort) locks.effort = a.effort
 let plan = null
 if (request) {
-  let found = null
-  try {
-    const raw = await agent(`${request}
-
-Rules for this exploration:
-- Explore only the code needed to split the request.
-- Return candidate tasks: id, title, requirement (quote the request), reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done.
-- Split by independent work areas, not by headings.
+  let found = null, errors = null, attempts = 1
+  const rules = `Rules for this exploration:
+- Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task.
+- Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
+- Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract.${requestFile ? `
+- Return root: the repository root as an absolute path (your working directory). Every path you return must be repository-relative to it.` : ''}
+- Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).
+- Rule: copy requirements and contracts verbatim, never paraphrase. contract holds the exact API or data contract (paths, field names, status codes) the task implements or consumes.
+- dependsOn holds only ids from your own list (exact ids, nothing else).
 - Never decide the execution strategy.
-- Report findings only; leave every file as it is.`, { label: 'plan', phase: 'Plan', agentType: 'jev-explorer', effort: locks.effort || 'medium', ...(locks.model && { model: locks.model }), schema: JEV.CANDIDATE_SCHEMA })
-    const n = raw == null ? null : JEV.normalizeCandidates(raw)
-    if (n && n.ok) found = n
-  } catch { /* handled as no usable candidates */ }
-  plan = found ? JEV.planRequest(found.tasks, { request, locks, catalog: JEV_CATALOG }) : {
-    strategy: 'single', candidateStrategy: 'single', reason: 'planner returned no usable candidates', bundles: [], routing: [], notes: [],
-    pieces: [{ id: 'p1', title: 'Implement request', prompt: request, agentType: 'jev-builder', readOnly: false, files: ['.'], dependsOn: [], ...locks }],
+- Report findings only; leave every file as it is.`
+  const head = requestFile ? `The user's request is stored in the file ${requestFile}. Read that whole file first (Read tool); it is the only source of the request.` : request
+  const first = `${head}\n\n${rules}`
+  // The planner's judgment drives everything, so it runs on sonnet/medium unless args.model or args.effort lock it (a Haiku planner produced coupled, mismatched splits).
+  const planOpts = { label: 'plan', phase: 'Plan', agentType: 'jev-explorer', model: locks.model || 'sonnet', effort: locks.effort || 'medium', schema: JEV.CANDIDATE_SCHEMA }
+  const ask = async text => {
+    try {
+      const raw = await agent(text, planOpts)
+      return raw == null ? null : JEV.normalizeCandidates(raw)
+    } catch { return null } // handled as no usable candidates
   }
+  let n = await ask(first)
+  if (n && !n.ok) {
+    errors = n.error
+    attempts = 2
+    n = await ask(`${first}\n\nyour previous answer was invalid: ${errors.join('; ')}; return a corrected list`)
+    if (n && !n.ok) errors = n.error
+  }
+  if (n && n.ok) { found = n; errors = null }
+  // an invalid list never runs: the single builder gets the whole request instead
+  plan = found ? JEV.planRequest(found.tasks, { request, shared: found.shared, ...(requestFile && { requestFile }), locks, catalog: JEV_CATALOG }) : {
+    strategy: 'single', candidateStrategy: 'single', reason: errors ? `candidates invalid after ${attempts} planner call${attempts > 1 ? 's' : ''}: ${errors.join('; ')}` : 'planner returned no usable candidates', bundles: [], routing: [], notes: [],
+    pieces: [{ id: 'p1', title: 'Implement request', prompt: requestFile ? `Read ${requestFile} first: it holds the full request. Carry it out.` : request, agentType: 'jev-builder', readOnly: false, files: ['.'], dependsOn: [], ...locks }],
+  }
+  if (errors) plan.errors = errors
+  plan.source = requestFile ? 'requestFile' : 'request'
+  plan.planner = { agentType: 'jev-explorer', model: planOpts.model, ok: !!found, attempts }
   if (found && found.notes) plan.notes = [...(plan.notes || []), ...found.notes]
   // a worker without a declared scope may touch the whole checkout, so it is serialized against other writers
   pieces = plan.pieces.map(p => p.readOnly || (Array.isArray(p.files) && p.files.length) ? p : { ...p, files: ['.'] })
   log(`jev-fanout: strategy ${plan.strategy} (${plan.reason})`)
 }
-const MAX_RUN = 16, MAX_INJECT = 2000, MAX_DEP = 600
+const MAX_RUN = 16, MAX_INJECT = 4000, MAX_DEP = 600, MAX_CONTRACT = 1200
 if (a.mode != null && a.mode !== 'parallel' && a.mode !== 'pipeline') throw new Error("jev-fanout: args.mode must be 'parallel' or 'pipeline'")
 if (!Array.isArray(pieces) || pieces.length === 0) throw new Error('jev-fanout: args.pieces must be a non-empty array')
 
@@ -518,6 +670,7 @@ const SCHEMA = {
     files: { type: 'array', items: { type: 'string' } },
     checks: { type: 'array', items: { type: 'object', properties: { cmd: { type: 'string' }, pass: { type: 'boolean' } }, required: ['cmd', 'pass'] } },
     followups: { type: 'array', items: { type: 'string' } },
+    contract: { type: 'string', description: 'the exact endpoints, field names and response shapes you implemented that dependent steps rely on' },
   },
   required: ['ok', 'summary'],
 }
@@ -527,11 +680,11 @@ const short = e => String((e && e.message) || e).slice(0, 200)
 const now = () => { try { return Date.now() } catch { return null } }
 // -> {status, summary, files, checks, followups, reason?}; a plain string is "unknown": we cannot confirm it.
 const judge = r => {
-  const base = { summary: '', files: [], checks: [], followups: [] }
+  const base = { summary: '', contract: '', files: [], checks: [], followups: [] }
   if (r == null) return { ...base, status: 'failed', reason: 'no result' }
   if (typeof r === 'string') return r.trim() ? { ...base, status: 'unknown', summary: r.trim().slice(0, MAX_DEP), reason: 'result carries no success signal' } : { ...base, status: 'failed', reason: 'empty result' }
   if (typeof r !== 'object') return { ...base, status: 'unknown', reason: 'result carries no success signal' }
-  const n = { ...base, summary: typeof r.summary === 'string' ? r.summary.slice(0, MAX_DEP) : '', files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
+  const n = { ...base, summary: typeof r.summary === 'string' ? r.summary.slice(0, MAX_DEP) : '', contract: typeof r.contract === 'string' ? r.contract.slice(0, MAX_CONTRACT) : '', files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
   if (r.ok === false || r.error || r.failed) return { ...n, status: 'failed', reason: (n.summary || short(r.error) || 'worker reported failure').slice(0, 200) }
   if (r.ok === true) return { ...n, status: 'ok' }
   return { ...n, status: 'unknown', reason: 'result carries no success signal' }
@@ -539,12 +692,12 @@ const judge = r => {
 const checksText = cs => cs.map(c => `${c && c.cmd}:${c && c.pass ? 'pass' : 'fail'}`).join('; ')
 
 const state = new Map() // id -> judged result (+ startedAt/endedAt)
-// Only each dependency's summary, files and checks reach the dependent, capped.
+// Only each dependency's summary, contract, files and checks reach the dependent, capped.
 const inject = p => {
   let left = MAX_INJECT, out = ''
   for (const d of p.deps) {
     const s = state.get(d)
-    const line = `- ${d} (${byId.get(d).title}): ${s.summary}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}\n`.slice(0, left)
+    const line = `- ${d} (${byId.get(d).title}): ${s.summary}${s.contract ? `\n  contract: ${s.contract}` : ''}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}\n`.slice(0, left)
     out += line
     left -= line.length
     if (left <= 0) break
@@ -618,5 +771,5 @@ if (a.reviewer) {
   out.push({ id: 'review', title: 'review', status: j.status, ...(j.summary ? { result: j.summary } : {}), ...(j.reason ? { reason: j.reason } : {}) })
 }
 if (!request) return out
-const { strategy, candidateStrategy, reason, bundles, routing, notes } = plan
-return { plan: { strategy, candidateStrategy, reason, bundles, routing, notes }, results: out }
+const { strategy, candidateStrategy, reason, bundles, routing, notes, source, planner, errors } = plan
+return { plan: { source, planner, strategy, candidateStrategy, reason, bundles, routing, notes, ...(errors && { errors }) }, results: out }

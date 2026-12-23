@@ -24,25 +24,23 @@ const BROAD = /\b(?:bugs?|fail\w*|flak\w*|crash\w*|errors?|perf\w*|faster|slow\w
 const SCOPE = /\b(?:implement|refactor|migrate|multiple|several|all|every|across|files?)\b|구현|리팩|여러|모든|전체|파일/i;
 const FILE = /[\w./-]+\.\w{1,5}\b/g;
 const MANY = 10;
-const SHORT = 120;
-const LONG = 1500; // a longer message is read as a structured spec: free-text splitting would mine it for tasks
+const STRUCT = /^#{1,6}\s|^\s*\|.*\|\s*$/m; // headings or tables: analyse the structure, never split the prose
 // Structured specs (headings): each section is a candidate work area; every number here is a starting heuristic.
 const HEADING = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/gm;
 const NOT_AREA = /^(?:\d+[.)]\s*)?(?:(?:overview|background|context|goals?|non-goals?|out of scope|general|conventions?|constraints?|compat\w*|notes?|summary|references?|appendix|acceptance|rules?)(?![A-Za-z])|배경|개요|목표|공통|규칙|제약|호환|참고|연구|근거)/i;
 const LABEL = /^(?:ticket|task|phase|step|stage|part|feature|story|epic|티켓|작업|단계|기능)[ \t]*[A-Za-z0-9가-힣]{1,3}(?![A-Za-z가-힣])/i;
 const AREA_DEP = /\b(?:depends? on|builds? on|on top of|blocked by|prerequisite|requires? (?:the )?(?:result|output) of)\b|선행 작업|의존|전제 조건/i;
 const MIME = /^(?:application|text|image|multipart|audio|video)\//i;
-const AREA_MIN = 250; // a section shorter than this is a note, not a work area
-const SMALL_TOTAL = 1200; // all areas together this small: agents cost more than they save
 // A request that should confirm a plan before its first edit; starting heuristics, tune from logged plans.
 const COMPLEX_AREAS = 2; // candidate areas found
-const COMPLEX_LIST = 2; // list items ...
-const COMPLEX_LIST_CHARS = 300; // ... in a text at least this long
-const COMPLEX_CHARS = 700; // a long request with no headings
+const COMPLEX_ITEMS = 2; // substantial free-text work items; text length never decides
 const REQ_MAX = 4000; // requirement text kept per task
 const FILES_MAX = 12;
-const MEDIUM_BODY = 500; // task difficulty buckets by body length
-const HIGH_BODY = 1500;
+// Task difficulty score, starting heuristics: code locations (2+ = 1, 5+ = 2) + risk words (1 = 1, 2+ = 2) + depends on another task (1); 0 low, 1-2 medium, 3+ high.
+const BLOCK = new RegExp(`^[ \\t]*(?:${LABEL.source.slice(1)}|\\(\\d+\\)|[A-Z][.)])(?=[\\s:.)-]|$)`, "gim");
+// Clause boundaries: newline, ';', sentence end, English connectors before a new action verb, Korean connectors (the verb comes last there).
+const CLAUSE = new RegExp(`\\n+|;|(?<=[.!?。])\\s+|\\s+(?:and also|and|also|plus)\\s+(?=${ACTION.source})|\\s*(?:그리고|또한|및|하고)\\s+`, "i");
+const CLAUSE_WORDS = 3; // a clause shorter than this is a noun phrase ("remove buttons"), not a work item
 const RISK = /\b(?:auth\w*|permissions?|payments?|money|billing|delete|deletion|migrat\w+|concurren\w+|secrets?|passwords?|security)\b|권한|결제|삭제|마이그레이션|동시성|보안/gi;
 
 /** Code locations a section names: paths, endpoints and files in code spans or bare. A single bare word is not one. */
@@ -62,16 +60,18 @@ function loci(text: string, keepCase = false): Set<string> {
 
 interface Area { title: string; body: string; label: string | undefined; loci: Set<string> }
 
-/** Sibling sections that look like separate work items: a heading level with 2+ non-generic sections that name code and are long enough. */
+/** Sibling sections that look like separate work items: a heading level with 2+ non-generic sections that name code and an action (in the section or the text before the first heading). */
 function specAreas(text: string): Area[] | undefined {
   const hs = [...text.matchAll(HEADING)].map(m => ({ level: (m[1] ?? "").length, title: (m[2] ?? "").trim(), start: m.index ?? 0, end: (m.index ?? 0) + m[0].length }));
+  // A spec often states the action once up front ("Implement the tickets below") and the sections only describe contracts.
+  const preamble = text.slice(0, hs[0]?.start ?? 0);
   for (const level of [...new Set(hs.map(h => h.level))].sort((a, b) => a - b)) {
     const shallow = hs.filter(h => h.level <= level);
     const areas = hs.filter(h => h.level === level && !NOT_AREA.test(h.title)).map(h => {
       const next = shallow.find(b => b.start > h.start);
       const body = text.slice(h.end, next ? next.start : text.length);
       return { title: h.title, body, label: LABEL.exec(h.title)?.[0].toLowerCase().replace(/\s+/g, " "), loci: loci(body) };
-    }).filter(a => a.body.length >= AREA_MIN && a.loci.size > 0);
+    }).filter(a => a.loci.size > 0 && (ACTION.test(a.body) || ACTION.test(preamble)));
     if (areas.length >= 2) return areas;
   }
 }
@@ -84,18 +84,20 @@ function planTasks(areas: Area[], refs: number[][]): PlanTask[] {
     const body = a.body.trim();
     const readOnly = !ACTION.test(body);
     const risks = new Set((body.match(RISK) ?? []).map(w => w.toLowerCase())).size;
+    const n = loci(body, true).size;
+    const score = (n >= 5 ? 2 : n >= 2 ? 1 : 0) + Math.min(risks, 2) + ((refs[i] ?? []).length ? 1 : 0);
     return {
       id: ids[i] as string, title: a.title, requirement: body.slice(0, REQ_MAX),
       expectedFiles: [...loci(body, true)].slice(0, FILES_MAX), files: [], readOnly,
       dependsOn: (refs[i] ?? []).map(j => ids[j] as string),
-      difficulty: body.length >= HIGH_BODY ? "high" : body.length >= MEDIUM_BODY ? "medium" : "low",
+      difficulty: score >= 3 ? "high" : score >= 1 ? "medium" : "low",
       risk: risks >= 2 ? "high" : risks === 1 ? "medium" : "low",
       agent: readOnly ? "jev-explorer" : "jev-builder", owner: "worker",
     };
   });
 }
 
-/** A long or heading-structured request: analyse its areas instead of splitting its prose. */
+/** A heading- or table-structured request: analyse its areas instead of splitting its prose. */
 function structured(text: string, make0: (...a: [Strategy | "undecided", "high" | "low", string, string[]?, boolean?]) => StrategyResult): StrategyResult {
   if (!ACTION.test(text)) return make0("undecided", "low", "reference material");
   const areas = specAreas(text);
@@ -112,19 +114,42 @@ function structured(text: string, make0: (...a: [Strategy | "undecided", "high" 
   for (const a of areas) for (const l of a.loci) count.set(l, (count.get(l) ?? 0) + 1);
   const shared = [...count].filter(([, n]) => n > 1).map(([l]) => l);
   if (areas.every(a => [...a.loci].some(l => shared.includes(l)))) return make("direct", "high", "areas share the same files");
-  if (areas.reduce((n, a) => n + a.body.length, 0) < SMALL_TOTAL) return make("direct", "high", "small areas");
   return { ...make("parallel", "low", `${areas.length} candidate areas found by pattern, lead verifies the code`, titles, false), shared: shared.slice(0, 3) };
 }
 
 const clean = (items: (string | undefined)[]) => items.map(s => s?.replace(/[.\s]+$/, "").replace(/[,\s]+(?:and|및|그리고)$/i, "").trim()).filter((s): s is string => !!s && s.length >= 3);
 
+/** Separate work items in free text: list items, else labeled blocks, else action clauses; [] when fewer than 2. */
+function workItems(text: string): string[] {
+  const listed = clean([...text.matchAll(LIST_ITEM)].map(m => m[1]));
+  if (listed.length >= 2) return listed;
+  const marks = [...text.matchAll(BLOCK)].map(m => m.index ?? 0);
+  const blocks = clean(marks.map((at, i) => text.slice(at, marks[i + 1])));
+  if (blocks.length >= 2) return blocks;
+  const clauses = clean(text.split(CLAUSE).filter(c => ACTION.test(c) && c.trim().split(/\s+/).length >= CLAUSE_WORDS));
+  return clauses.length >= 2 ? clauses : [];
+}
+const tiny = (s: string) => SMALL.test(s) && !BROAD.test(s);
+
+/** Positive evidence that a request is simple (reason string), else undefined. Content only; never text length. */
+export function simpleEvidence(text: string, r: StrategyResult): string | undefined {
+  if (r.complex) return;
+  if (r.strategy === "direct" && r.confidence === "high") {
+    if (r.reason === "question") return "question";
+    if (r.reason.startsWith("same pattern")) return "batch edit";
+    if (r.reason === "short and small") return "small target";
+  }
+  // One item on named files cannot be split across workers, and the request names its scope.
+  if (loci(text).size > 0 && !BREADTH.test(text) && !SCOPE.test(text)) return "named target";
+}
+
 export function pickStrategy(prompt: string, opts: { readOnly?: boolean } = {}): StrategyResult {
   const r = route(prompt, opts);
   const text = prompt.trim();
-  const listed = [...text.matchAll(LIST_ITEM)].length;
+  const substantial = STRUCT.test(text) ? 0 : workItems(text).filter(s => !tiny(s)).length;
   // The small, script and question cases stay direct without a plan; "areas share the same files" is still a big request.
   const trivial = r.strategy === "direct" && r.confidence === "high" && r.reason !== "areas share the same files";
-  const big = (r.tasks?.length ?? 0) >= COMPLEX_AREAS || (listed >= COMPLEX_LIST && text.length >= COMPLEX_LIST_CHARS) || text.length >= COMPLEX_CHARS;
+  const big = (r.tasks?.length ?? 0) >= COMPLEX_AREAS || substantial >= COMPLEX_ITEMS || ((r.strategy === "parallel" || r.strategy === "pipeline") && r.pieces.length >= 2);
   r.complex = !opts.readOnly && !trivial && ACTION.test(text) && !QUESTION.test(text) && big;
   return r;
 }
@@ -133,8 +158,7 @@ function route(prompt: string, opts: { readOnly?: boolean }): StrategyResult {
   const text = prompt.trim();
   const make = (strategy: Strategy | "undecided", confidence: "high" | "low", reason: string, pieces: string[] = [], workflow = false): StrategyResult =>
     ({ strategy, pieces, confidence, reason, workflow, complex: false });
-  // Headings, tables or a very long message: never split the prose into tasks, analyse the structure instead.
-  if (text.length > LONG || /^#{1,6}\s|^\s*\|.*\|\s*$/m.test(text)) return structured(text, make);
+  if (STRUCT.test(text)) return structured(text, make);
 
   const listed = clean([...text.matchAll(LIST_ITEM)].map(m => m[1]));
   if (SEQUENTIAL.test(text)) {
@@ -146,18 +170,19 @@ function route(prompt: string, opts: { readOnly?: boolean }): StrategyResult {
   if (QUESTION.test(text) && !ACTION.test(text)) return make("direct", "high", "question");
   if (opts.readOnly) return make("undecided", "low", "read-only, unclear scope");
   if (listed.length >= MANY && new Set(listed.map(s => s.split(/\s+/)[0]?.toLowerCase())).size === 1) return make("direct", "high", "same pattern in many places: script or batch edit");
-  if (listed.length >= 2) {
-    if (listed.some(s => DEPENDS.test(s))) return make("pipeline", "high", "items build on each other", listed);
-    // Independent and sizeable: every item names its own file, none a one-line tweak, no file named by two items.
-    const files = listed.map(s => new Set(s.match(FILE)));
+  const items = workItems(text);
+  if (items.filter(t => !tiny(t)).length >= 2) {
+    if (items.some(t => DEPENDS.test(t))) return make("pipeline", "high", "items build on each other", items);
+    // Independent: every item names its own file, no file named by two items; shared files are one piece of work.
+    const files = items.map(t => new Set(t.match(FILE)));
     const sharedFile = files.some((a, i) => files.some((b, j) => i < j && [...a].some(f => b.has(f))));
-    const sizeable = listed.every(s => s.length >= 6 && !(SMALL.test(s) && s.length < 30));
-    if (files.every(f => f.size) && !sharedFile && sizeable && new Set(listed.map(s => s.toLowerCase())).size === listed.length) {
-      return make("parallel", "high", `${listed.length} independent items`, listed, listed.length >= MANY);
+    if (files.every(f => f.size) && !sharedFile && !items.some(tiny) && new Set(items.map(t => t.toLowerCase())).size === items.length) {
+      return make("parallel", "high", `${items.length} independent items`, items, items.length >= MANY);
     }
-    return make("undecided", "low", "list items may overlap");
+    if (sharedFile) return make("direct", "high", "areas share the same files");
+    return make("parallel", "low", `${items.length} candidate work items, scope unverified`, items);
   }
-  if (ACTION.test(text) && SMALL.test(text) && !BROAD.test(text) && text.length < SHORT && !SCOPE.test(text)) return make("direct", "high", "short and small");
+  if (ACTION.test(text) && SMALL.test(text) && !BROAD.test(text) && !SCOPE.test(text)) return make("direct", "high", "short and small");
   return make("undecided", "low", "unclear");
 }
 

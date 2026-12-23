@@ -3,12 +3,12 @@ import { classifyFailure, routeModel } from "./claude-model-route.ts";
 
 export type Size = "small" | "medium" | "large";
 export type Level = "low" | "medium" | "high";
-export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string };
+export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string };
 export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[] };
 export type Strategy = "single" | "delegate" | "parallel" | "dag";
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
-export type PlanOptions = { request: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
-export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string }[]; notes: string[] };
+export type PlanOptions = { request: string; shared?: string; requestFile?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
+export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string }[]; notes: string[] };
 
 // Heuristic starting points, none is a hard rule.
 const WEIGHT: Record<Size, number> = { small: 1, medium: 3, large: 8 }; // work units per declared size
@@ -17,10 +17,9 @@ const MIN_PARALLEL_WEIGHT = 3; // a bundle lighter than this is not worth its ow
 const DELEGATE_MIN_WEIGHT = 8; // a lone bundle at or above this is worth delegating
 const SINGLE_TOTAL_MAX = 4; // total work at or below this: one worker, delegation costs more
 const COORDINATION_COST = 2; // work units each extra worker costs in briefing and merging
-const LARGE_TEXT = 700; // requirement chars suggesting a large task when size is missing
-const SMALL_TEXT = 200; // requirement chars below which a task looks small when size is missing
-const LARGE_WRITES = 6; // writes count suggesting a large task when size is missing
-const SMALL_WRITES = 2;
+const INTEGRATION_COST = 1; // work units each cross-bundle coupling (shared file, contract, dependency edge) costs to integrate
+const LARGE_WRITES = 6; // files written suggesting a large task when size is missing
+const SMALL_WRITES = 2; // at or below this many files (no dependencies, not hard) a task is small when size is missing
 const MIN_RANK_SCORE = 2; // distinct shared words needed before a skill or server line is added
 const MAX_SERVERS = 2;
 const MAX_ID = 40;
@@ -40,10 +39,13 @@ export const CANDIDATE_SCHEMA = {
           reads: PATHS, writes: PATHS, dependsOn: PATHS, shared: PATHS,
           size: { type: "string", enum: ["small", "medium", "large"] }, difficulty: LEVEL, risk: LEVEL,
           deliverable: { type: "string" }, done: { type: "string" },
+          feature: { type: "string" }, contract: { type: "string" },
         },
         required: ["id", "title", "requirement"],
       },
     },
+    shared: { type: "string" }, // cross-cutting constraints copied verbatim from the request
+    root: { type: "string" }, // repository root as an absolute path, so absolute task paths can be made relative
   },
   required: ["tasks"],
 };
@@ -65,10 +67,19 @@ function normPath(p: string): string | null {
 const overlaps = (a: string, b: string) => a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const anyOverlap = (xs: string[], ys: string[]) => xs.some(x => ys.some(y => overlaps(x, y)));
 
-export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[] } | { ok: false; error: string } {
+export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string } | { ok: false; error: string[] } {
   const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
-  if (!list) return { ok: false, error: "expected {tasks:[...]} or an array of candidates" };
+  if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
   const notes: string[] = [];
+  const errors: string[] = [];
+  const root = isObj(raw) && typeof raw.root === "string" ? raw.root.trim().replace(/\\/g, "/").replace(/\/+$/, "") : "";
+  let converted = 0;
+  const rel = (p: string) => { // absolute path under the stated root -> repo-relative
+    const s = p.trim().replace(/\\/g, "/");
+    if (!root.startsWith("/") || (s !== root && !s.startsWith(root + "/"))) return p;
+    converted++;
+    return s.slice(root.length + 1) || ".";
+  };
   const tasks: Candidate[] = [];
   const used = new Set<string>();
   const idMap = new Map<string, string>(); // given id -> final id (first holder wins)
@@ -77,6 +88,7 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
     const requirement = isObj(item) ? str(item.requirement) : undefined;
     if (!isObj(item) || !requirement) return void notes.push(`dropped candidate ${i + 1}: no requirement text`);
     const given = str(item.id);
+    if (given && used.has(given)) errors.push(`duplicate task id ${JSON.stringify(given)}`);
     let id = given && new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_ID}}$`).test(given) && !used.has(given) ? given : "";
     if (!id) {
       id = `t${i + 1}`;
@@ -90,7 +102,7 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
       if (!Array.isArray(v)) return undefined;
       const out: string[] = [];
       for (const p of v) {
-        const n = typeof p === "string" ? normPath(p) : null;
+        const n = typeof p === "string" ? normPath(rel(p)) : null;
         if (n === null) notes.push(`${id}: unsafe ${key} path ${JSON.stringify(p)} rejected`);
         else if (!out.includes(n)) out.push(n);
       }
@@ -101,43 +113,71 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
       id, title: str(item.title) ?? id, requirement,
       reads: paths("reads"), writes: paths("writes"), shared: paths("shared"),
       size: oneOf(item.size, ["small", "medium", "large"]), difficulty: oneOf(item.difficulty, ["low", "medium", "high"]), risk: oneOf(item.risk, ["low", "medium", "high"]),
-      deliverable: str(item.deliverable), done: str(item.done),
+      deliverable: str(item.deliverable), done: str(item.done), feature: str(item.feature), contract: str(item.contract),
     }));
   });
-  if (!tasks.length) return { ok: false, error: "no usable candidate tasks" };
+  if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
+  if (converted) notes.push(`${converted} absolute path${converted > 1 ? "s" : ""} under ${root} made repo-relative`);
+  // A dependsOn entry that is not an exact id is repaired when one task is clearly meant; otherwise the plan is invalid.
+  const lower = new Map<string, string>();
+  for (const [g, f] of idMap) if (!lower.has(g.toLowerCase())) lower.set(g.toLowerCase(), f);
+  const finals = new Set(tasks.map(t => t.id));
+  const titles = new Map<string, string[]>();
+  for (const t of tasks) titles.set(t.title, [...(titles.get(t.title) ?? []), t.id]);
+  const resolve = (d: string): { id: string; how: string } | null => {
+    const e = idMap.get(d);
+    if (e) return { id: e, how: "" };
+    const text = d.trim();
+    const ci = lower.get(text.toLowerCase());
+    if (ci) return { id: ci, how: "case-insensitive id" };
+    const lead = text.match(/^[A-Za-z0-9_.-]+/)?.[0]?.replace(/[.-]+$/, "");
+    const lh = lead && (idMap.get(lead) ?? lower.get(lead.toLowerCase()));
+    if (lh) return { id: lh, how: "leading id" };
+    const hit = new Set((text.match(/[A-Za-z0-9_.-]+/g) ?? []).map(w => idMap.get(w.replace(/[.-]+$/, "")) ?? idMap.get(w)).filter((x): x is string => !!x));
+    if (hit.size === 1) return { id: [...hit][0]!, how: "the only id named in the text" };
+    const tt = titles.get(text);
+    if (tt?.length === 1) return { id: tt[0]!, how: "exact title" };
+    return null;
+  };
   tasks.forEach((t, i) => {
     const deps: string[] = [];
     for (const d of rawDeps[i] ?? []) {
-      const to = idMap.get(d);
-      if (!to || to === t.id) notes.push(`${t.id}: dependsOn ${JSON.stringify(d)} dropped (${to ? "self" : "unknown id"})`);
-      else if (!deps.includes(to)) deps.push(to);
+      const r = resolve(d);
+      if (!r || !finals.has(r.id)) { errors.push(`${t.id}: dependsOn ${JSON.stringify(d)} matches no task id (use ids from your own list)`); continue; }
+      if (r.how) notes.push(`${t.id}: dependsOn ${JSON.stringify(d)} repaired to ${r.id} (${r.how})`);
+      if (r.id === t.id) errors.push(`${t.id}: dependsOn ${JSON.stringify(d)} is a dependency on itself`);
+      else if (!deps.includes(r.id)) deps.push(r.id);
     }
     t.dependsOn = deps;
   });
-  // Break cycles: a depth-first walk drops the edge that closes a loop.
   const state = new Map<string, number>();
   const byId = new Map(tasks.map(t => [t.id, t]));
+  const trail: string[] = [];
   const visit = (id: string) => {
     state.set(id, 1);
-    const t = byId.get(id)!;
-    for (const d of t.dependsOn!) {
-      if (state.get(d) === 1) {
-        t.dependsOn = t.dependsOn!.filter(x => x !== d);
-        notes.push(`${id}: dependsOn ${d} dropped to break a cycle`);
-      } else if (!state.has(d)) visit(d);
+    trail.push(id);
+    for (const d of byId.get(id)!.dependsOn!) {
+      if (state.get(d) === 1) errors.push(`dependency cycle: ${[...trail.slice(trail.indexOf(d)), d].join(" -> ")}`);
+      else if (!state.has(d)) visit(d);
     }
+    trail.pop();
     state.set(id, 2);
   };
   tasks.forEach(t => state.has(t.id) || visit(t.id));
+  if (errors.length) return { ok: false, error: errors };
   for (const t of tasks) for (const k of ["reads", "writes", "shared"] as const) if (t[k] && !t[k]!.length) delete t[k];
-  return { ok: true, tasks, notes };
+  const shared = isObj(raw) ? str(raw.shared) : undefined;
+  return { ok: true, tasks, notes, ...(shared && { shared }) };
 }
+
+const LV = ["low", "medium", "high"] as const;
+const top = (xs: (Level | undefined)[]): Level | undefined => LV[Math.max(-1, ...xs.map(x => (x ? LV.indexOf(x) : -1)))];
 
 function weightOf(t: Candidate): number {
   if (t.size) return WEIGHT[t.size];
-  const w = t.writes?.length ?? 0;
-  if (t.requirement.length > LARGE_TEXT || w >= LARGE_WRITES) return WEIGHT.large;
-  if (t.requirement.length < SMALL_TEXT && w <= SMALL_WRITES) return WEIGHT.small;
+  const w = t.writes?.length ?? 0; // size comes from the work structure, never from text length
+  if (w >= LARGE_WRITES || (t.difficulty === "high" && t.risk === "high")) return WEIGHT.large;
+  if (w <= SMALL_WRITES && !t.dependsOn?.length && t.difficulty !== "high" && t.risk !== "high") return WEIGHT.small;
   return WEIGHT.medium;
 }
 
@@ -152,11 +192,59 @@ function rank(cat: Record<string, string> | undefined, query: string): string[] 
     .map(r => r.id);
 }
 
-export function planRequest(tasks: Candidate[], opts: PlanOptions): PlanResult {
+/** Tasks sharing a `feature` become one candidate: weights add, files union, texts concatenated in dependency order. */
+function mergeFeatures(input: Candidate[]): { tasks: Candidate[]; weights: Map<string, number>; members: Map<string, string[]> } {
+  const weights = new Map<string, number>();
+  const members = new Map<string, string[]>();
+  const byFeature = new Map<string, Candidate[]>();
+  for (const t of input) if (t.feature) byFeature.set(t.feature, [...(byFeature.get(t.feature) ?? []), t]);
+  const taken = new Set(input.map(t => t.id));
+  const remap = new Map<string, string>();
+  const merged = new Map<string, Candidate>(); // feature -> bundle
+  for (const [f, ms] of byFeature) {
+    if (ms.length < 2) continue;
+    let id = f;
+    for (let n = 2; taken.has(id); n++) id = `${f}_${n}`;
+    taken.add(id);
+    const left = [...ms], ordered: Candidate[] = [];
+    while (left.length) {
+      const i = left.findIndex(t => !(t.dependsOn ?? []).some(d => left.some(u => u.id === d)));
+      ordered.push(...left.splice(i < 0 ? 0 : i, 1));
+    }
+    const uniq = (xs: (string | undefined)[]) => [...new Set(xs.filter((x): x is string => !!x))];
+    const union = (k: "reads" | "writes" | "shared") => uniq(ordered.flatMap(t => t[k] ?? []));
+    const ids = new Set(ms.map(t => t.id));
+    const b = clean({
+      id, title: ordered.map(t => t.title).join(" + "), feature: f,
+      requirement: ordered.map(t => t.requirement).join("\n\n"),
+      contract: uniq(ordered.map(t => t.contract)).join("\n\n") || undefined,
+      reads: union("reads"), writes: union("writes"), shared: union("shared"),
+      dependsOn: uniq(ordered.flatMap(t => t.dependsOn ?? [])).filter(d => !ids.has(d)),
+      done: uniq(ordered.map(t => t.done ?? t.deliverable)).join("; ") || undefined,
+      difficulty: top(ordered.map(t => t.difficulty)), risk: top(ordered.map(t => t.risk)),
+    });
+    for (const k of ["reads", "writes", "shared"] as const) if (!b[k]!.length) delete b[k];
+    weights.set(id, ordered.reduce((n, t) => n + weightOf(t), 0));
+    members.set(id, ordered.map(t => t.id));
+    for (const m of ms) remap.set(m.id, id);
+    merged.set(f, b);
+  }
+  const tasks: Candidate[] = [];
+  for (const t of input) {
+    const m = t.feature && merged.get(t.feature);
+    if (m && remap.has(t.id)) { if (!tasks.includes(m)) tasks.push(m); continue; }
+    tasks.push(t);
+  }
+  for (const t of tasks) t.dependsOn = [...new Set((t.dependsOn ?? []).map(d => remap.get(d) ?? d))].filter(d => d !== t.id);
+  return { tasks, weights, members };
+}
+
+export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
+  const { tasks, weights, members } = mergeFeatures(input.map(t => ({ ...t })));
   const notes: string[] = [];
   const byId = new Map(tasks.map(t => [t.id, t]));
   const order = new Map(tasks.map((t, i) => [t.id, i]));
-  const weight = new Map(tasks.map(t => [t.id, weightOf(t)]));
+  const weight = new Map(tasks.map(t => [t.id, weights.get(t.id) ?? weightOf(t)]));
   const deps = new Map(tasks.map(t => [t.id, new Set((t.dependsOn ?? []).filter(d => byId.has(d)))]));
   const reaches = (from: string, to: string, seen = new Set<string>()): boolean => // does `from` depend on `to`, transitively
     [...deps.get(from)!].some(d => d === to || (!seen.has(d) && seen.add(d) && reaches(d, to, seen)));
@@ -236,25 +324,47 @@ export function planRequest(tasks: Candidate[], opts: PlanOptions): PlanResult {
     moved = true;
   }
 
-  let reason = "";
+  // Estimated finish in work units. single = total; parallel = critical path + a cost per extra worker + a cost per cross-bundle tie.
+  const couplings = (gs: string[][]) => {
+    const bd = bundleDeps(gs);
+    const names = gs.map(g => new Set(g.flatMap(id => byId.get(id)!.shared ?? [])));
+    let n = bd.reduce((s, d) => s + d.length, 0); // dependency edges
+    gs.forEach((g, i) => {
+      for (let j = i + 1; j < gs.length; j++) n += [...names[i]!].filter(x => names[j]!.has(x)).length; // a shared file both name
+      n += new Set(g.flatMap(id => [...deps.get(id)!]).filter(d => !g.includes(d) && byId.get(d)!.contract)).size; // a contract this bundle consumes
+    });
+    return n;
+  };
+  const evaluate = (gs: string[][]) => {
+    const bd = bundleDeps(gs);
+    const cp: (number | undefined)[] = [];
+    const path = (i: number): number => (cp[i] ??= w(gs[i]!) + Math.max(0, ...bd[i]!.map(path)));
+    const critical = Math.max(...gs.map((_, i) => path(i)));
+    const ties = couplings(gs);
+    const par = critical + COORDINATION_COST * (gs.length - 1) + INTEGRATION_COST * ties;
+    return { par, text: `total ${total}, critical path ${critical}, ${gs.length} workers, ${ties} couplings: parallel finish ${par} vs single ${total}` };
+  };
+  let last = "";
   for (;;) {
-    const bd = bundleDeps(groups);
-    const ws = groups.map(w);
     if (groups.length === 1) {
-      const delegate = ws[0]! >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
-      return build(groups, delegate ? "delegate" : "single", delegate ? `one self-contained unit of weight ${ws[0]}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`);
+      const delegate = w(groups[0]!) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
+      const why = delegate ? `one self-contained unit of weight ${w(groups[0]!)}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
+      return build(groups, delegate ? "delegate" : "single", last ? `${last}; one worker` : why);
     }
     if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
-    if (bd.some(d => d.length)) { reason = `bundles weigh ${ws.join("/")} with dependencies, independent ones run together`; break; }
-    const gain = total - Math.max(...ws);
-    if (gain > COORDINATION_COST * (groups.length - 1) && ws.every(x => x >= MIN_PARALLEL_WEIGHT)) { reason = `${groups.length} independent bundles weigh ${ws.join("/")}, ${gain} units run beside the heaviest`; break; }
+    const ev = evaluate(groups);
+    const light = groups.filter(g => w(g) < MIN_PARALLEL_WEIGHT);
+    if (ev.par < total && !light.length) return build(groups, bundleDeps(groups).some(d => d.length) ? "dag" : "parallel", `${ev.text}: parallel`);
+    last = `${ev.text}: ${light.length ? "a bundle is too light" : "not clearly faster"}`;
+    // merge the most coupled pair (lightest first when a bundle is too light); a merge may not make the bundle order circular
     const lightest = [...groups].sort((a, b) => w(a) - w(b))[0]!;
-    const rest = groups.filter(g => g !== lightest);
-    rest.sort((a, b) => w(b) - w(a))[0]!.push(...lightest);
-    groups = rest;
-    notes.push("parallel gain below coordination cost: lightest bundle merged into another");
+    const pairs = groups.flatMap((g, i) => groups.slice(i + 1).map(h => [g, h] as const)).filter(([g, h]) => !cyclic([...groups.filter(x => x !== g && x !== h), [...g, ...h]]));
+    const pool = light.length ? pairs.filter(p => p.includes(lightest)) : pairs;
+    const [x, y] = ([...(pool.length ? pool : pairs)].sort((p, q) => couplings([q[0], q[1]]) - couplings([p[0], p[1]]) || w([...p[0], ...p[1]]) - w([...q[0], ...q[1]]))[0] ?? []);
+    if (!x || !y) return build([allIds], "single", `${last}; no safe merge, one worker`);
+    groups = [...groups.filter(g => g !== x && g !== y), [...x, ...y]];
+    notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
   }
-  return build(groups, groups.some((_, i) => bundleDeps(groups)[i]!.length) ? "dag" : "parallel", reason);
 
   function build(gs: string[][], strategy: Strategy, why: string): PlanResult {
     const bd = bundleDeps(gs);
@@ -264,13 +374,17 @@ export function planRequest(tasks: Candidate[], opts: PlanOptions): PlanResult {
     const locks = opts.locks ?? {};
     const pieces: Piece[] = [];
     const routing: PlanResult["routing"] = [];
+    const difficulty = gs.map(g => top(g.map(id => byId.get(id)!.difficulty)));
+    const risk = gs.map(g => top(g.map(id => byId.get(id)!.risk)));
     gs.forEach((g, i) => {
       const ts = topo(g).map(id => byId.get(id)!);
       const files = [...new Set(ts.flatMap(writes))];
       const readOnly = !files.length;
       const body = ts.map((t, k) => (ts.length > 1 ? `Step ${k + 1} (${t.title}): ` : "") + t.requirement).join("\n\n");
       const done = ts.map(t => t.done ?? t.deliverable).filter(Boolean).join("; ");
-      const lines = [body];
+      const contract = [...new Set(ts.map(t => t.contract).filter(Boolean))].join("\n\n");
+      const lines = [...(opts.shared ? [opts.shared] : []), `Your part of the request (verbatim):\n${body}`];
+      if (contract) lines.push(`Contract (exact, do not rename anything):\n${contract}`);
       if (done) lines.push(`Done when: ${done}`);
       lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
       const query = `${body} ${files.join(" ")}`;
@@ -278,8 +392,15 @@ export function planRequest(tasks: Candidate[], opts: PlanOptions): PlanResult {
       const servers = rank(opts.catalog?.servers, query).slice(0, MAX_SERVERS);
       if (skill) lines.push(`Skill to use: ${skill}`);
       if (servers.length) lines.push(`MCP servers: ${servers.join(", ")}`);
+      if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
       const agentType = readOnly ? "jev-explorer" : "jev-builder";
       const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
+      // the bundle is as hard as its hardest member: high difficulty or risk raises a builder's effort, both high also its model
+      const hi = (x?: Level) => x === "high";
+      if (!readOnly && (hi(difficulty[i]) || hi(risk[i]))) {
+        if (!locks.effort && !r.effort) r.effort = "high";
+        if (!locks.model && !r.model && hi(difficulty[i]) && hi(risk[i])) r.model = "opus";
+      }
       pieces.push({
         id: ids[i]!, title: ts.map(t => t.title).join(" + "), prompt: lines.join("\n\n"), agentType,
         ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }),
@@ -287,7 +408,7 @@ export function planRequest(tasks: Candidate[], opts: PlanOptions): PlanResult {
       });
       routing.push({ id: ids[i]!, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: r.reason });
     });
-    return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i]!, taskIds: topo(g), weight: w(g) })), pieces, routing, notes };
+    return { strategy, candidateStrategy, reason: why, bundles: gs.map((g, i) => ({ id: ids[i]!, taskIds: topo(g).flatMap(id => members.get(id) ?? [id]), weight: w(g), ...(difficulty[i] && { difficulty: difficulty[i] }), ...(risk[i] && { risk: risk[i] }) })), pieces, routing, notes };
   }
 }
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { readPlanState, savePlan } from "../src/claude-plan-state.ts";
+import { MARKER } from "../src/claude-gate.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), "jev-hookplan-"));
@@ -60,5 +61,19 @@ describe("prompt hook plan state", () => {
     expect(readPlanState("p6")?.plan?.id).toBe("p1");
     hook("ok go on", "p6");
     expect(readPlanState("p6")?.plan?.id).toBe("p1");
+  });
+  it("a routed prompt (leading marker) needs no plan, injects nothing and records routed:true once", () => {
+    const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout".`;
+    expect(hook(`  \n${text}`, "r1")).toBe("");
+    expect(needs("r1")).toBe(false);
+    const rows = readFileSync(join(temp, "jev-router", "events.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+    const mine = rows.filter(r => r.event === "route_context" && r.sessionId === "r1");
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ routed: true, needsPlan: false });
+  });
+  it("a marker in the middle of a prompt does not route; an ordinary complex prompt keeps the old plan path", () => {
+    const ctx = hook(`${spec}\n${MARKER}`, "r2");
+    expect(needs("r2")).toBe(true);
+    expect(ctx).toContain("register --file .jev-plan.json --session r2");
   });
 });

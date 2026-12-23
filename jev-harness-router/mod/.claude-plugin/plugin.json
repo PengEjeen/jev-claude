@@ -1,0 +1,6 @@
+{
+  "name": "jev-gate",
+  "version": "0.1.0",
+  "description": "Routes complex plain-text development prompts into the jev-fanout Workflow (request mode); everything else passes unchanged",
+  "author": { "name": "JEV" }
+}

@@ -4,7 +4,7 @@ import { CANDIDATE_SCHEMA, normalizeCandidates, planRequest, recoveryFor, type C
 
 const norm = (raw: unknown) => {
   const r = normalizeCandidates(raw);
-  if (!r.ok) throw new Error(r.error);
+  if (!r.ok) throw new Error(r.error.join("; "));
   return r;
 };
 const four = (size: Candidate["size"]) => ["alpha", "beta", "gamma", "delta"].map(n => ({ id: n, title: n, requirement: `Implement the ${n} module behaviour`, writes: [`src/${n}/`], size }));
@@ -25,8 +25,9 @@ describe("planRequest strategy", () => {
   });
   it("orders a reader after the writer of its file", () => {
     const p = plan([
-      { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "medium" },
-      { id: "B", title: "B", requirement: "use types", reads: ["src/types.ts"], writes: ["src/use.ts"], size: "medium" },
+      { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large" },
+      { id: "B", title: "B", requirement: "use types", reads: ["src/types.ts"], writes: ["src/use.ts"], size: "large" },
+      { id: "C", title: "C", requirement: "unrelated", writes: ["src/c/"], size: "large" },
     ]);
     expect(p.strategy).toBe("dag");
     expect(p.pieces.find(x => x.id === "B")!.dependsOn).toEqual(["A"]);
@@ -35,6 +36,7 @@ describe("planRequest strategy", () => {
     const p = plan([
       { id: "A", title: "A", requirement: "first", writes: ["src/x.ts"], size: "large" },
       { id: "B", title: "B", requirement: "second", writes: ["src/x.ts"], size: "large" },
+      { id: "C", title: "C", requirement: "unrelated", writes: ["src/c/"], size: "large" },
     ]);
     expect(p.strategy).toBe("dag");
     expect(p.pieces.find(x => x.id === "B")!.dependsOn).toEqual(["A"]);
@@ -62,22 +64,97 @@ describe("planRequest strategy", () => {
   });
 });
 
+describe("planRequest finish-time decision", () => {
+  const t = (id: string, size: Candidate["size"], extra: object = {}) => ({ id, title: id, requirement: `do ${id}`, writes: [`src/${id}/`], size, ...extra });
+  it("padding a requirement does not change weight or strategy", () => {
+    const mk = (pad: string) => ["a", "b", "c"].map(id => ({ id, title: id, requirement: `do ${id}${pad}`, writes: [`src/${id}/`] }));
+    for (const pad of [" ".repeat(3000), " filler".repeat(430)]) {
+      const base = plan(mk("")), padded = plan(mk(pad));
+      expect(padded.bundles.map(b => b.weight)).toEqual(base.bundles.map(b => b.weight));
+      expect([padded.strategy, padded.reason]).toEqual([base.strategy, base.reason]);
+    }
+    expect(plan([{ id: "a", title: "a", requirement: "x ".repeat(2000), writes: ["a/"] }]).bundles[0]!.weight).toBe(1);
+  });
+  it("derives a missing size from writes, dependencies, difficulty and risk only", () => {
+    const w = (extra: object) => plan([{ id: "a", title: "a", requirement: "r", ...extra }]).bundles[0]!.weight;
+    expect(w({ writes: ["a/"] })).toBe(1);
+    expect(w({ writes: ["a/"], difficulty: "high" })).toBe(3);
+    expect(w({ writes: ["a/"], difficulty: "high", risk: "high" })).toBe(8);
+    expect(w({ writes: ["1", "2", "3", "4", "5", "6"] })).toBe(8);
+    expect(w({ writes: ["a/", "b/", "c/"] })).toBe(3);
+  });
+  it("counts the whole chain as the critical path of a dag", () => {
+    const p = plan([t("A", "large"), t("B", "large", { dependsOn: ["A"] }), t("C", "large")]);
+    expect(p.strategy).toBe("dag");
+    expect(p.reason).toContain("total 24, critical path 16, 3 workers, 1 couplings: parallel finish 21 vs single 24");
+  });
+  it("a pure chain gains nothing from workers and collapses to one", () => {
+    const p = plan([t("A", "medium"), t("B", "medium", { dependsOn: ["A"] })]);
+    expect(p.strategy).toBe("single");
+    expect(p.reason).toContain("critical path 6");
+  });
+  it("shared files add integration cost: light bundles merge, heavy ones stay parallel", () => {
+    const light = plan([t("A", "medium", { shared: ["src/types.ts"] }), t("B", "medium", { shared: ["src/types.ts"] })]);
+    expect(light.strategy).toBe("single");
+    expect(light.reason).toContain("1 couplings");
+    const heavy = plan([t("A", "large", { shared: ["src/types.ts"] }), t("B", "large", { shared: ["src/types.ts"] })]);
+    expect(heavy.strategy).toBe("parallel");
+    expect(heavy.reason).toContain("1 couplings: parallel finish 11 vs single 16");
+  });
+  it("a contract one bundle consumes from another counts as a coupling", () => {
+    const p = plan([t("A", "large", { contract: "POST /x" }), t("B", "large", { dependsOn: ["A"] }), t("C", "large")]);
+    expect(p.reason).toContain("2 couplings");
+  });
+  it("one heavy and several tiny bundles collapse", () => {
+    const p = plan([t("A", "large"), t("b", "small"), t("c", "small")]);
+    expect(p.pieces).toHaveLength(1);
+    expect(["single", "delegate"]).toContain(p.strategy);
+  });
+  it("a merged bundle keeps the highest difficulty and risk of its members", () => {
+    const p = plan([t("A", "medium", { difficulty: "high", shared: ["s"] }), t("B", "medium", { risk: "medium", shared: ["s"] })]);
+    expect(p.pieces).toHaveLength(1);
+    expect(p.bundles[0]).toMatchObject({ difficulty: "high", risk: "medium" });
+    expect(p.pieces[0]!.effort).toBe("high");
+  });
+});
+
 describe("normalizeCandidates", () => {
-  it("breaks cycles, drops unknown deps, rejects unsafe paths, fixes ids", () => {
+  it("rejects unsafe paths, fixes ids, keeps valid deps", () => {
     const r = norm([
-      { id: "a", title: "a", requirement: "x", dependsOn: ["b", "ghost"], writes: ["/etc/passwd", "../up", "a/./b", "."] },
-      { id: "b", title: "b", requirement: "y", dependsOn: ["a"] },
-      { id: "a", title: "dup", requirement: "z" },
+      { id: "a", title: "a", requirement: "x", dependsOn: ["b"], writes: ["/etc/passwd", "../up", "a/./b", "."] },
+      { id: "b", title: "b", requirement: "y" },
       { id: "bad id!", title: "bad", requirement: "w" },
       { title: "nothing" },
     ]);
-    expect(r.tasks.map(t => t.id)).toEqual(["a", "b", "t3", "t4"]);
+    expect(r.tasks.map(t => t.id)).toEqual(["a", "b", "t3"]);
     expect(r.tasks[0]!.writes).toEqual(["a/b", "."]);
     expect(r.tasks[0]!.dependsOn).toEqual(["b"]);
-    expect(r.tasks[1]!.dependsOn).toEqual([]);
     expect(r.notes.join("\n")).toMatch(/unsafe writes path/);
-    expect(r.notes.join("\n")).toMatch(/cycle/);
-    expect(r.notes.join("\n")).toMatch(/unknown id/);
+  });
+  const fails = (raw: unknown) => {
+    const r = normalizeCandidates(raw);
+    if (r.ok) throw new Error("expected failure");
+    return r.error.join("\n");
+  };
+  it("repairs a prose dependsOn to the exact id and keeps the edge", () => {
+    const base = [{ id: "A-be", title: "Backend of A", requirement: "x" }, { id: "B", title: "B", requirement: "y" }];
+    const dep = (d: string) => norm([...base, { id: "C", title: "C", requirement: "z", dependsOn: [d] }]);
+    const r = dep("A-be contract only (POST /api/a)");
+    expect(r.tasks[2]!.dependsOn).toEqual(["A-be"]);
+    expect(r.notes.join()).toContain("A-be");
+    expect(dep("a-BE").tasks[2]!.dependsOn).toEqual(["A-be"]);
+    expect(dep("needs the output of B first").tasks[2]!.dependsOn).toEqual(["B"]);
+    expect(dep("Backend of A").tasks[2]!.dependsOn).toEqual(["A-be"]);
+  });
+  it("lists unresolved, ambiguous, self and cyclic dependencies and duplicate ids as errors", () => {
+    const t = (id: string, dependsOn: string[]) => ({ id, title: id, requirement: "r", dependsOn });
+    expect(fails([t("a", ["ghost thing"])])).toMatch(/a: dependsOn "ghost thing"/);
+    expect(fails([t("a", []), t("b", []), t("c", ["both of them: a, b"])])).toMatch(/c: dependsOn/);
+    expect(fails([t("a", ["a"])])).toMatch(/a: .*itself/);
+    const cyc = fails([t("a", ["b"]), t("b", ["c"]), t("c", ["a"]), t("d", ["nope"])]);
+    expect(cyc).toMatch(/cycle/);
+    expect(cyc).toMatch(/d: dependsOn "nope"/);
+    expect(fails([t("a", []), t("a", [])])).toMatch(/duplicate task id "a"/);
   });
   it("rejects an empty list", () => {
     expect(normalizeCandidates({ tasks: [] }).ok).toBe(false);
@@ -85,8 +162,45 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["deliverable", "dependsOn", "difficulty", "done", "id", "reads", "requirement", "risk", "shared", "size", "title", "writes"],
+      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "id", "reads", "requirement", "risk", "shared", "size", "title", "writes"],
     );
+  });
+});
+
+describe("feature bundles and worker prompt", () => {
+  const ft = (feature: string, layer: "be" | "fe", extra: object = {}) => ({
+    id: `${feature}-${layer}`, title: `${feature} ${layer}`, feature, size: "medium",
+    requirement: `REQ ${feature} ${layer}`, writes: [`${layer}/${feature}/`], contract: `POST /api/${feature} {name}`, ...extra,
+  });
+  const tickets = ["A", "B", "C", "D"].flatMap(f => [ft(f, "be"), ft(f, "fe", { dependsOn: [`${f}-be`] })]);
+  it("merges the tasks of one feature into one bundle; four features run parallel", () => {
+    const p = plan(tickets);
+    expect(p.strategy).toBe("parallel");
+    expect(p.pieces).toHaveLength(4);
+    expect(p.bundles[0]).toMatchObject({ taskIds: ["A-be", "A-fe"], weight: 6 });
+    expect(p.pieces[0]!.files.sort()).toEqual(["be/A", "fe/A"]);
+    expect(p.pieces[0]!.prompt).toContain("REQ A be");
+    expect(p.pieces[0]!.prompt).toContain("REQ A fe");
+    expect(p.pieces[0]!.prompt.match(/POST \/api\/A/g)).toHaveLength(1);
+  });
+  it("keeps edges between features and tasks without a feature as before", () => {
+    const p = plan([ft("A", "be", { size: "large" }), ft("B", "be", { dependsOn: ["A-be"], size: "large" }), { id: "x", title: "x", requirement: "solo", writes: ["x/"], size: "large" }]);
+    expect(p.pieces.find(x => x.title.includes("B be"))!.dependsOn).toEqual([p.pieces.find(x => x.title.includes("A be"))!.id]);
+    expect(p.pieces.find(x => x.id === "x")).toBeTruthy();
+  });
+  it("orders shared, requirement, contract, done and the requestFile sentence", () => {
+    const p = plan([ft("A", "be", { done: "tests pass" })], { shared: "SHARED RULE", requestFile: "/t/r.md" }).pieces[0]!.prompt;
+    const at = ["SHARED RULE", "Your part of the request (verbatim):\nREQ A be", "Contract (exact, do not rename anything):\nPOST /api/A {name}", "Done when: tests pass", "Edit only these files", "The complete original request is in /t/r.md; read it whenever a name, path or shape here is unclear instead of guessing."].map(x => p.indexOf(x));
+    expect(at.every(i => i >= 0)).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+    const bare = plan([{ id: "q", title: "q", requirement: "REQ Q", writes: ["q/"] }]).pieces[0]!.prompt;
+    expect(bare).not.toMatch(/Contract|complete original/);
+  });
+  it("returns shared from normalizeCandidates", () => {
+    expect(norm({ shared: " use camelCase ", tasks: [{ id: "a", title: "a", requirement: "r" }] }).shared).toBe("use camelCase");
+  });
+  it("keeps feature and contract on normalized tasks", () => {
+    expect(norm([{ id: "a", title: "a", requirement: "r", feature: "F", contract: "C" }]).tasks[0]).toMatchObject({ feature: "F", contract: "C" });
   });
 });
 
@@ -128,5 +242,34 @@ describe("purity", () => {
     expect(src).not.toMatch(/node:/);
     expect(src).not.toMatch(/process\./);
     expect(src).not.toMatch(/Date|Math\.random/);
+  });
+});
+
+describe("normalizeCandidates root", () => {
+  const abs = (root?: string) => ({ ...(root && { root }), tasks: [
+    { id: "a", title: "a", requirement: "do a", writes: ["/repo/src/a/"], size: "large" },
+    { id: "b", title: "b", requirement: "do b", reads: ["/repo"], writes: ["/repo/src/b/x.ts"], size: "large" },
+  ] });
+  it("strips the root from absolute paths with one note, and plans normally", () => {
+    const r = norm(abs("/repo/"));
+    expect(r.tasks[0]!.writes).toEqual(["src/a"]);
+    expect(r.tasks[1]!.reads).toEqual(["."]);
+    expect(r.notes.filter(n => n.includes("absolute"))).toHaveLength(1);
+    expect(planRequest(norm({ root: "/repo", tasks: [abs("/repo").tasks[0], { ...abs("/repo").tasks[1], reads: undefined }] }).tasks, { request: "(request stored in /t/r.md)" }).strategy).toBe("parallel");
+  });
+  it("still rejects absolute paths without a root, outside it, or with ..", () => {
+    expect(norm(abs()).tasks[0]!.writes).toBeUndefined();
+    expect(norm(abs("/other")).notes.join()).toContain("unsafe");
+    expect(norm({ root: "/repo", tasks: [{ id: "a", title: "a", requirement: "r", writes: ["/repo/../etc/x"] }] }).notes.join()).toContain("unsafe");
+  });
+  it("schema allows an optional string root", () => {
+    expect(CANDIDATE_SCHEMA.properties.root).toEqual({ type: "string" });
+    expect(CANDIDATE_SCHEMA.properties.shared).toEqual({ type: "string" });
+    expect(CANDIDATE_SCHEMA.required).toEqual(["tasks"]);
+  });
+  it("short or pointer request text still plans with skill/MCP from the requirement texts", () => {
+    const p = planRequest(norm([{ id: "a", title: "a", requirement: "build deploy pipeline automation", writes: ["ci/"], size: "large" }]).tasks,
+      { request: "(request stored in /t/r.md)", catalog: { skills: { "deploy-pipeline": "deploy pipeline automation" } } });
+    expect(p.pieces[0]!.prompt).toContain("Skill to use: deploy-pipeline");
   });
 });

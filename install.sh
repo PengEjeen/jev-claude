@@ -677,6 +677,85 @@ print("Restart Claude Code to apply changes.")
 PY
 }
 
+# The jev-gate mod (a Claude Code plugin in $ROOT/mod, served by a local marketplace). Optional: any
+# failure only warns. JEV_INSTALL_MOD=0 skips it. Only the plugin and marketplace this script added
+# (jev-gate@jev-local, pointing at $ROOT/mod) are ever removed.
+MOD_PLUGIN="jev-gate@jev-local"
+MOD_MARKET="jev-local"
+MOD_CONFIG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+MOD_ROOT_FILE="$MOD_CONFIG/jev-router/repo-root"
+
+# Prints installed, disabled or missing for the plugin.
+mod_plugin_state() {
+    CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin list --json 2>/dev/null | python3 -c '
+import json, sys
+for p in json.load(sys.stdin):
+    if p.get("id") == sys.argv[1]:
+        print("installed" if p.get("enabled") else "disabled")
+        break
+else:
+    print("missing")
+' "$MOD_PLUGIN" 2>/dev/null || echo missing
+}
+
+# Prints the directory of the marketplace named jev-local, or nothing.
+mod_market_path() {
+    CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin marketplace list --json 2>/dev/null | python3 -c '
+import json, sys
+print(next((m.get("path", "") for m in json.load(sys.stdin) if m.get("name") == sys.argv[1]), ""))
+' "$MOD_MARKET" 2>/dev/null || true
+}
+
+mod_install() {
+    [[ "${JEV_INSTALL_MOD:-1}" != "0" ]] || { echo "[JEV] Mod skipped (JEV_INSTALL_MOD=0)"; return 0; }
+    [[ -f "$ROOT/mod/.claude-plugin/marketplace.json" ]] || return 0  # a checkout without the mod
+    command -v claude >/dev/null || { echo "[JEV] warning: Claude CLI not found; jev-gate mod not installed"; return 0; }
+    local market current=1
+    market="$(mod_market_path)"
+    if [[ -n "$market" && "$market" != "$ROOT/mod" ]]; then
+        echo "[JEV] warning: marketplace $MOD_MARKET already points to $market; jev-gate mod not installed"
+        return 0
+    fi
+    if [[ -z "$market" ]]; then
+        CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin marketplace add "$ROOT/mod" --scope user >/dev/null 2>&1 \
+            || { echo "[JEV] warning: could not add marketplace $MOD_MARKET; jev-gate mod not installed"; return 0; }
+        echo "[JEV] Added marketplace: $MOD_MARKET"; current=0
+    fi
+    if [[ "$(mod_plugin_state)" == "missing" ]]; then
+        CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin install "$MOD_PLUGIN" --scope user >/dev/null 2>&1 \
+            || { echo "[JEV] warning: could not install $MOD_PLUGIN"; return 0; }
+        echo "[JEV] Installed mod: $MOD_PLUGIN"; current=0
+    fi
+    # Read by the mod: an installed plugin may run from a copy, so it cannot find the checkout by location.
+    if [[ "$(cat "$MOD_ROOT_FILE" 2>/dev/null)" != "$ROOT" ]]; then
+        mkdir -p "$(dirname "$MOD_ROOT_FILE")" && printf '%s\n' "$ROOT" > "$MOD_ROOT_FILE" && chmod 644 "$MOD_ROOT_FILE" \
+            || { echo "[JEV] warning: could not write $MOD_ROOT_FILE"; return 0; }
+        echo "[JEV] Wrote repo-root: $MOD_ROOT_FILE"; current=0
+    fi
+    [[ "$current" == "0" ]] || echo "[JEV] Current mod: $MOD_PLUGIN"
+}
+
+mod_uninstall() {
+    command -v claude >/dev/null || { [[ ! -f "$MOD_ROOT_FILE" ]] || echo "[JEV] warning: Claude CLI not found; jev-gate mod left in place"; return 0; }
+    if [[ "$(mod_plugin_state)" != "missing" ]] && [[ "$(mod_market_path)" == "$ROOT/mod" ]]; then
+        CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin uninstall "$MOD_PLUGIN" --scope user >/dev/null 2>&1 \
+            && echo "[JEV] Removed mod: $MOD_PLUGIN" || echo "[JEV] warning: could not remove $MOD_PLUGIN"
+    fi
+    if [[ "$(mod_market_path)" == "$ROOT/mod" ]]; then
+        CLAUDE_CONFIG_DIR="$MOD_CONFIG" claude plugin marketplace remove "$MOD_MARKET" >/dev/null 2>&1 \
+            && echo "[JEV] Removed marketplace: $MOD_MARKET" || echo "[JEV] warning: could not remove marketplace $MOD_MARKET"
+    fi
+    if [[ -f "$MOD_ROOT_FILE" ]]; then rm -f "$MOD_ROOT_FILE" && echo "[JEV] Removed repo-root"; fi
+}
+
+mod_status() {
+    local state=missing
+    command -v claude >/dev/null && [[ "$(mod_market_path)" == "$ROOT/mod" ]] && state="$(mod_plugin_state)"
+    case "$state" in installed) state=OK ;; disabled) state=DISABLED ;; *) state=MISSING ;; esac
+    echo "jev-gate mod: $state"
+    echo "jev-gate repo-root: $(cat "$MOD_ROOT_FILE" 2>/dev/null || echo MISSING)"
+}
+
 case "$ACTION" in
     install|update)
         command -v node >/dev/null || {
@@ -768,7 +847,7 @@ sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p i
         done
         ;;
 
-    sync-agents|uninstall|status)
+    sync-agents|uninstall|status|mod)
         ;;
 
     stats)
@@ -776,9 +855,16 @@ sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p i
         ;;
 
     *)
-        echo "Usage: $0 [install|update|sync-agents|uninstall|status|stats]"
+        echo "Usage: $0 [install|update|sync-agents|uninstall|status|mod|stats]"
         exit 1
         ;;
 esac
 
-jev_python
+# `mod` installs only the jev-gate mod (install runs it too).
+[[ "$ACTION" == "mod" ]] || jev_python
+
+case "$ACTION" in
+    install|update|mod) mod_install ;;
+    uninstall) mod_uninstall ;;
+    status) mod_status ;;
+esac

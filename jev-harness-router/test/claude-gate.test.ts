@@ -1,0 +1,178 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+
+const temp = mkdtempSync(join(tmpdir(), "jev-gate-"));
+process.env.CLAUDE_CONFIG_DIR = join(temp, "cfg");
+const { gate, MARKER, isRouted, forbidsDelegation, isShortContinuation, needsScopeAnalysis } = await import("../src/claude-gate.ts");
+afterAll(() => rmSync(temp, { recursive: true, force: true }));
+
+const filler = "Keep the existing behaviour for current callers, update the matching tests, and make sure the error messages stay readable for the people on call. ";
+const ticket = (n: number, dir: string) => `## Ticket ${n}: ${dir} work\n\nImplement a new endpoint in \`${dir}/service.ts\` and add validation in \`${dir}/schema.ts\`. ${filler.repeat(4)}\n\n`;
+const complex = ticket(1, "src/billing") + ticket(2, "src/reports");
+const plain = `Please add pagination to the invoice list in src/billing/list.ts and update the matching tests, then also write a CSV export for the reports page in src/reports/export.ts. ${filler.repeat(5)}`;
+const dir = () => mkdtempSync(join(temp, "cwd-"));
+
+describe("gate: pass reasons", () => {
+  const base = () => ({ prompt: complex, cwd: dir() });
+  const cases: [string, Partial<Parameters<typeof gate>[0]>, string][] = [
+    ["JEV_DISABLED", { env: { JEV_DISABLED: "1" } }, "jev-disabled"],
+    ["JEV_REQUEST_MODE=0", { env: { JEV_REQUEST_MODE: "0" } }, "request-mode-off"],
+    ["workflows disabled", { env: { CLAUDE_CODE_DISABLE_WORKFLOWS: "1" } }, "workflows-disabled"],
+    ["slash prompt", { prompt: "/review something" }, "slash-command"],
+    ["command set", { command: { name: "x" } }, "slash-command"],
+    ["plugin origin", { origin: { kind: "plugin", name: "p" } }, "origin-plugin"],
+    ["task notification", { origin: { kind: "task-notification" } }, "origin-task-notification"],
+    ["marker", { prompt: `${MARKER} ${complex}` }, "own-marker"],
+    ["attachments", { hasAttachments: true }, "attachments"],
+    ["short question", { prompt: "How does the retry option work in src/api.ts?" }, "read-only"],
+    ["analysis only", { prompt: `Analyze the whole codebase and describe how login, sessions and tokens interact. ${"Look at the call paths between the modules and explain the data flow in detail. ".repeat(8)}` }, "not-complex"],
+    ["read-only ban", { prompt: `${plain} Do not modify any files, read-only please.` }, "read-only"],
+    ["no delegation", { prompt: `${plain} Do not use subagents.` }, "no-delegation"],
+  ];
+  it.each(cases)("%s passes", (_name, patch, why) => {
+    const input = { ...base(), ...patch };
+    const r = gate(input);
+    expect(r.action).toBe("pass");
+    expect(r.why).toBe(why);
+    expect(existsSync(join(input.cwd, ".jev"))).toBe(false);
+  });
+
+  it("a long question passes", () => {
+    expect(gate({ prompt: `${plain} Which of these should I do first?`, cwd: dir() }).action).toBe("pass");
+  });
+});
+
+describe("gate: workflow", () => {
+  it("routes a short two-ticket prompt: length does not decide complexity", () => {
+    const prompt = "Please do two tickets.\n\nTicket A (billing): add applyDiscount to `src/billing/service.ts` and update `src/billing/service.test.ts`.\n\nTicket B (reports): add summarize to `src/reports/summary.ts` and write `src/reports/summary.test.ts`.\n";
+    expect(prompt.length).toBeLessThan(700);
+    expect(gate({ prompt, cwd: dir() }).action).toBe("workflow");
+    expect(gate({ prompt: "Add applyDiscount to src/billing/service.ts and add summarize to src/reports/summary.ts", cwd: dir() }).action).toBe("workflow");
+  });
+
+  it("saves a multi-ticket prompt verbatim with mode 0600", () => {
+    const cwd = dir();
+    const r = gate({ prompt: complex, cwd });
+    expect(r.action).toBe("workflow");
+    if (r.action !== "workflow") return;
+    const abs = join(cwd, r.requestFile);
+    expect(readFileSync(abs, "utf8")).toBe(complex);
+    expect(statSync(abs).mode & 0o777).toBe(0o600);
+    expect(r.requestFile).toMatch(/^\.jev\/requests\/[0-9a-z]+-[0-9a-f]{8}\.md$/);
+    expect(r.text.startsWith(MARKER)).toBe(true);
+    expect(r.text).toContain(`"requestFile":"${r.requestFile}"`);
+    expect(r.text).toContain('"jev-fanout"');
+    expect(r.text).not.toContain("Ticket 1");
+  });
+
+  it("routes a plain natural-language request without headings", () => {
+    const cwd = dir();
+    const r = gate({ prompt: plain, cwd });
+    expect(r.action).toBe("workflow");
+  });
+
+  it("removes request files older than 24 h", () => {
+    const cwd = dir();
+    const requests = join(cwd, ".jev/requests");
+    mkdirSync(requests, { recursive: true });
+    const old = join(requests, "old.md");
+    writeFileSync(old, "x");
+    const day2 = new Date(Date.now() - 48 * 3600 * 1000);
+    utimesSync(old, day2, day2);
+    const fresh = join(requests, "fresh.md");
+    writeFileSync(fresh, "y");
+    gate({ prompt: complex, cwd });
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+
+  it("records telemetry without the prompt text", () => {
+    gate({ prompt: complex, cwd: dir() });
+    const log = readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "jev-router", "events.jsonl"), "utf8");
+    expect(log).toContain('"event":"gate"');
+    expect(log).not.toContain("billing");
+  });
+});
+
+describe("gate: never throws", () => {
+  it("passes with why=error on bad input", () => {
+    const blocker = join(dir(), "file");
+    writeFileSync(blocker, "");
+    // cwd is a file, so .jev cannot be created
+    expect(gate({ prompt: complex, cwd: blocker })).toEqual({ action: "pass", why: "error" });
+    expect(gate({ prompt: undefined as unknown as string, cwd: "/nonexistent" }).action).toBe("pass");
+    expect(gate(null as never).action).toBe("pass");
+  });
+});
+
+describe("shared decision helpers", () => {
+  it("isRouted counts only a leading marker", () => {
+    expect(isRouted(`  \n${MARKER} x`)).toBe(true);
+    expect(isRouted(`x ${MARKER}`)).toBe(false);
+  });
+  it("forbidsDelegation", () => {
+    expect(forbidsDelegation("do it yourself, do not use subagents")).toBe(true);
+    expect(forbidsDelegation("add a button")).toBe(false);
+  });
+  it("isShortContinuation", () => {
+    const vague = { strategy: "undecided", confidence: "low" } as const;
+    expect(isShortContinuation("ok go on", vague)).toBe(true);
+    expect(isShortContinuation("fix the login bug", vague)).toBe(false);
+    expect(isShortContinuation("ok go on", { strategy: "direct", confidence: "high" })).toBe(false);
+  });
+});
+
+describe("gate: simple passes, unknown scope routes", () => {
+  const passes = [
+    "Rename the variable a to alpha in src/billing/service.ts",
+    "Add applyDiscount(amount, pct) to src/billing/service.ts",
+    "Fix the typo in README.md",
+    "Replace foo with bar in all files under src/",
+    "what does applyDiscount do?",
+    "ok proceed",
+    "계속해",
+  ];
+  const routes = [
+    "Debug the slow checkout page",
+    "Optimize the report export",
+    "결제 화면 성능 개선해줘",
+    "Add a login button to the header",
+    "로그인 버그 고쳐줘",
+    "Fix the flaky checkout tests",
+    "Refactor the auth module",
+    "Add applyDiscount to src/billing/service.ts and add summarize to src/reports/summary.ts",
+  ];
+  it.each(passes)("passes: %s", p => {
+    const r = gate({ prompt: p, cwd: dir() });
+    expect(r.action).toBe("pass");
+    expect(r.why).toMatch(/^(simple|not-complex|question|read-only)/);
+  });
+  it.each(routes)("routes: %s", p => {
+    const r = gate({ prompt: p, cwd: dir() });
+    expect(r.action).toBe("workflow");
+    expect(r.why).toMatch(/^(scope unknown|complex)/);
+  });
+  it("routes the labeled two-ticket prompt", () => {
+    const prompt = "Please do two tickets.\n\nTicket A (billing): add applyDiscount to `src/billing/service.ts`.\n\nTicket B (reports): add summarize to `src/reports/summary.ts`.\n";
+    expect(gate({ prompt, cwd: dir() }).why).toMatch(/^complex/);
+  });
+  it("text length decides nothing", () => {
+    const pad = " ".repeat(3000);
+    for (const p of routes) expect(gate({ prompt: p + pad, cwd: dir() }).action).toBe("workflow");
+    for (const p of passes) expect(gate({ prompt: p + pad, cwd: dir() }).action).toBe("pass");
+  });
+  it("needsScopeAnalysis is pure and reports why", () => {
+    const d = { complex: false, strategy: "undecided", confidence: "low", reason: "unclear" } as never;
+    expect(needsScopeAnalysis("Add a login button to the header", d).route).toBe(true);
+    expect(needsScopeAnalysis("ok proceed", d).route).toBe(false);
+  });
+  it("no text-length comparison in the decision code", () => {
+    const src = readFileSync(new URL("../src/claude-gate.ts", import.meta.url), "utf8");
+    const body = src.slice(src.indexOf("export function needsScopeAnalysis"), src.indexOf("function cleanup"));
+    const strat = readFileSync(new URL("../src/claude-strategy.ts", import.meta.url), "utf8");
+    const helper = strat.slice(strat.indexOf("export function simpleEvidence"), strat.indexOf("export function pickStrategy"));
+    for (const code of [body, helper]) { expect(code.length).toBeGreaterThan(50); expect(code).not.toMatch(/\.length\s*[<>]/); }
+  });
+});

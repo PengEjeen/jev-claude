@@ -6,6 +6,7 @@ import { banKey } from "../src/claude-ban.ts";
 import { writeTurn } from "../src/claude-turn.ts";
 import { beginPlanTurn } from "../src/claude-plan-state.ts";
 import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
+import { isRouted, needsPlanFor } from "../src/claude-gate.ts";
 import { statSync } from "node:fs";
 import { boardDisabled, formatEntries, openItems } from "./board-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -61,6 +62,13 @@ async function main() {
 
   const cwd = input.cwd ?? process.cwd();
 
+  // The mod already routed this prompt to the workflow: no plan, no policy text.
+  if (isRouted(prompt)) {
+    try { beginPlanTurn(sessionId, cwd, false); } catch { /* never fails on plan state */ }
+    record("route_context", { sessionId, injectedChars: 0, routed: true, complex: false, needsPlan: false });
+    return;
+  }
+
   const { route, agent, codexMode, pluginAgent, recommendation, readOnly, reason, disableQa, djangoReview, banned } = await routeClaudeTask(
     prompt,
     cwd,
@@ -81,13 +89,7 @@ async function main() {
     || (!codexMode && !readOnly && !djangoReview && !disableQa && process.env.JEV_CODEX_DISABLED !== "1");
 
   const decision = pickStrategy(prompt, { readOnly });
-  // shortcut: local copy of the strategy action-verb test; export it from claude-strategy.ts if the lists drift.
-  const unclear = decision.strategy === "undecided" && decision.confidence === "low" && prompt.length <= 60
-    && !/\b(?:add|implement|create|fix|write|update|refactor|migrate|remove|rename|replace|convert|build)\b|구현|추가|수정|만들|작성|리팩|변경|고쳐|고치|바꿔/i.test(prompt);
-  // true: confirm a plan before the first edit; false: nothing wanted now; null: short continuation, keep the earlier state.
-  // shortcut: keyword test for "no delegation" (no shared signal exists); a missed phrase only costs one plan question.
-  const noDelegation = /\b(?:do not|don't|dont|never|without|no)\s+(?:use\s+|call\s+|spawn\s+)?(?:any\s+)?(?:sub-?agents?|delegat\w*|workers?|agents?)\b|위임\s*(?:하지|금지)|에이전트[^.\n]{0,12}(?:쓰지|사용하지|말고)/i.test(prompt);
-  const needsPlan = readOnly || banned || noDelegation ? false : decision.complex ? true : unclear ? null : false;
+  const needsPlan = needsPlanFor({ prompt, readOnly, banned, complex: decision.complex, decision });
   try { beginPlanTurn(sessionId, cwd, needsPlan); } catch { /* the prompt hook never fails on plan state */ }
   const decided = strategyLine(decision);
   const direct = decided !== undefined && decision.strategy === "direct";

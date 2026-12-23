@@ -1,0 +1,7 @@
+{
+  "name": "jev-local",
+  "owner": { "name": "JEV" },
+  "plugins": [
+    { "name": "jev-gate", "source": "./", "description": "Routes complex plain-text development prompts into the jev-fanout Workflow" }
+  ]
+}

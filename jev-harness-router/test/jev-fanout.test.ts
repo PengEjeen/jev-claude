@@ -135,22 +135,24 @@ describe("jev-fanout agents and prompts", () => {
     expect(calls[0]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:a-->");
     expect(calls[1]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:b-->");
   });
-  it("gives a dependent only the dependency's summary, files and checks, capped at 2000 total", async () => {
+  it("gives a dependent the dependency's summary, files, checks and contract, capped at 4000 total and 1200 per contract", async () => {
     const calls: Calls = [];
     const long = "x".repeat(5000);
     await run({ pieces: [
       w("a", ["a"]), w("b", ["b"]), w("c", ["c"]), w("d", ["d"]), w("e", ["e"]),
       w("z", ["z"], { dependsOn: ["a", "b", "c", "d", "e"] }),
-    ] }, { calls, reply: l => l === "a" ? okR("a", { summary: "use fnA", files: ["a.ts"], checks: [{ cmd: "npm test", pass: true }], followups: ["SECRETFOLLOW"] }) : okR(l, { summary: long }) });
+    ] }, { calls, reply: l => l === "a" ? okR("a", { summary: "use fnA", files: ["a.ts"], checks: [{ cmd: "npm test", pass: true }], followups: ["SECRETFOLLOW"], contract: `POST /a {id}${"c".repeat(3000)}` }) : okR(l, { summary: long, contract: long }) });
     const z = calls.find(c => c.opts.label === "z")!.prompt;
     expect(z).toContain("use fnA");
     expect(z).toContain("files: a.ts");
     expect(z).toContain("npm test:pass");
     expect(z).not.toContain("SECRETFOLLOW");
-    expect(z).toContain("trimmed to 2000 chars");
+    expect(z).toContain("contract: POST /a {id}");
+    expect(z).not.toContain("c".repeat(1200));
+    expect(z).toContain("trimmed to 4000 chars");
     const injected = z.slice(z.indexOf("Facts from"), z.indexOf("Edit only"));
-    expect(injected.length).toBeLessThan(2000 + 200);
-    expect(injected).not.toContain("x".repeat(601));
+    expect(injected.length).toBeLessThan(4000 + 200);
+    expect(injected).not.toContain("x".repeat(1201));
   });
 });
 
@@ -221,9 +223,9 @@ describe("jev-fanout source", () => {
 // Request mode runs against a stub of the bundled core, so these tests do not depend on src/workflow-core.ts.
 const STUB = `var JEV = {
   CANDIDATE_SCHEMA: { type: 'object', title: 'stub' },
-  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'] } : { ok: false, error: 'bad' },
+  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], shared: raw.shared } : { ok: false, error: ['bad', 'worse'] },
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
-    pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement, agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
+    pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.shared ? ' [shared:' + o.shared + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
   recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', effort: 'high', reason: 'capability gap' } : { retry: false, reason: 'env' },
 };`;
 const reqSrc = src.replace(/\/\/ <jev-core:begin>[\s\S]*?\/\/ <jev-core:end>/, () => STUB);
@@ -247,7 +249,7 @@ describe("jev-fanout request mode", () => {
     expect(events).not.toContain("end:a");
     g.open();
     const out = await p;
-    expect(calls[0]!.opts).toMatchObject({ label: "plan", phase: "Plan", agentType: "jev-explorer", effort: "medium", schema: { title: "stub" } });
+    expect(calls[0]!.opts).toMatchObject({ label: "plan", phase: "Plan", agentType: "jev-explorer", model: "sonnet", effort: "medium", schema: { title: "stub" } });
     expect(calls[0]!.prompt.startsWith("build X")).toBe(true);
     expect(out.plan).toMatchObject({ strategy: "parallel", reason: "stub", notes: ["n1"] });
     expect(st(out.results)).toEqual({ a: "ok", b: "ok" });
@@ -258,12 +260,63 @@ describe("jev-fanout request mode", () => {
     expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
     expect(out.plan.strategy).toBe("single");
   });
-  it.each([["null", null], ["invalid", { tasks: [] }]])("a %s planner result falls back to one builder with the whole request", async (_n, plan) => {
+  it("a null planner result falls back to one builder with the whole request, without a second planner call", async () => {
     const calls: Calls = [];
-    const out: Req = await runReq({ request: "do it all" }, { calls, plan });
-    expect(out.plan).toMatchObject({ strategy: "single", reason: "planner returned no usable candidates" });
+    const out: Req & { plan: { planner: { attempts: number } } } = await runReq({ request: "do it all" }, { calls, plan: null });
+    expect(out.plan).toMatchObject({ strategy: "single", reason: "planner returned no usable candidates", planner: { ok: false, attempts: 1 } });
     expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
     expect(calls[1]!.prompt).toContain("do it all");
+  });
+  it("invalid candidates: one corrected planner call, then the single fallback with the errors and no piece from the list", async () => {
+    const calls: Calls = [];
+    const out: Req & { plan: { errors: string[]; planner: { ok: boolean; attempts: number } } } = await runReq({ request: "do it all" }, { calls, plan: { tasks: [], junk: task("ghost") } });
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-explorer", "jev-builder"]);
+    expect(calls[2]!.opts.label).not.toBe("plan");
+    expect(calls[1]!.prompt).toContain("your previous answer was invalid: bad; worse; return a corrected list");
+    expect(calls[1]!.prompt.startsWith(calls[0]!.prompt)).toBe(true);
+    expect(calls[2]!.opts.agentType).toBe("jev-builder");
+    expect(calls[2]!.prompt).toContain("do it all");
+    expect(calls[2]!.prompt).not.toContain("ghost");
+    expect(out.plan.errors).toEqual(["bad", "worse"]);
+    expect(out.plan.reason).toContain("candidates invalid");
+    expect(out.plan.planner).toMatchObject({ ok: false, attempts: 2 });
+    expect(out.results).toHaveLength(1);
+  });
+  it("a corrected second answer is used (attempts 2); a null second answer falls back with the first errors", async () => {
+    let n = 0;
+    const mk = (second: unknown) => new AsyncFunction("args", "agent", "parallel", "log", reqSrc)({ request: "r" },
+      async (_p: string, o: Opts) => o.label === "plan" ? (n++ === 0 ? { tasks: [] } : second) : okR(o.label), () => {}, () => {});
+    const good = await mk({ tasks: [task("a")] });
+    expect(good.plan).toMatchObject({ strategy: "single", planner: { ok: true, attempts: 2 } });
+    expect(good.plan.errors).toBeUndefined();
+    n = 0;
+    const none = await mk(null);
+    expect(none.plan).toMatchObject({ errors: ["bad", "worse"], planner: { ok: false, attempts: 2 } });
+    expect(none.plan.reason).toContain("candidates invalid");
+  });
+  it("hands shared text and the requestFile path to planRequest", async () => {
+    const calls: Calls = [];
+    await runReq({ requestFile: "/t/r.md" }, { calls, plan: { shared: "NO RENAMES", tasks: [task("a")] } });
+    expect(calls[1]!.prompt).toContain("[shared:NO RENAMES] [file:/t/r.md]");
+  });
+  it("the planner prompt asks for feature grouping, verbatim copying and own-list dependsOn", async () => {
+    for (const a of [{ request: "x" }, { requestFile: "/t/r.md" }]) {
+      const calls: Calls = [];
+      await runReq(a, { calls });
+      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared"]) expect(calls[0]!.prompt, t).toContain(t);
+    }
+  });
+  it("a dependent receives the predecessor's contract", async () => {
+    const calls: Calls = [];
+    await runReq({ request: "x" }, { calls, plan: { tasks: [task("a"), task("c", { dependsOn: ["a"] })] }, reply: l => okR(l, { contract: "GET /a -> {id:number}" }) });
+    expect(calls.find(c => c.opts.label === "c")!.prompt).toContain("contract: GET /a -> {id:number}");
+  });
+  it("the worker result schema describes an optional contract string", async () => {
+    const calls: Calls = [];
+    await runReq({ pieces: [w("a", ["a"])] }, { calls });
+    const sch = calls[0]!.opts.schema as { properties: { contract: { type: string; description: string } }; required: string[] };
+    expect(sch.properties.contract).toMatchObject({ type: "string", description: expect.stringContaining("exact endpoints, field names and response shapes") });
+    expect(sch.required).not.toContain("contract");
   });
   it("a thrown planner error falls back the same way", async () => {
     const out: Req = await new AsyncFunction("args", "agent", "parallel", "log", reqSrc)({ request: "r" },
@@ -289,15 +342,59 @@ describe("jev-fanout request mode", () => {
     const out: Req = await runReq({ request: "x" }, { plan: { tasks: [task("a"), task("c", { dependsOn: ["a"] })] }, reply: l => l === "a" ? { ok: false, summary: "capability" } : okR(l) });
     expect(st(out.results)).toEqual({ a: "failed", c: "held" });
   });
-  it("forwards model and effort locks to the planner and the planned pieces", async () => {
+  it("forwards model and effort locks to the planner and the planned pieces; the planner defaults to sonnet", async () => {
     const calls: Calls = [];
     await runReq({ request: "x", model: "haiku", effort: "low" }, { calls });
     expect(calls.every(c => c.opts.model === "haiku" && c.opts.effort === "low")).toBe(true);
   });
   it("pieces mode keeps its plain array and never calls the planner", async () => {
     const calls: Calls = [];
-    const out = await runReq({ request: "ignored", pieces: [w("a", ["a"])] }, { calls });
+    const out = await runReq({ pieces: [w("a", ["a"])] }, { calls });
     expect(Array.isArray(out)).toBe(true);
     expect(calls.map(c => c.opts.label)).toEqual(["a"]);
+  });
+  it("two of request, requestFile and pieces is an error before anything runs", async () => {
+    const calls: Calls = [];
+    for (const a of [{ request: "x", pieces: [w("a", ["a"])] }, { requestFile: "/t/r.md", pieces: [w("a", ["a"])] }, { request: "x", requestFile: "/t/r.md" }])
+      await expect(runReq(a, { calls })).rejects.toThrow("exactly one of");
+    await expect(runReq({ requestFile: "  " })).rejects.toThrow("non-empty");
+    expect(calls).toEqual([]);
+  });
+  it("request mode reports plan.source and plan.planner", async () => {
+    const out: Req & { plan: { source: string; planner: unknown } } = await runReq({ request: "x", model: "haiku" });
+    expect(out.plan).toMatchObject({ source: "request", planner: { agentType: "jev-explorer", model: "haiku", ok: true, attempts: 1 } });
+    const nul: typeof out = await runReq({ request: "x" }, { plan: null });
+    expect(nul.plan).toMatchObject({ planner: { model: "sonnet", ok: false } });
+  });
+});
+
+describe("jev-fanout requestFile mode", () => {
+  const PATH = "/tmp/jev/req-1.md";
+  it("tells the planner to read the file, asks for root and relative paths, and plans with a pointer text", async () => {
+    const calls: Calls = [];
+    const out: Req & { plan: { source: string } } = await runReq({ requestFile: PATH }, { calls });
+    const p = calls[0]!.prompt;
+    expect(p.startsWith(`The user's request is stored in the file ${PATH}. Read that whole file first`)).toBe(true);
+    expect(p).toContain("only source of the request");
+    expect(p).toContain("Return root");
+    expect(p).toContain("repository-relative");
+    expect(out.plan.source).toBe("requestFile");
+    expect(JSON.stringify(out)).not.toContain("request stored in");
+    expect(st(out.results)).toEqual({ a: "ok", b: "ok" });
+  });
+  it.each([["null", null], ["invalid", { tasks: [] }]])("a %s planner result falls back to a builder that reads the file", async (_n, plan) => {
+    const calls: Calls = [];
+    const out: Req & { plan: { source: string; planner: { ok: boolean } } } = await runReq({ requestFile: PATH }, { calls, plan });
+    expect(out.plan).toMatchObject({ strategy: "single", source: "requestFile", planner: { ok: false } });
+    const b = calls.at(-1)!;
+    expect(b.opts.agentType).toBe("jev-builder");
+    expect(b.prompt.startsWith(`Read ${PATH} first: it holds the full request. Carry it out.`)).toBe(true);
+    expect(b.prompt).toContain("Edit only these files: .");
+  });
+});
+
+describe("jev-fanout source", () => {
+  it("has no node:, process. or Date", () => {
+    expect(src).not.toMatch(/node:|process\.|\bDate\b(?!\.now)/);
   });
 });
