@@ -174,6 +174,19 @@ describe("gate: simple passes, unknown scope routes", () => {
     expect(r.text).toContain("call no jev-builder");
     expect(r.text).toContain("each result row status");
   });
+  it("after a worker plan the lead checks only what the workers left unverified, with no extra agent", () => {
+    const r = gate({ prompt: "Can you add a login button to the header?", cwd: dir() });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    expect(r.text).toContain("already verified");
+    expect(r.text).toContain("no row reports as tested");
+    expect(r.text).toContain("interfaces between the pieces");
+    expect(r.text).toContain("rerun only the tests related to the fix");
+    expect(r.text).toContain("no reviewer or other verification agent");
+    expect(r.text).toContain("what you checked and what you fixed");
+    expect(r.text).not.toContain("Nothing else");
+    expect(r.text.startsWith(MARKER)).toBe(true);
+    expect(r.text.match(/Call the Workflow tool/g)).toHaveLength(1);
+  });
   it("routes the labeled two-ticket prompt", () => {
     const prompt = "Please do two tickets.\n\nTicket A (billing): add applyDiscount to `src/billing/service.ts`.\n\nTicket B (reports): add summarize to `src/reports/summary.ts`.\n";
     expect(gate({ prompt, cwd: dir() }).why).toMatch(/^complex/);

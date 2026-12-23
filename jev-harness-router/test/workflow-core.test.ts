@@ -23,6 +23,34 @@ describe("planRequest strategy", () => {
     expect(p.pieces).toEqual([]);
     for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.handoff!.text).toContain(`Implement the ${n} module behaviour`);
   });
+  it("gives each worker the findings of its own task, or the shared ones cut at a line end", () => {
+    const own = plan([
+      { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large", findings: "types live in src/types.ts, FACT-A" },
+      { id: "B", title: "B", requirement: "unrelated", writes: ["src/c/"], size: "large", findings: "c module uses zod, FACT-B" },
+    ], { findings: "SHARED-FACT" });
+    expect(own.pieces.find(x => x.id === "A")!.prompt).toContain("FACT-A");
+    expect(own.pieces.find(x => x.id === "A")!.prompt).not.toContain("FACT-B");
+    expect(own.pieces.find(x => x.id === "A")!.prompt).not.toContain("SHARED-FACT");
+    const shared = plan([
+      { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large" },
+      { id: "B", title: "B", requirement: "unrelated", writes: ["src/c/"], size: "large" },
+    ], { findings: `${"line of facts\n".repeat(200)}LAST-LINE` });
+    const pr = shared.pieces[0]!.prompt;
+    expect(pr).toContain("line of facts");
+    expect(pr).toContain("[cut:");
+    expect(pr).not.toContain("LAST-LINE");
+    expect(pr.endsWith("\n")).toBe(false);
+  });
+  it("keeps findings of merged feature tasks together", () => {
+    const p = plan([
+      { id: "A1", title: "A1", requirement: "backend", writes: ["a/api.py"], size: "large", feature: "fa", findings: "FACT-API" },
+      { id: "A2", title: "A2", requirement: "frontend", writes: ["a/ui.tsx"], size: "large", feature: "fa", findings: "FACT-UI" },
+      { id: "B", title: "B", requirement: "unrelated", writes: ["b/"], size: "large" },
+    ]);
+    const prompt = p.pieces.find(x => x.title.includes("A1"))!.prompt;
+    expect(prompt).toContain("FACT-API");
+    expect(prompt).toContain("FACT-UI");
+  });
   it("orders a reader after the writer of its file", () => {
     const p = plan([
       { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large" },
@@ -208,7 +236,7 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "id", "reads", "requirement", "risk", "shared", "size", "title", "writes"],
+      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "reads", "requirement", "risk", "shared", "size", "title", "writes"],
     );
   });
 });

@@ -3,7 +3,7 @@ import { classifyFailure, routeModel } from "./claude-model-route.ts";
 
 export type Size = "small" | "medium" | "large";
 export type Level = "low" | "medium" | "high";
-export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string };
+export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string; findings?: string };
 export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[] };
 export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
@@ -24,6 +24,8 @@ const LARGE_WRITES = 6; // files written suggesting a large task when size is mi
 const SMALL_WRITES = 2; // at or below this many files (no dependencies, not hard) a task is small when size is missing
 const MIN_RANK_SCORE = 2; // distinct shared words needed before a skill or server line is added
 const MAX_SERVERS = 2;
+const FALLBACK_FINDINGS = 1500; // shared findings given to a worker when the planner gave none for its task, cut at a line end
+const cutAtLine = (s: string, max: number) => { if (s.length <= max) return s; const c = s.slice(0, max); const i = c.lastIndexOf("\n"); return `${(i > max / 2 ? c.slice(0, i) : c).trimEnd()}\n[cut: the full findings are in the request file or the plan]`; };
 const MAX_ID = 40;
 const STOP = new Set("with that this from into when then than have will your should must only also each such does not for and the are use used using add make new file files code task tasks".split(" "));
 
@@ -42,6 +44,7 @@ export const CANDIDATE_SCHEMA = {
           size: { type: "string", enum: ["small", "medium", "large"] }, difficulty: LEVEL, risk: LEVEL,
           deliverable: { type: "string" }, done: { type: "string" },
           feature: { type: "string" }, contract: { type: "string" },
+          findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the conventions and interfaces to reuse, pitfalls; facts only" },
         },
         required: ["id", "title", "requirement"],
       },
@@ -116,7 +119,7 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
       id, title: str(item.title) ?? id, requirement,
       reads: paths("reads"), writes: paths("writes"), shared: paths("shared"),
       size: oneOf(item.size, ["small", "medium", "large"]), difficulty: oneOf(item.difficulty, ["low", "medium", "high"]), risk: oneOf(item.risk, ["low", "medium", "high"]),
-      deliverable: str(item.deliverable), done: str(item.done), feature: str(item.feature), contract: str(item.contract),
+      deliverable: str(item.deliverable), done: str(item.done), feature: str(item.feature), contract: str(item.contract), findings: str(item.findings),
     }));
   });
   if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -222,6 +225,7 @@ function mergeFeatures(input: Candidate[]): { tasks: Candidate[]; weights: Map<s
       id, title: ordered.map(t => t.title).join(" + "), feature: f,
       requirement: ordered.map(t => t.requirement).join("\n\n"),
       contract: uniq(ordered.map(t => t.contract)).join("\n\n") || undefined,
+      findings: uniq(ordered.map(t => t.findings)).join("\n") || undefined,
       reads: union("reads"), writes: union("writes"), shared: union("shared"),
       dependsOn: uniq(ordered.flatMap(t => t.dependsOn ?? [])).filter(d => !ids.has(d)),
       done: uniq(ordered.map(t => t.done ?? t.deliverable)).join("; ") || undefined,
@@ -403,6 +407,9 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       const contract = [...new Set(ts.map(t => t.contract).filter(Boolean))].join("\n\n");
       const lines = [...(opts.shared ? [opts.shared] : []), `Your part of the request (verbatim):\n${body}`];
       if (contract) lines.push(`Contract (exact, do not rename anything):\n${contract}`);
+      // the planner already read the repository: pass its facts for this task so the worker does not explore again
+      const facts = ts.map(t => t.findings).filter(Boolean).join("\n") || (opts.findings ? cutAtLine(opts.findings, FALLBACK_FINDINGS) : "");
+      if (facts) lines.push(`Findings from the planner's reading of the repository (reuse them, check only what you change):\n${facts}`);
       if (done) lines.push(`Done when: ${done}`);
       lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
       const query = `${body} ${files.join(" ")}`;

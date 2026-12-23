@@ -91,7 +91,7 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   const abs = join(input.cwd, requestFile);
   writeFileSync(abs, prompt, { mode: 0o600 });
   chmodSync(abs, 0o600);
-  const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"${requestFile}"}. When it finishes, if plan.strategy is "direct" the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise report the plan strategy and reason and each result row status. Nothing else.`;
+  const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"${requestFile}"}. When it finishes, if plan.strategy is "direct" the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise treat each row's reported test results as already verified and check only (1) requirements of the request that no row reports as tested, and (2) the interfaces between the pieces (paths, field names, response shapes the rows share). Fix any defect yourself in the affected files and rerun only the tests related to the fix; use no reviewer or other verification agent. Then report the plan strategy and reason, each result row status, what you checked and what you fixed.`;
   return { action: "workflow", requestFile, text, why: scope.why, complex: true };
 }
 

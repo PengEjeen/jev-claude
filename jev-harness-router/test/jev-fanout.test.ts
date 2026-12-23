@@ -135,7 +135,7 @@ describe("jev-fanout agents and prompts", () => {
     expect(calls[0]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:a-->");
     expect(calls[1]!.prompt.split("\n")[0]).toBe("<!--jev-plan:P1:b-->");
   });
-  it("gives a dependent the dependency's summary, files, checks and contract, capped at 4000 total and 1200 per contract", async () => {
+  it("gives a dependent the dependency's summary, files, checks and contract, capped at 6000 total with the contract cut and marked, never mid-line elsewhere", async () => {
     const calls: Calls = [];
     const long = "x".repeat(5000);
     await run({ pieces: [
@@ -148,11 +148,55 @@ describe("jev-fanout agents and prompts", () => {
     expect(z).toContain("npm test:pass");
     expect(z).not.toContain("SECRETFOLLOW");
     expect(z).toContain("contract: POST /a {id}");
-    expect(z).not.toContain("c".repeat(1200));
-    expect(z).toContain("trimmed to 4000 chars");
+    expect(z).not.toContain("c".repeat(2400));
+    expect(z).toContain("[contract cut]");
+    expect(z).toContain("trimmed to 6000 chars");
     const injected = z.slice(z.indexOf("Facts from"), z.indexOf("Edit only"));
-    expect(injected.length).toBeLessThan(4000 + 200);
-    expect(injected).not.toContain("x".repeat(1201));
+    expect(injected.length).toBeLessThan(6000 + 300);
+    expect(injected).not.toContain("x".repeat(2001));
+  });
+});
+
+describe("jev-fanout results and progress", () => {
+  const withLog = async (args: unknown, reply: (l: string) => unknown) => {
+    const lines: string[] = [];
+    const out = await new AsyncFunction("args", "agent", "parallel", "log", src)(args, async (_p: string, o: Opts) => reply(o.label), () => { throw new Error("no"); }, (m: string) => lines.push(m));
+    return { out: out as Out[] & { id: string; result?: string }[], lines };
+  };
+  it("returns a worker summary of up to 2000 characters whole and passes it whole to a single dependent", async () => {
+    const calls: Calls = [];
+    const note = `${"detail ".repeat(100)}CHOICE-AT-THE-END`; // 700+ chars, the part the old 600 cap cut away
+    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, { calls, reply: l => l === "a" ? okR("a", { summary: note }) : okR(l) }) as { id: string; result?: string }[];
+    expect(out.find(o => o.id === "a")!.result).toBe(note);
+    expect(calls.find(c => c.opts.label === "b")!.prompt).toContain("CHOICE-AT-THE-END");
+  });
+  it("carries decisions, contract and open as their own fields to the dependent and to the lead, apart from the summary", async () => {
+    const calls: Calls = [];
+    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, { calls, reply: l => l === "a" ? okR("a", { summary: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", open: "member view untested" }) : okR(l) }) as { id: string; result?: string; contract?: string; decisions?: string; open?: string }[];
+    const row = out.find(o => o.id === "a")!;
+    expect(row).toMatchObject({ result: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", open: "member view untested" });
+    const b = calls.find(c => c.opts.label === "b")!.prompt;
+    expect(b).toContain("decisions: Import button is shown to managers only");
+    expect(b).toContain("contract: POST /x {id}");
+    expect(b).toContain("open: member view untested");
+    expect(calls.find(c => c.opts.label === "a")!.prompt).toContain("decisions");
+  });
+  it("marks a decisions or open note over 600 characters as cut and omits empty fields from the row", async () => {
+    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"])] }, { reply: l => l === "a" ? okR("a", { decisions: "d".repeat(900) }) : okR(l) }) as { id: string; decisions?: string; open?: string; contract?: string }[];
+    expect(out.find(o => o.id === "a")!.decisions).toMatch(/\[decisions cut\]$/);
+    expect(out.find(o => o.id === "b")).not.toHaveProperty("decisions");
+    expect(out.find(o => o.id === "b")).not.toHaveProperty("open");
+  });
+  it("marks a cut summary instead of cutting silently", async () => {
+    const calls: Calls = [];
+    await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, { calls, reply: l => l === "a" ? okR("a", { summary: "y".repeat(9000) }) : okR(l) });
+    expect(calls.find(c => c.opts.label === "b")!.prompt).toContain("[summary cut]");
+  });
+  it("logs when each piece starts and ends, with the agent and the status", async () => {
+    const { lines } = await withLog({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, l => l === "a" ? okR("a") : { ok: false, summary: "boom" });
+    expect(lines).toContain('jev-fanout: start "a" (a) as jev-builder');
+    expect(lines.some(l => l.startsWith('jev-fanout: done "a" ok'))).toBe(true);
+    expect(lines.some(l => l.startsWith('jev-fanout: done "b" failed'))).toBe(true);
   });
 });
 

@@ -120,6 +120,14 @@ var JEV = (() => {
   var SMALL_WRITES = 2;
   var MIN_RANK_SCORE = 2;
   var MAX_SERVERS = 2;
+  var FALLBACK_FINDINGS = 1500;
+  var cutAtLine = (s, max) => {
+    if (s.length <= max) return s;
+    const c = s.slice(0, max);
+    const i = c.lastIndexOf("\n");
+    return `${(i > max / 2 ? c.slice(0, i) : c).trimEnd()}
+[cut: the full findings are in the request file or the plan]`;
+  };
   var MAX_ID = 40;
   var STOP = new Set("with that this from into when then than have will your should must only also each such does not for and the are use used using add make new file files code task tasks".split(" "));
   var LEVEL = { type: "string", enum: ["low", "medium", "high"] };
@@ -145,7 +153,8 @@ var JEV = (() => {
             deliverable: { type: "string" },
             done: { type: "string" },
             feature: { type: "string" },
-            contract: { type: "string" }
+            contract: { type: "string" },
+            findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the conventions and interfaces to reuse, pitfalls; facts only" }
           },
           required: ["id", "title", "requirement"]
         }
@@ -226,7 +235,8 @@ var JEV = (() => {
         deliverable: str(item.deliverable),
         done: str(item.done),
         feature: str(item.feature),
-        contract: str(item.contract)
+        contract: str(item.contract),
+        findings: str(item.findings)
       }));
     });
     if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -326,6 +336,7 @@ var JEV = (() => {
         feature: f,
         requirement: ordered.map((t) => t.requirement).join("\n\n"),
         contract: uniq(ordered.map((t) => t.contract)).join("\n\n") || void 0,
+        findings: uniq(ordered.map((t) => t.findings)).join("\n") || void 0,
         reads: union("reads"),
         writes: union("writes"),
         shared: union("shared"),
@@ -512,6 +523,9 @@ ${opts.findings}`);
 ${body}`];
         if (contract) lines.push(`Contract (exact, do not rename anything):
 ${contract}`);
+        const facts = ts.map((t) => t.findings).filter(Boolean).join("\n") || (opts.findings ? cutAtLine(opts.findings, FALLBACK_FINDINGS) : "");
+        if (facts) lines.push(`Findings from the planner's reading of the repository (reuse them, check only what you change):
+${facts}`);
         if (done) lines.push(`Done when: ${done}`);
         lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
         const query = `${body} ${files.join(" ")}`;
@@ -583,9 +597,9 @@ if (request) {
   const rules = `Rules for this exploration:
 - Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task.
 - Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
-- Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract.${requestFile ? `
+- Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract, findings (what you learned reading the repository that this task needs: its files, conventions and interfaces to reuse, pitfalls; the worker will not explore again).${requestFile ? `
 - Return root: the repository root as an absolute path (your working directory). Every path you return must be repository-relative to it.` : ''}
-- Also return findings: what you learned reading the repository that the person doing the work needs (where the code lives, conventions to follow, interfaces to reuse, pitfalls); short, facts only.
+- Also return findings: what applies to every task (where the code lives, conventions to follow, pitfalls); short, facts only. Put what applies to one task in that task's findings.
 - Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).
 - Rule: copy requirements and contracts verbatim, never paraphrase. contract holds the exact API or data contract (paths, field names, status codes) the task implements or consumes.
 - dependsOn holds only ids from your own list (exact ids, nothing else).
@@ -621,6 +635,7 @@ if (request) {
   // a worker without a declared scope may touch the whole checkout, so it is serialized against other writers
   pieces = plan.pieces.map(p => p.readOnly || (Array.isArray(p.files) && p.files.length) ? p : { ...p, files: ['.'] })
   log(`jev-fanout: strategy ${plan.strategy} (${plan.reason})`)
+  if (plan.pieces && plan.pieces.length) log(`jev-fanout: ${plan.pieces.length} task${plan.pieces.length > 1 ? 's' : ''}: ${plan.pieces.map(x => `${x.id} ${x.title}${x.dependsOn.length ? ` (after ${x.dependsOn.join(', ')})` : ''}`).join('; ')}`.slice(0, 600))
 }
 const planOut = () => {
   const { source, planner, strategy, candidateStrategy, reason, bundles, routing, notes, errors, handoff } = plan
@@ -631,7 +646,7 @@ if (plan && plan.strategy === 'direct') {
   log('jev-fanout: the lead executes this directly, no worker started')
   return { plan: planOut(), results: [] }
 }
-const MAX_RUN = 16, MAX_INJECT = 4000, MAX_DEP = 600, MAX_CONTRACT = 1200
+const MAX_RUN = 16, MAX_INJECT = 6000, MAX_DEP = 2000, MAX_CONTRACT = 2400, MAX_NOTE = 600, MIN_SUMMARY = 300
 if (a.mode != null && a.mode !== 'parallel' && a.mode !== 'pipeline') throw new Error("jev-fanout: args.mode must be 'parallel' or 'pipeline'")
 if (!Array.isArray(pieces) || pieces.length === 0) throw new Error('jev-fanout: args.pieces must be a non-empty array')
 
@@ -700,6 +715,8 @@ const SCHEMA = {
     checks: { type: 'array', items: { type: 'object', properties: { cmd: { type: 'string' }, pass: { type: 'boolean' } }, required: ['cmd', 'pass'] } },
     followups: { type: 'array', items: { type: 'string' } },
     contract: { type: 'string', description: 'the exact endpoints, field names and response shapes you implemented that dependent steps rely on' },
+    decisions: { type: 'string', description: 'choices you made where the request or contract left it open (behaviour, visibility, naming, defaults), one short line each; leave out when there were none' },
+    open: { type: 'string', description: 'what is unresolved, untested or assumed: anything the next step or the lead must check; leave out when there is nothing' },
   },
   required: ['ok', 'summary'],
 }
@@ -709,35 +726,48 @@ const short = e => String((e && e.message) || e).slice(0, 200)
 const now = () => { try { return Date.now() } catch { return null } }
 // -> {status, summary, files, checks, followups, reason?}; a plain string is "unknown": we cannot confirm it.
 const judge = r => {
-  const base = { summary: '', contract: '', files: [], checks: [], followups: [] }
+  const base = { summary: '', contract: '', decisions: '', open: '', files: [], checks: [], followups: [] }
   if (r == null) return { ...base, status: 'failed', reason: 'no result' }
-  if (typeof r === 'string') return r.trim() ? { ...base, status: 'unknown', summary: r.trim().slice(0, MAX_DEP), reason: 'result carries no success signal' } : { ...base, status: 'failed', reason: 'empty result' }
+  if (typeof r === 'string') return r.trim() ? { ...base, status: 'unknown', summary: cap(r.trim(), MAX_DEP, 'summary'), reason: 'result carries no success signal' } : { ...base, status: 'failed', reason: 'empty result' }
   if (typeof r !== 'object') return { ...base, status: 'unknown', reason: 'result carries no success signal' }
-  const n = { ...base, summary: typeof r.summary === 'string' ? r.summary.slice(0, MAX_DEP) : '', contract: typeof r.contract === 'string' ? r.contract.slice(0, MAX_CONTRACT) : '', files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
+  const n = { ...base, summary: typeof r.summary === 'string' ? cap(r.summary, MAX_DEP, 'summary') : '', contract: typeof r.contract === 'string' ? cap(r.contract, MAX_CONTRACT, 'contract') : '', decisions: typeof r.decisions === 'string' ? cap(r.decisions.trim(), MAX_NOTE, 'decisions') : '', open: typeof r.open === 'string' ? cap(r.open.trim(), MAX_NOTE, 'open') : '', files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
   if (r.ok === false || r.error || r.failed) return { ...n, status: 'failed', reason: (n.summary || short(r.error) || 'worker reported failure').slice(0, 200) }
   if (r.ok === true) return { ...n, status: 'ok' }
   return { ...n, status: 'unknown', reason: 'result carries no success signal' }
 }
+// a cut is always marked, so the lead and the dependents can tell a short result from a shortened one
+const cap = (t, n, what) => t.length > n ? `${t.slice(0, n).trimEnd()} [${what} cut]` : t
 const checksText = cs => cs.map(c => `${c && c.cmd}:${c && c.pass ? 'pass' : 'fail'}`).join('; ')
 
 const state = new Map() // id -> judged result (+ startedAt/endedAt)
-// Only each dependency's summary, contract, files and checks reach the dependent, capped.
+// Only each dependency's contract, files, checks and summary reach the dependent. Each dependency gets an equal share of MAX_INJECT;
+// within it the contract, files and checks come first and whole, and only the summary is cut (marked), so a cut never hides a contract line.
 const inject = p => {
-  let left = MAX_INJECT, out = ''
-  for (const d of p.deps) {
+  let left = MAX_INJECT, out = '', cutAny = false
+  p.deps.forEach((d, k) => {
     const s = state.get(d)
-    const line = `- ${d} (${byId.get(d).title}): ${s.summary}${s.contract ? `\n  contract: ${s.contract}` : ''}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}\n`.slice(0, left)
+    const share = Math.floor(left / (p.deps.length - k))
+    const head = `- ${d} (${byId.get(d).title}): `
+    const room = share - head.length - 1 - MIN_SUMMARY
+    // files and checks are short and kept whole; the contract takes the rest of the room and is the only part that can be cut here (marked)
+    const small = `${s.decisions ? `\n  decisions: ${s.decisions}` : ''}${s.open ? `\n  open: ${s.open}` : ''}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}`
+    const cRoom = Math.max(0, room - small.length)
+    const contract = !s.contract ? '' : s.contract.length + 13 <= cRoom ? `\n  contract: ${s.contract}` : (cutAny = true, `\n  contract: ${s.contract.slice(0, Math.max(0, cRoom - 30)).trimEnd()} [contract cut]`)
+    const tail = contract + small
+    const sumRoom = Math.max(MIN_SUMMARY, share - head.length - tail.length - 1)
+    const sum = s.summary.length > sumRoom ? (cutAny = true, `${s.summary.slice(0, sumRoom).trimEnd()} [summary cut]`) : s.summary
+    const line = `${head}${sum}${tail}\n`
     out += line
     left -= line.length
-    if (left <= 0) break
-  }
+  })
+  if (cutAny) log('jev-fanout: some dependency facts were cut to fit the injection budget; the full results are in the final rows')
   return out ? `Facts from the steps you depend on (trimmed to ${MAX_INJECT} chars total; not their full output):\n${out}\n` : ''
 }
 // The plan marker is the prompt's first line, so p.prompt goes first, untouched.
 const prompt = p =>
   p.prompt + '\n\n' + inject(p) +
   (p.readOnly ? 'Read-only: do not edit any file. Report what you found.' : `${p.prompt.includes('Edit only these files') ? '' : `Edit only these files: ${p.files.join(', ')}. `}Report commands run, results, files changed.`) +
-  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups.'
+  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (choices the request left open), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.'
 
 let active = 0
 const waiters = []
@@ -753,11 +783,16 @@ const run = async (p, retry) => {
   if (effort) o.effort = effort
   await acquire()
   const startedAt = now()
+  log(`jev-fanout: start "${p.id}" (${p.title}) as ${agentOf(p)}${model ? ` ${model}` : ''}${retry ? ' [retry]' : ''}`)
   try {
     // null = skipped or terminal API error; a throw = schema failure or budget
-    return { ...judge(await agent(prompt(p) + (retry ? `\nA previous attempt failed: ${retry.why}` : ''), o)), startedAt, endedAt: now() }
+    const r = { ...judge(await agent(prompt(p) + (retry ? `\nA previous attempt failed: ${retry.why}` : ''), o)), startedAt, endedAt: now() }
+    log(`jev-fanout: done "${p.id}" ${r.status}${r.startedAt != null && r.endedAt != null ? ` in ${Math.round((r.endedAt - r.startedAt) / 1000)}s` : ''}${r.reason ? ` (${r.reason.slice(0, 100)})` : ''}`)
+    return r
   } catch (e) {
-    return { ...judge({ ok: false, summary: short(e) }), startedAt, endedAt: now() }
+    const r = { ...judge({ ok: false, summary: short(e) }), startedAt, endedAt: now() }
+    log(`jev-fanout: done "${p.id}" failed (${r.reason.slice(0, 100)})`)
+    return r
   } finally { release() }
 }
 
@@ -786,6 +821,9 @@ const out = ps.map(p => {
   const s = state.get(p.id)
   const r = { id: p.id, title: p.title, status: s.status, files: s.files, checks: s.checks, followups: s.followups }
   if (s.summary) r.result = s.summary
+  if (s.contract) r.contract = s.contract
+  if (s.decisions) r.decisions = s.decisions
+  if (s.open) r.open = s.open
   if (s.reason) r.reason = s.reason
   if (p.serializedBy) r.serializedBy = p.serializedBy
   if (s.retried) { r.retried = true; r.retryReason = s.retryReason }
