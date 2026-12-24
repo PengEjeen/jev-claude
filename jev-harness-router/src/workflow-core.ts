@@ -4,7 +4,12 @@ import { classifyFailure, routeModel } from "./claude-model-route.ts";
 export type Size = "small" | "medium" | "large";
 export type Level = "low" | "medium" | "high";
 export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string; findings?: string; unverified?: string };
-export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[] };
+export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[]; criteria?: Criterion[] };
+/** One done criterion with a stable id (`<task id>.<n>`); bundles keep their member tasks' ids. */
+export type Criterion = { id: string; text: string };
+export type CheckState = "pass" | "fail" | "not-run" | "env-blocked";
+/** What the lead still has to settle: only criteria that are not "pass", and producer/consumer pairs whose contract is not yet confirmed. */
+export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass"> }[]; interfaces: { from: string; to: string; contract?: string }[] };
 export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
 export type PlanOptions = { request: string; shared?: string; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
@@ -249,8 +254,11 @@ function mergeFeatures(input: Candidate[]): { tasks: Candidate[]; weights: Map<s
   return { tasks, weights, members };
 }
 
+const criteriaOf = (t: Candidate): Criterion[] => (t.done ?? t.deliverable ?? "").split(/;|\n/).map(x => x.trim()).filter(Boolean).map((text, k) => ({ id: `${t.id}.${k + 1}`, text }));
+
 export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
   const { tasks, weights, members } = mergeFeatures(input.map(t => ({ ...t })));
+  const inputById = new Map(input.map(t => [t.id, t]));
   const notes: string[] = [];
   const byId = new Map(tasks.map(t => [t.id, t]));
   const order = new Map(tasks.map((t, i) => [t.id, i]));
@@ -423,7 +431,9 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
           ...(unverified ? [`Not verified by the planner (check before relying on it):\n${unverified}`] : []),
         ].join("\n"));
       }
-      if (done) lines.push(`Done when: ${done}`);
+      const criteria = topo(g).flatMap(id => members.get(id) ?? [id]).flatMap(id => criteriaOf(inputById.get(id)!));
+      if (criteria.length) lines.push(`Done when: ${criteria.map(c => `${c.text} [${c.id}]`).join("; ")}\nFor each check you run set checks[].criterion to that [id], checks[].state to pass, fail, not-run or env-blocked, and checks[].note to the reason when it is not pass.`);
+      else if (done) lines.push(`Done when: ${done}`);
       lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
       const query = `${body} ${files.join(" ")}`;
       const skill = rank(opts.catalog?.skills, query)[0];
@@ -442,7 +452,7 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       pieces.push({
         id: ids[i]!, title: ts.map(t => t.title).join(" + "), prompt: lines.join("\n\n"), agentType,
         ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }),
-        readOnly, files, dependsOn: bd[i]!.map(j => ids[j]!),
+        readOnly, files, dependsOn: bd[i]!.map(j => ids[j]!), ...(criteria.length && { criteria }),
       });
       routing.push({ id: ids[i]!, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: r.reason });
     });
@@ -459,4 +469,36 @@ export function recoveryFor(input: { text: string; agentType: string; attempts: 
   const l = input.locks ?? {};
   const r = routeModel({ agent: input.agentType, prompt: "", failStreak: 1, explicitModel: l.model, explicitEffort: l.effort, env: {} });
   return { retry: true, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
+}
+
+type Row = { id: string; status: string; checks?: unknown[]; result?: string; reason?: string; contract?: string };
+const STATES: CheckState[] = ["pass", "fail", "not-run", "env-blocked"];
+/** Joins each piece's criteria to the checks its worker reported (checks[].criterion). Pure: runs nothing, asks no agent. */
+export function summarizeVerification(pieces: Piece[], rows: Row[]): Verification {
+  const unverified: Verification["unverified"] = [];
+  const clean = new Set<string>(); // rows with every criterion passed
+  for (const p of pieces) {
+    const row = rows.find(r => r.id === p.id);
+    let ok = !!row && row.status === "ok";
+    // a row that did not finish ok: failed (env when the text says so) or held / unknown / missing = not run
+    const rowState: Exclude<CheckState, "pass"> = row?.status === "failed" ? (classifyFailure(`${row.result ?? ""} ${row.reason ?? ""}`) === "env" ? "env-blocked" : "fail") : "not-run";
+    for (const c of p.criteria ?? []) {
+      const own = (row?.checks ?? []).filter((k): k is Record<string, unknown> => isObj(k) && k.criterion === c.id);
+      const stateOf = (k: Record<string, unknown>): CheckState => oneOf(k.state, STATES) ?? (k.pass === true ? "pass" : classifyFailure(String(k.note ?? "")) === "env" ? "env-blocked" : "fail");
+      let state: CheckState;
+      if (!row || row.status !== "ok") state = rowState;
+      else if (!own.length) state = "not-run";
+      else { const all = own.map(stateOf); state = (["fail", "env-blocked", "not-run"] as const).find(x => all.includes(x)) ?? "pass"; }
+      if (state !== "pass") { ok = false; unverified.push({ task: p.id, id: c.id, criterion: c.text, state }); }
+    }
+    // without criteria a failed or unfinished row would leave the lead nothing to look at, so the task itself is listed
+    if (!ok && !(p.criteria ?? []).length) unverified.push({ task: p.id, id: p.id, criterion: `${p.title}: ${(row?.reason ?? row?.result ?? "no result").slice(0, 160)}`, state: rowState });
+    if (ok) clean.add(p.id);
+  }
+  const interfaces: Verification["interfaces"] = [];
+  for (const q of pieces) for (const d of q.dependsOn) {
+    const contract = rows.find(r => r.id === d)?.contract;
+    if (contract && !(clean.has(d) && clean.has(q.id))) interfaces.push({ from: d, to: q.id, contract });
+  }
+  return { unverified, interfaces };
 }

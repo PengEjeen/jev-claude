@@ -178,8 +178,9 @@ describe("gate: simple passes, unknown scope routes", () => {
     const r = gate({ prompt: "Can you add a login button to the header?", cwd: dir() });
     if (r.action !== "workflow") throw new Error("expected workflow");
     expect(r.text).toContain("already verified");
-    expect(r.text).toContain("no row reports as tested");
-    expect(r.text).toContain("interfaces between the pieces");
+    expect(r.text).toContain("verification.unverified");
+    expect(r.text).toContain("verification.interfaces");
+    expect(r.text).toContain("finish at once");
     expect(r.text).toContain("rerun only the tests related to the fix");
     expect(r.text).toContain("no reviewer or other verification agent");
     expect(r.text).toContain("what you checked and what you fixed");

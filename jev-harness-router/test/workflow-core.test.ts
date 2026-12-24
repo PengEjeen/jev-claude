@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CANDIDATE_SCHEMA, normalizeCandidates, planRequest, recoveryFor, type Candidate } from "../src/workflow-core.ts";
+import { CANDIDATE_SCHEMA, normalizeCandidates, planRequest, recoveryFor, summarizeVerification, type Candidate } from "../src/workflow-core.ts";
 
 const norm = (raw: unknown) => {
   const r = normalizeCandidates(raw);
@@ -357,5 +357,35 @@ describe("normalizeCandidates root", () => {
     const p = planRequest(norm([{ id: "a", title: "a", requirement: "build deploy pipeline automation", writes: ["ci/"], size: "large" }]).tasks,
       { request: "(request stored in /t/r.md)", catalog: { skills: { "deploy-pipeline": "deploy pipeline automation" } } });
     expect(p.pieces[0]!.prompt).toContain("Skill to use: deploy-pipeline");
+  });
+});
+
+describe("done criteria ids and verification summary", () => {
+  const t = (id: string, o: Partial<Candidate> = {}): Candidate => ({ id, title: id, requirement: `req ${id}`, writes: [`${id}.ts`], size: "large", ...o });
+  const piece = (id: string, texts: string[], dependsOn: string[] = []) => ({ id, title: id, prompt: "", agentType: "jev-builder" as const, readOnly: false, files: [], dependsOn, criteria: texts.map((text, k) => ({ id: `${id}.${k + 1}`, text })) });
+  const ps = [piece("a", ["x works", "y works"]), piece("b", ["z works"], ["a"])];
+  const ok = (id: string, checks: object[], extra = {}) => ({ id, status: "ok", checks, ...extra });
+  it("gives each criterion a stable id shown to the worker and kept on the piece; bundles keep member ids", () => {
+    const r = planRequest([t("a", { done: "x works; y works" }), t("b", { done: "z works" })], { request: "r" });
+    expect(r.pieces.flatMap(p => p.criteria!.map(c => c.id))).toEqual(["a.1", "a.2", "b.1"]);
+    expect(r.pieces[0]!.prompt).toContain("Done when: x works [a.1]; y works [a.2]");
+  });
+  it("lists only non-pass criteria and unconfirmed interfaces, empty when all passed", () => {
+    const all = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: true, criterion: "a.1" }, { cmd: "t", pass: true, criterion: "a.2" }], { contract: "GET /a" }), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
+    expect(all).toEqual({ unverified: [], interfaces: [] });
+    const some = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: false, criterion: "a.1", state: "env-blocked" }], { contract: "GET /a" }), { id: "b", status: "failed", result: "boom", checks: [] }]);
+    expect(some.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }, { task: "a", id: "a.2", criterion: "y works", state: "not-run" }, { task: "b", id: "b.1", criterion: "z works", state: "fail" }]);
+    expect(some.interfaces).toEqual([{ from: "a", to: "b", contract: "GET /a" }]);
+  });
+  it("lists the task itself when a row without criteria did not finish ok", () => {
+    const bare = [{ id: "a", title: "A", prompt: "", agentType: "jev-builder" as const, readOnly: false, files: [], dependsOn: [] }];
+    expect(summarizeVerification(bare, [ok("a", [])])).toEqual({ unverified: [], interfaces: [] });
+    const failed = summarizeVerification(bare, [{ id: "a", status: "failed", reason: "permission denied: npx vitest", checks: [] }]);
+    expect(failed.unverified).toEqual([{ task: "a", id: "a", criterion: "A: permission denied: npx vitest", state: "env-blocked" }]);
+    expect(summarizeVerification(bare, [{ id: "a", status: "held", reason: "held: dependency x failed", checks: [] }]).unverified[0]).toMatchObject({ task: "a", state: "not-run" });
+  });
+  it("treats a failed check whose note shows a denied command as env-blocked", () => {
+    const v = summarizeVerification(ps, [ok("a", [{ cmd: "npx vitest", pass: false, criterion: "a.1", note: "permission denied" }, { cmd: "t", pass: true, criterion: "a.2" }]), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
+    expect(v.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }]);
   });
 });

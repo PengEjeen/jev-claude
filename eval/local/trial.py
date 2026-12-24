@@ -54,6 +54,9 @@ DEFAULT_ALLOWED_TOOLS = ",".join([
     "Bash(cd:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
     "Bash(grep:*)", "Bash(find:*)", "Bash(sort:*)", "Bash(diff:*)", "Bash(sed:*)",
     "Bash(mkdir:*)", "Bash(cp:*)", "Bash(python:*)", "Bash(pytest:*)",
+    # Local frontend verification the workspace README instructs (`npm ci`, then `npx vitest run && npm run build`).
+    # Observed denied in two PMIS runs (npm ci 11x, npx vitest 9x, npm run build 6x, npx tsc 5x); every arm gets the same list.
+    "Bash(npm ci:*)", "Bash(npx vitest:*)", "Bash(npx tsc:*)", "Bash(npm run build:*)",
     "Agent", "Task", "Workflow", "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ])
 

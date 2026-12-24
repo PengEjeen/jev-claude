@@ -270,6 +270,7 @@ const STUB = `var JEV = {
   normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], shared: raw.shared } : { ok: false, error: ['bad', 'worse'] },
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
     pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.shared ? ' [shared:' + o.shared + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
+  summarizeVerification: (ps, rows) => ({ unverified: [], interfaces: [], seen: rows.map(r => r.id) }),
   recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', effort: 'high', reason: 'capability gap' } : { retry: false, reason: 'env' },
 };`;
 const reqSrc = src.replace(/\/\/ <jev-core:begin>[\s\S]*?\/\/ <jev-core:end>/, () => STUB);
@@ -285,6 +286,12 @@ const runReq = (args: unknown, o: { calls?: Calls; events?: string[]; plan?: unk
 type Req = { plan: { strategy: string; reason: string; notes: string[] }; results: (Out & { retried?: boolean; retryReason?: string })[] };
 
 describe("jev-fanout request mode", () => {
+  it("returns the verification aggregate beside plan and results, and lets workers link checks to criteria", async () => {
+    const calls: Calls = [];
+    const out = await runReq({ request: "build X" }, { calls }) as Req & { verification: { unverified: unknown[]; interfaces: unknown[]; seen: string[] } };
+    expect(out.verification).toMatchObject({ unverified: [], interfaces: [], seen: ["a", "b"] });
+    expect(JSON.stringify(calls[2]!.opts.schema)).toMatch(/criterion[\s\S]*env-blocked/);
+  });
   it("plans with one read-only explorer, then runs a parallel plan concurrently", async () => {
     const calls: Calls = [], events: string[] = [];
     const g = gate();

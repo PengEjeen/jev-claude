@@ -35,7 +35,8 @@ var JEV = (() => {
     CANDIDATE_SCHEMA: () => CANDIDATE_SCHEMA,
     normalizeCandidates: () => normalizeCandidates,
     planRequest: () => planRequest,
-    recoveryFor: () => recoveryFor
+    recoveryFor: () => recoveryFor,
+    summarizeVerification: () => summarizeVerification
   });
 
   // src/claude-roles.ts
@@ -366,8 +367,10 @@ var JEV = (() => {
     for (const t of tasks) t.dependsOn = [...new Set((t.dependsOn ?? []).map((d) => remap.get(d) ?? d))].filter((d) => d !== t.id);
     return { tasks, weights, members };
   }
+  var criteriaOf = (t) => (t.done ?? t.deliverable ?? "").split(/;|\n/).map((x) => x.trim()).filter(Boolean).map((text, k) => ({ id: `${t.id}.${k + 1}`, text }));
   function planRequest(input, opts) {
     const { tasks, weights, members } = mergeFeatures(input.map((t) => ({ ...t })));
+    const inputById = new Map(input.map((t) => [t.id, t]));
     const notes = [];
     const byId = new Map(tasks.map((t) => [t.id, t]));
     const order = new Map(tasks.map((t, i) => [t.id, i]));
@@ -542,7 +545,10 @@ ${own}`] : [],
 ${unverified}`] : []
           ].join("\n"));
         }
-        if (done) lines.push(`Done when: ${done}`);
+        const criteria = topo(g).flatMap((id) => members.get(id) ?? [id]).flatMap((id) => criteriaOf(inputById.get(id)));
+        if (criteria.length) lines.push(`Done when: ${criteria.map((c) => `${c.text} [${c.id}]`).join("; ")}
+For each check you run set checks[].criterion to that [id], checks[].state to pass, fail, not-run or env-blocked, and checks[].note to the reason when it is not pass.`);
+        else if (done) lines.push(`Done when: ${done}`);
         lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
         const query = `${body} ${files.join(" ")}`;
         const skill = rank(opts.catalog?.skills, query)[0];
@@ -566,7 +572,8 @@ ${unverified}`] : []
           ...r.effort && { effort: r.effort },
           readOnly,
           files,
-          dependsOn: bd[i].map((j) => ids[j])
+          dependsOn: bd[i].map((j) => ids[j]),
+          ...criteria.length && { criteria }
         });
         routing.push({ id: ids[i], ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: r.reason });
       });
@@ -581,6 +588,39 @@ ${unverified}`] : []
     const l = input.locks ?? {};
     const r = routeModel({ agent: input.agentType, prompt: "", failStreak: 1, explicitModel: l.model, explicitEffort: l.effort, env: {} });
     return { retry: true, ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
+  }
+  var STATES = ["pass", "fail", "not-run", "env-blocked"];
+  function summarizeVerification(pieces, rows) {
+    const unverified = [];
+    const clean2 = /* @__PURE__ */ new Set();
+    for (const p of pieces) {
+      const row = rows.find((r) => r.id === p.id);
+      let ok = !!row && row.status === "ok";
+      const rowState = row?.status === "failed" ? classifyFailure(`${row.result ?? ""} ${row.reason ?? ""}`) === "env" ? "env-blocked" : "fail" : "not-run";
+      for (const c of p.criteria ?? []) {
+        const own = (row?.checks ?? []).filter((k) => isObj(k) && k.criterion === c.id);
+        const stateOf = (k) => oneOf(k.state, STATES) ?? (k.pass === true ? "pass" : classifyFailure(String(k.note ?? "")) === "env" ? "env-blocked" : "fail");
+        let state;
+        if (!row || row.status !== "ok") state = rowState;
+        else if (!own.length) state = "not-run";
+        else {
+          const all = own.map(stateOf);
+          state = ["fail", "env-blocked", "not-run"].find((x) => all.includes(x)) ?? "pass";
+        }
+        if (state !== "pass") {
+          ok = false;
+          unverified.push({ task: p.id, id: c.id, criterion: c.text, state });
+        }
+      }
+      if (!ok && !(p.criteria ?? []).length) unverified.push({ task: p.id, id: p.id, criterion: `${p.title}: ${(row?.reason ?? row?.result ?? "no result").slice(0, 160)}`, state: rowState });
+      if (ok) clean2.add(p.id);
+    }
+    const interfaces = [];
+    for (const q of pieces) for (const d of q.dependsOn) {
+      const contract = rows.find((r) => r.id === d)?.contract;
+      if (contract && !(clean2.has(d) && clean2.has(q.id))) interfaces.push({ from: d, to: q.id, contract });
+    }
+    return { unverified, interfaces };
   }
   return __toCommonJS(workflow_core_exports);
 })();
@@ -728,7 +768,7 @@ const SCHEMA = {
   properties: {
     ok: { type: 'boolean' }, summary: { type: 'string' },
     files: { type: 'array', items: { type: 'string' } },
-    checks: { type: 'array', items: { type: 'object', properties: { cmd: { type: 'string' }, pass: { type: 'boolean' } }, required: ['cmd', 'pass'] } },
+    checks: { type: 'array', items: { type: 'object', properties: { cmd: { type: 'string' }, pass: { type: 'boolean' }, criterion: { type: 'string', description: 'the [id] of the Done-when criterion this check proves' }, state: { type: 'string', enum: ['pass', 'fail', 'not-run', 'env-blocked'] }, note: { type: 'string', description: 'why, when the state is not pass' } }, required: ['cmd', 'pass'] } },
     followups: { type: 'array', items: { type: 'string' } },
     contract: { type: 'string', description: 'the exact endpoints, field names and response shapes you implemented that dependent steps rely on' },
     decisions: { type: 'string', description: 'choices you made where the request or contract left it open (behaviour, visibility, naming, defaults), one short line each; leave out when there were none' },
@@ -854,4 +894,4 @@ if (a.reviewer) {
   out.push({ id: 'review', title: 'review', status: j.status, ...(j.summary ? { result: j.summary } : {}), ...(j.reason ? { reason: j.reason } : {}) })
 }
 if (!request) return out
-return { plan: planOut(), results: out }
+return { plan: planOut(), results: out, verification: JEV.summarizeVerification(plan ? plan.pieces : [], out) }

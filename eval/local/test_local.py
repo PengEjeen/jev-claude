@@ -311,6 +311,8 @@ class TestParallelTeam(Base):
         self.assertIn("Agent", solo[solo.index("--disallowedTools") + 1])
         self.assertIn("Workflow", solo[solo.index("--disallowedTools") + 1])
         self.assertIn("Workflow", trial.DEFAULT_ALLOWED_TOOLS.split(","))
+        for rule in ("Bash(npm ci:*)", "Bash(npx vitest:*)", "Bash(npx tsc:*)", "Bash(npm run build:*)"):  # README-instructed local checks, same for every arm
+            self.assertIn(rule, trial.DEFAULT_ALLOWED_TOOLS.split(","))
         self.assertNotIn("--append-system-prompt", team)
         # The solo arm gets the same review step the JEV lead gets from its policy, done by itself.
         solo_prompt = solo[solo.index("--append-system-prompt") + 1]

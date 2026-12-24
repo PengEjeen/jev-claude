@@ -109,7 +109,7 @@ This runs on your real machine, not in a container. The default is
 `--permission-mode acceptEdits` with a conservative `--allowed-tools` list:
 
 ```
-Bash(python3:*),Bash(node:*),Bash(npm test:*),Bash(ls:*),Bash(cat:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cd:*),Bash(pwd:*),Bash(echo:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(grep:*),Bash(find:*),Bash(sort:*),Bash(diff:*),Bash(sed:*),Bash(mkdir:*),Bash(cp:*),Bash(python:*),Bash(pytest:*),Agent,Task,Read,Edit,Write,Glob,Grep,Skill
+Bash(python3:*),Bash(node:*),Bash(npm test:*),Bash(ls:*),Bash(cat:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(cd:*),Bash(pwd:*),Bash(echo:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(grep:*),Bash(find:*),Bash(sort:*),Bash(diff:*),Bash(sed:*),Bash(mkdir:*),Bash(cp:*),Bash(python:*),Bash(pytest:*),Bash(npm ci:*),Bash(npx vitest:*),Bash(npx tsc:*),Bash(npm run build:*),Agent,Task,Workflow,Read,Edit,Write,Glob,Grep,Skill
 ```
 
 Edits happen in a temporary copy of the workspace. The allowlist narrows what the agent
