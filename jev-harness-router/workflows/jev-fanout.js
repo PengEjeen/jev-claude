@@ -120,7 +120,7 @@ var JEV = (() => {
   var SMALL_WRITES = 2;
   var MIN_RANK_SCORE = 2;
   var MAX_SERVERS = 2;
-  var FALLBACK_FINDINGS = 1500;
+  var SHARED_FINDINGS = 1500;
   var cutAtLine = (s, max) => {
     if (s.length <= max) return s;
     const c = s.slice(0, max);
@@ -154,7 +154,8 @@ var JEV = (() => {
             done: { type: "string" },
             feature: { type: "string" },
             contract: { type: "string" },
-            findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the conventions and interfaces to reuse, pitfalls; facts only" }
+            findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse (name them with their file), conventions, pitfalls; facts only" },
+            unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" }
           },
           required: ["id", "title", "requirement"]
         }
@@ -236,7 +237,8 @@ var JEV = (() => {
         done: str(item.done),
         feature: str(item.feature),
         contract: str(item.contract),
-        findings: str(item.findings)
+        findings: str(item.findings),
+        unverified: str(item.unverified)
       }));
     });
     if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -337,6 +339,7 @@ var JEV = (() => {
         requirement: ordered.map((t) => t.requirement).join("\n\n"),
         contract: uniq(ordered.map((t) => t.contract)).join("\n\n") || void 0,
         findings: uniq(ordered.map((t) => t.findings)).join("\n") || void 0,
+        unverified: uniq(ordered.map((t) => t.unverified)).join("\n") || void 0,
         reads: union("reads"),
         writes: union("writes"),
         shared: union("shared"),
@@ -523,9 +526,22 @@ ${opts.findings}`);
 ${body}`];
         if (contract) lines.push(`Contract (exact, do not rename anything):
 ${contract}`);
-        const facts = ts.map((t) => t.findings).filter(Boolean).join("\n") || (opts.findings ? cutAtLine(opts.findings, FALLBACK_FINDINGS) : "");
-        if (facts) lines.push(`Findings from the planner's reading of the repository (reuse them, check only what you change):
-${facts}`);
+        const shared = opts.findings ? cutAtLine(opts.findings, SHARED_FINDINGS) : "";
+        const own = ts.map((t) => t.findings).filter(Boolean).join("\n");
+        const reads = [...new Set(ts.flatMap((t) => t.reads ?? []))].filter((f) => !files.includes(f));
+        const unverified = ts.map((t) => t.unverified).filter(Boolean).join("\n");
+        if (shared || own || reads.length || unverified) {
+          lines.push([
+            "Planner findings: use them first and do not explore the repository again; read the files and check the facts your change needs.",
+            ...shared ? [`Shared by all tasks:
+${shared}`] : [],
+            ...own ? [`For your task:
+${own}`] : [],
+            ...reads.length ? [`Files to read (not edit): ${reads.join(", ")}`] : [],
+            ...unverified ? [`Not verified by the planner (check before relying on it):
+${unverified}`] : []
+          ].join("\n"));
+        }
         if (done) lines.push(`Done when: ${done}`);
         lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
         const query = `${body} ${files.join(" ")}`;
@@ -595,9 +611,9 @@ let plan = null
 if (request) {
   let found = null, errors = null, attempts = 1
   const rules = `Rules for this exploration:
-- Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task.
+- Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task. Read only as far as the decomposition and the dependency judgment need; leave implementation details to the workers.
 - Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
-- Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract, findings (what you learned reading the repository that this task needs: its files, conventions and interfaces to reuse, pitfalls; the worker will not explore again).${requestFile ? `
+- Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract, findings (what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse named with their file, conventions, pitfalls; the worker will not explore again), unverified (what you did not check or could not confirm; omit when nothing).${requestFile ? `
 - Return root: the repository root as an absolute path (your working directory). Every path you return must be repository-relative to it.` : ''}
 - Also return findings: what applies to every task (where the code lives, conventions to follow, pitfalls); short, facts only. Put what applies to one task in that task's findings.
 - Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).

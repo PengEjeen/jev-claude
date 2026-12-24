@@ -347,7 +347,7 @@ describe("jev-fanout request mode", () => {
     for (const a of [{ request: "x" }, { requestFile: "/t/r.md" }]) {
       const calls: Calls = [];
       await runReq(a, { calls });
-      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared", "return findings"]) expect(calls[0]!.prompt, t).toContain(t);
+      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared", "return findings", "Read only as far as the decomposition and the dependency judgment need", "unverified"]) expect(calls[0]!.prompt, t).toContain(t);
     }
   });
   it("a dependent receives the predecessor's contract", async () => {

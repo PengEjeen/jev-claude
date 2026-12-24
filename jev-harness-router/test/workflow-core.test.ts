@@ -23,14 +23,14 @@ describe("planRequest strategy", () => {
     expect(p.pieces).toEqual([]);
     for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.handoff!.text).toContain(`Implement the ${n} module behaviour`);
   });
-  it("gives each worker the findings of its own task, or the shared ones cut at a line end", () => {
+  it("gives each worker the shared findings and the findings of its own task, the shared ones cut at a line end", () => {
     const own = plan([
       { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large", findings: "types live in src/types.ts, FACT-A" },
       { id: "B", title: "B", requirement: "unrelated", writes: ["src/c/"], size: "large", findings: "c module uses zod, FACT-B" },
     ], { findings: "SHARED-FACT" });
     expect(own.pieces.find(x => x.id === "A")!.prompt).toContain("FACT-A");
     expect(own.pieces.find(x => x.id === "A")!.prompt).not.toContain("FACT-B");
-    expect(own.pieces.find(x => x.id === "A")!.prompt).not.toContain("SHARED-FACT");
+    expect(own.pieces.find(x => x.id === "A")!.prompt).toContain("SHARED-FACT");
     const shared = plan([
       { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], size: "large" },
       { id: "B", title: "B", requirement: "unrelated", writes: ["src/c/"], size: "large" },
@@ -40,6 +40,18 @@ describe("planRequest strategy", () => {
     expect(pr).toContain("[cut:");
     expect(pr).not.toContain("LAST-LINE");
     expect(pr.endsWith("\n")).toBe(false);
+  });
+  it("lists the files to read and what the planner did not verify, and tells the worker to use the findings first", () => {
+    const p = plan([
+      { id: "A", title: "A", requirement: "write types", writes: ["src/types.ts"], reads: ["src/base.ts", "src/types.ts"], size: "large", findings: "Registry is class Registry in src/base.ts", unverified: "whether the cache is shared" },
+      { id: "B", title: "B", requirement: "unrelated", writes: ["src/c/"], size: "large" },
+    ]);
+    const a = p.pieces.find(x => x.id === "A")!.prompt;
+    expect(a).toContain("use them first and do not explore the repository again");
+    expect(a).toContain("Files to read (not edit): src/base.ts");
+    expect(a).not.toContain("Files to read (not edit): src/base.ts, src/types.ts");
+    expect(a).toContain("Not verified by the planner (check before relying on it):\nwhether the cache is shared");
+    expect(p.pieces.find(x => x.id === "B")!.prompt).not.toContain("Planner findings");
   });
   it("keeps findings of merged feature tasks together", () => {
     const p = plan([
@@ -236,7 +248,7 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "reads", "requirement", "risk", "shared", "size", "title", "writes"],
+      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "reads", "requirement", "risk", "shared", "size", "title", "unverified", "writes"],
     );
   });
 });
