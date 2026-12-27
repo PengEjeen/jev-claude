@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>작업 지도</title>
+<style>
+:root{
+  --sea:#a9dde4;--sea2:#bfe8ec;--sea3:#d8f3f3;--sand:#fff1cf;--ink:#0c3340;--mute:#4b6a74;--panel:#fff;--soft:#eaf5f6;--line:#cfe2e5;
+  --band:#0c3340;--bandline:rgba(255,255,255,.16);--bandmute:#a9c8d0;--idle:#e3dcc6;--idle2:#c4bb9f;--warn:#ffc247;
+  --c-shop:#2563d9;--d-shop:#173f91;--c-jev:#cf4d18;--d-jev:#8c2f0b;--c-blog:#14835a;--d-blog:#0a5338;--c-docs:#8fa3a8;--d-docs:#6b7f85;
+}
+@media (prefers-color-scheme:dark){:root{
+  --sea:#0b2a36;--sea2:#103644;--sea3:#174553;--sand:#c9b98d;--ink:#eaf6f8;--mute:#9dbac2;--panel:#0f2f3b;--soft:#1a4250;--line:#24505f;
+  --band:#061b24;--idle:#3c5159;--idle2:#26383f;
+  --c-shop:#2f6be0;--d-shop:#163a86;--c-jev:#c94d1a;--d-jev:#7a2a0b;--c-blog:#15835b;--d-blog:#094a32;--c-docs:#70868d;--d-docs:#4a5d63;
+}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--sea);color:var(--ink);overflow:hidden;font:15px/1.45 'Pretendard','Malgun Gothic','Apple SD Gothic Neo',sans-serif}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+#app{height:100dvh;display:flex;flex-direction:column}
+#stage{flex:1;min-height:0;display:flex}
+#mapwrap{flex:1;min-width:0;position:relative}
+#map{position:absolute;inset:0;width:100%;height:100%;display:block}
+svg text{font-family:inherit}
+
+/* 섬 */
+.land{cursor:pointer}.land:focus-visible{outline:none}
+.sh1{fill:var(--sea2)}.sh2{fill:var(--sea3)}.sand{fill:var(--sand)}
+.cliff{fill:var(--d)}.ground{fill:var(--c)}.top{fill:#fff;opacity:.09}
+.off .cliff{fill:var(--idle2)}.off .ground{fill:var(--idle)}
+.halo{fill:none;stroke:var(--ink);stroke-width:4;opacity:0}
+.sel .halo,.land:focus-visible .halo{opacity:1}
+.lift{transition:transform .25s ease}.land:hover .lift{transform:translateY(-4px)}
+.task,.who1{font-weight:800;fill:#fff}.task{letter-spacing:-.035em}
+.pn{font-weight:600;fill:#fff;opacity:.92}
+.off .nm{font-weight:700;fill:var(--ink)}.off .mt{fill:var(--ink);opacity:.75}
+.tree{fill:var(--d);opacity:.55}.off .tree{fill:var(--idle2);opacity:1}
+
+/* 길 */
+.link{fill:none;stroke:#fff;stroke-opacity:.5;stroke-width:3;stroke-linecap:round}
+.way{fill:none;stroke:#fff;stroke-linecap:round}.way.was{stroke-opacity:.4}
+.dot{fill:var(--d)}
+.plate{fill:#fff}.was .plate{fill:#fff;fill-opacity:.18}
+.fl{fill:#0c3340;font-weight:650}.was .fl{fill:#fff;font-weight:500}
+.ic{fill:none;stroke:var(--c);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.was .ic{stroke:#fff}
+.body{fill:#fff}.eye{fill:var(--d)}
+.pulse{fill:none;stroke:#fff;stroke-width:3;transform-box:fill-box;transform-origin:center;animation:pu 2.4s ease-out infinite}
+@keyframes pu{from{transform:scale(1);opacity:.8}to{transform:scale(1.9);opacity:0}}
+.bob{animation:bob 1.6s ease-in-out infinite alternate}@keyframes bob{to{transform:translateY(-4px)}}
+
+/* ChatGPT */
+.gp{fill:none;stroke-linecap:round}.case{stroke:var(--ink);stroke-width:11}.deck{stroke:var(--panel);stroke-width:6}
+.gp.waiting{stroke:var(--ink);stroke-width:4;stroke-dasharray:.1 11}
+.dock{fill:var(--panel);stroke:var(--ink);stroke-width:3}
+.boat{fill:var(--ink)}.sail{fill:var(--panel);stroke:var(--ink);stroke-width:2;stroke-linejoin:round}
+.hub{fill:var(--ink)}.hubin{fill:none;stroke:var(--panel);stroke-width:3;stroke-linejoin:round}
+.hl{font-weight:800;fill:var(--ink)}
+
+/* 시간 */
+#foot{flex:none;background:var(--band);color:#fff;padding:12px 24px 10px}
+.tl{display:grid;grid-template-columns:104px 1fr;align-items:center}
+.nm2{font-size:14px;font-weight:600;white-space:nowrap}
+.trk{position:relative;height:28px}
+.trk::before{content:"";position:absolute;left:0;right:0;top:13px;height:2px;background:var(--bandline)}
+.seg{position:absolute;top:2px;height:24px;min-width:8px;background:var(--c);border-radius:7px;font-size:13px;font-weight:600;line-height:24px;padding:0 9px;overflow:hidden;white-space:nowrap}
+.seg:empty{padding:0}.seg.now{box-shadow:0 0 0 2px var(--band),0 0 0 4px #fff}
+#bar{display:grid;grid-template-columns:104px 1fr auto;align-items:center;min-height:46px;position:relative}
+.axis{color:var(--bandmute);font-size:13px;display:flex;justify-content:space-between;padding-right:20px}
+#ab{width:44px;height:44px;margin-left:-10px;border:0;background:none;display:grid;place-items:center;cursor:pointer;border-radius:10px;color:var(--warn)}
+#ap{position:absolute;left:0;bottom:50px;background:var(--panel);color:var(--ink);border-radius:12px;padding:10px 16px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.3);white-space:nowrap}
+#ap[hidden]{display:none}
+#sw{display:flex;background:rgba(255,255,255,.1);border-radius:12px}
+#sw button{min-width:64px;min-height:44px;border:0;background:none;cursor:pointer;padding:0 12px;border-radius:12px;font-size:14px}
+#sw button[aria-pressed=true]{background:#fff;color:#0c3340;font-weight:700}
+
+/* 대화 */
+#chat{width:372px;flex:none;display:flex;flex-direction:column;background:var(--panel);min-height:0}
+#chat[hidden]{display:none}
+#chat header{display:flex;align-items:center;justify-content:space-between;padding:14px 12px 10px 22px}
+#chat h2{margin:0;font-size:22px;letter-spacing:-.03em}
+#cx{width:44px;height:44px;border:0;background:none;border-radius:12px;cursor:pointer;display:grid;place-items:center}#cx:hover{background:var(--soft)}
+#log{flex:1;overflow:auto;padding:10px 22px;min-height:0;display:flex;flex-direction:column;gap:16px}
+.msg{max-width:88%}.me{align-self:flex-end;text-align:right}
+.who{font-size:13px;color:var(--mute);margin-bottom:4px}
+.tx{font-size:16px;text-align:left;overflow-wrap:anywhere;padding:10px 14px;border-radius:4px 18px 18px 18px;background:var(--soft)}
+.me .tx{background:var(--c);color:#fff;border-radius:18px 4px 18px 18px}
+.none{color:var(--mute)}
+#cf{display:flex;gap:8px;padding:12px 16px 16px}
+#ci{flex:1;min-width:0;min-height:48px;padding:0 16px;border:2px solid var(--line);border-radius:14px;background:var(--panel);font-size:16px}
+#cf button{min-width:76px;min-height:48px;border:0;background:var(--c);color:#fff;border-radius:14px;cursor:pointer;font-weight:700}
+
+@media (max-width:720px){
+  #stage{flex-direction:column}
+  #chat{width:auto;height:46%;border-radius:20px 20px 0 0}#chat header{padding-top:6px;padding-bottom:2px}
+  body.open #rows,body.open .axis span{display:none}
+  #foot{padding:8px 14px 6px}.tl{grid-template-columns:84px 1fr}#bar{grid-template-columns:44px 1fr auto}.trk{height:24px}.seg{height:20px;line-height:20px}.trk::before{top:11px}.nm2{font-size:13px}
+}
+@media (max-width:720px){.axis{visibility:hidden}}
+@media (prefers-reduced-motion:reduce){.pulse,.bob{animation:none}.pulse{opacity:0}.lift{transition:none}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <main id="mapwrap"><svg id="map" role="group" aria-label="작업 지도"></svg></main>
+    <aside id="chat" hidden aria-label="대화">
+      <header><h2 id="ct"></h2><button id="cx" type="button" aria-label="닫기"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4l12 12M16 4L4 16" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></header>
+      <div id="log"></div>
+      <form id="cf"><input id="ci" aria-label="메시지" autocomplete="off"><button type="submit">보내기</button></form>
+    </aside>
+  </div>
+  <footer id="foot">
+    <div id="rows"></div>
+    <div id="bar">
+      <div><button id="ab" type="button" aria-expanded="false" aria-controls="ap" aria-label="경고"><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L22.5 21H1.5Z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v5M12 18v.2" stroke="#0c3340" stroke-width="2.2" stroke-linecap="round"/></svg></button><div id="ap" hidden></div></div>
+      <div class="axis"><span>3시간 전</span><span>지금</span></div>
+      <div id="sw" role="group" aria-label="장면"></div>
+    </div>
+  </footer>
+</div>
+<script src="data.js"></script>
+<script>
+(() => {
+const M = window.MAP, $ = (s) => document.querySelector(s), NS = 'http://www.w3.org/2000/svg';
+const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const SCENES = [['busy', '바쁠 때'], ['one', '하나만'], ['idle', '쉬는 중']];
+const el = (t, a, p, tx) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (tx != null) e.textContent = tx; if (p) p.appendChild(e); return e; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const tw = (s, f) => [...s].reduce((n, c) => n + (c.charCodeAt(0) > 255 ? f : f * 0.58), 0);
+const ago = (m) => m <= 0 ? '방금' : m < 60 ? m + '분 전' : Math.floor(m / 60) + '시간 전';
+const byId = Object.fromEntries(M.projects.map((p) => [p.id, p]));
+
+let scene = 'busy', open = null;
+const parse = () => {
+  const m = /^#(busy|one|idle)(?::(\w+))?$/.exec(location.hash);
+  scene = m ? m[1] : 'busy'; open = m && m[2] && byId[m[2]] ? m[2] : null;
+};
+const sync = () => history.replaceState(null, '', '#' + scene + (open ? ':' + open : ''));
+
+/* 윤곽: 초슈퍼타원 + 프로젝트마다 고정된 물결 */
+const seed = (id) => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+function blob(cx, cy, w, h, id, n = 96) {
+  const s = seed(id), ph = [1, 2, 3].map((i) => ((s >> (i * 4)) % 628) / 100), a = w * .46, b = h * .46, pts = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / n * 2 * Math.PI, c = Math.cos(t), sn = Math.sin(t);
+    const r = Math.pow(Math.pow(Math.abs(c) / a, 3) + Math.pow(Math.abs(sn) / b, 3), -1 / 3)
+      * (1 + .045 * Math.sin(2 * t + ph[0]) + .035 * Math.sin(3 * t + ph[1]) + .022 * Math.sin(5 * t + ph[2]) + .012 * Math.sin(9 * t + ph[0]) + .007 * Math.sin(14 * t + ph[1]));
+    pts.push([cx + r * c, cy + r * sn]);
+  }
+  return pts;
+}
+function smooth(p) {
+  const n = p.length; let d = 'M' + p[0];
+  for (let i = 0; i < n; i++) {
+    const a = p[(i - 1 + n) % n], b = p[i], c = p[(i + 1) % n], e = p[(i + 2) % n];
+    d += `C${b[0] + (c[0] - a[0]) / 6},${b[1] + (c[1] - a[1]) / 6} ${c[0] - (e[0] - b[0]) / 6},${c[1] - (e[1] - b[1]) / 6} ${c}`;
+  }
+  return d + 'Z';
+}
+const scale = (p, cx, cy, k) => p.map(([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
+const scale2 = (p, cx, cy, a, b) => p.map(([x, y]) => [cx + (x - cx) * a, cy + (y - cy) * b]);
+function hit(pts, o, t) { // o에서 t로 쏜 선이 윤곽과 처음 만나는 점
+  let best = null; const dx = t[0] - o[0], dy = t[1] - o[1];
+  pts.forEach((a, i) => {
+    const b = pts[(i + 1) % pts.length], ex = b[0] - a[0], ey = b[1] - a[1], den = dx * ey - dy * ex;
+    if (!den) return;
+    const u = ((a[0] - o[0]) * ey - (a[1] - o[1]) * ex) / den, v = ((a[0] - o[0]) * dy - (a[1] - o[1]) * dx) / den;
+    if (u > 0 && v >= 0 && v <= 1 && (!best || u < best.u)) best = {u, p: [o[0] + u * dx, o[1] + u * dy]};
+  });
+  return best && best.p;
+}
+
+/* 배치: 장면과 창 크기로 계산 */
+const T = {
+  busy: {hub: [.625, .575], slots: [[.03, .06, .55, .93], [.6, .05, .97, .47], [.74, .56, .97, .93], [.585, .73, .705, .93]]},
+  one: {hub: [.735, .5], slots: [[.04, .05, .66, .95], [.82, .03, .99, .31], [.82, .37, .99, .64], [.82, .7, .99, .97]]},
+  idle: {hub: [.5, .5], slots: [[.07, .08, .37, .42], [.63, .08, .93, .42], [.07, .58, .37, .92], [.63, .58, .93, .92]]},
+};
+function plan(W, H, act, rest, sel) {
+  const order = [...act, ...rest], cells = {};
+  if (W >= 720) {
+    const t = T[act.length === 0 ? 'idle' : act.length === 1 ? 'one' : 'busy'];
+    order.forEach((p, i) => { const f = t.slots[i]; cells[p.id] = {x: f[0] * W, y: f[1] * H, w: (f[2] - f[0]) * W, h: (f[3] - f[1]) * H}; });
+    return {cells, hub: [t.hub[0] * W, t.hub[1] * H], r: 27, narrow: false};
+  }
+  const top = 58, m = 8, gap = 8, wt = (p) => sel ? (p.id === sel ? 6 + (act.includes(p) ? .3 * p.minutes : 0) : 2.3) : act.includes(p) ? 3 + .3 * p.minutes : 1.6;
+  const sum = order.reduce((s, p) => s + wt(p), 0), avail = H - top - m - gap * (order.length - 1);
+  let y = top;
+  order.forEach((p) => { const h = avail * wt(p) / sum; cells[p.id] = {x: m, y, w: W - 66 - m, h}; y += h + gap; });
+  return {cells, hub: [W - 30, 28], r: 18, narrow: true};
+}
+
+/* 섬 하나 */
+const BODY = {edit: 'M-6,6L-5,2L4,-7L7,-4L-2,5Z', run: 'M-4,-6L6,0L-4,6Z', read: 'M0,-4C-2,-6 -5,-6 -7,-5L-7,5C-5,4 -2,4 0,6C2,4 5,4 7,5L7,-5C5,-6 2,-6 0,-4L0,6'};
+function tree(g, x, y, k) { el('path', {class: 'tree', d: `M${x},${y - 20 * k}L${x + 8 * k},${y - 4 * k}L${x + 2 * k},${y - 4 * k}L${x + 2 * k},${y}L${x - 2 * k},${y}L${x - 2 * k},${y - 4 * k}L${x - 8 * k},${y - 4 * k}Z`}, g); }
+function land(root, p, c, working, detail) {
+  const cx = c.x + c.w / 2, cy = c.y + c.h / 2, pts = blob(cx, cy, c.w, c.h, p.id), small = Math.min(c.w, c.h);
+  const g = el('g', {class: 'land ' + (working ? 'on' : 'off') + (open === p.id ? ' sel' : ''), tabindex: 0, role: 'button', 'data-id': p.id, 'aria-label': p.name + ' 대화 열기'}, root);
+  g.style.setProperty('--c', `var(--c-${p.id})`); g.style.setProperty('--d', `var(--d-${p.id})`);
+  el('title', {}, g, working ? `${p.name} · ${p.task} · ${p.minutes}분` : p.name);
+  const grow = (px) => scale2(pts, cx, cy, 1 + 2 * px / c.w, 1 + 2 * px / c.h), depth = clamp(small * .035, 5, 14), e = clamp(small * .045, 5, 16);
+  const at = (d, y) => ({d, transform: `translate(0 ${y})`});
+  el('path', {class: 'sh1', ...at(smooth(grow(e * 2.5)), depth)}, g);
+  el('path', {class: 'sh2', ...at(smooth(grow(e * 1.6)), depth)}, g);
+  el('path', {class: 'sand', ...at(smooth(grow(e * .75)), depth)}, g);
+  el('path', {class: 'cliff', ...at(smooth(pts), depth)}, g);
+  const t = el('g', {class: 'lift'}, g);
+  el('path', {class: 'ground', d: smooth(pts)}, t);
+  el('path', {class: 'top', d: smooth(scale(pts, cx, cy - c.h * .01, .86))}, t);
+  el('path', {class: 'halo', d: smooth(grow(e * .75)), transform: `translate(0 ${depth})`}, g);
+  if (!working || !detail) {
+    const last = p.history.length ? p.history[p.history.length - 1].to : 0, big = small > 200;
+    if (small > 110) { tree(t, cx - 26, cy - 14, 1); tree(t, cx - 10, cy - 18, 1.3); tree(t, cx + 8, cy - 14, .9); }
+    const y = small > 110 ? cy + 10 : cy, a = 'middle', wk = working && !detail;
+    el('text', {class: wk ? 'task' : 'nm', x: cx, y, 'text-anchor': a, 'font-size': big ? 22 : 17}, t, p.name);
+    el('text', {class: wk ? 'pn' : 'mt', x: cx, y: y + (big ? 24 : 19), 'text-anchor': a, 'font-size': 14}, t, wk ? p.task : scene !== 'busy' && !last ? '쉬는 중' : ago(last));
+    return {pts, cx, cy};
+  }
+  const iw = c.w * .76, ih = c.h * .78, ix = cx - iw / 2, iy = cy - ih / 2;
+  const s = clamp(Math.min(iw / 1.45, ih) / 230, .82, 1.75), ft = Math.round(clamp(Math.min(iw / tw(p.task, 1) * .82, ih * .17), 19, 46)), fp = Math.round(clamp(ft * .5, 14, 20));
+  const y0 = iy + fp + (ih > 260 ? ih * .03 : 0);
+  el('text', {class: 'pn', x: cx, y: y0, 'text-anchor': 'middle', 'font-size': fp}, t, `${p.name} · ${p.minutes}분`);
+  el('text', {class: 'task', x: cx, y: y0 + ft * 1.08, 'text-anchor': 'middle', 'font-size': ft}, t, p.task);
+  const lead = p.agents.find((a) => !a.parent), kids = p.agents.filter((a) => a.parent);
+  const owner = (f) => p.agents.find((a) => a.target === f.name) || p.agents.find((a) => a.parent && a.kind === f.kind) || lead;
+  const files = p.files.map((f) => ({f, o: owner(f), now: p.agents.some((a) => a.target === f.name)})).sort((a, b) => p.agents.indexOf(a.o) - p.agents.indexOf(b.o));
+  const f3 = Math.round(clamp(13.5 * s, 13, 19)), ph = f3 * 2.15, n = Math.max(1, files.length);
+  const gy0 = y0 + ft * 1.08 + 14 * s + ph / 2, gy1 = iy + ih - ph / 2;
+  const gap = Math.min(ph * 1.75, n > 1 ? (gy1 - gy0) / (n - 1) : 0), ym = (gy0 + gy1) / 2, row = (i) => ym + (i - (n - 1) / 2) * gap;
+  const rL = 21 * s, rK = 16 * s, pw = Math.max(0, ...files.map((x) => tw(x.f.name, f3))) + f3 * 3.4;
+  const span = Math.min(iw, pw + (kids.length ? 330 : 240) * s), xl = cx - span / 2 + rL + 4, xf = cx + span / 2 - pw, xc = kids.length ? (xl + xf) / 2 + 2 : null;
+  const ax = (a) => a === lead ? xl : xc, ar = (a) => a === lead ? rL : rK, ay = {};
+  p.agents.filter((a) => a !== lead).concat(lead ? [lead] : []).forEach((a) => {
+    const ys = files.map((x, i) => x.o === a ? row(i) : null).filter((v) => v != null);
+    if (a === lead) kids.forEach((kd) => ys.push(ay[kd.id]));
+    ay[a.id] = ys.length ? ys.reduce((q, v) => q + v, 0) / ys.length : ym;
+  });
+  const seg = (x1, y1, x2, y2) => { const m = (x1 + x2) / 2; return `M${x1},${y1}C${m},${y1} ${m},${y2} ${x2},${y2}`; };
+  kids.forEach((kd) => el('path', {class: 'link', d: seg(xl + rL, ay[lead.id], xc - rK, ay[kd.id])}, t));
+  files.forEach(({f, o, now}, i) => {
+    const x1 = ax(o) + ar(o) + 5, y1 = ay[o.id], y2 = row(i), d = seg(x1, y1, xf - 5, y2), q = el('g', {class: now ? '' : 'was'}, t);
+    el('title', {}, q, `${f.name} · ${M.kinds[f.kind]}`);
+    const w = el('path', {class: 'way ' + (now ? 'now' : 'was'), d}, q); w.style.strokeWidth = now ? 7 * Math.min(s, 1.5) : 3;
+    if (now && !reduce) {
+      const len = Math.hypot(xf - x1, y2 - y1), cnt = clamp(Math.round(len / 45), 2, 4), dur = len / 42;
+      for (let j = 0; j < cnt; j++) el('animateMotion', {dur: dur + 's', repeatCount: 'indefinite', path: d, begin: -(dur * j / cnt) + 's'}, el('circle', {class: 'dot', r: 2.1 * Math.min(s, 1.5)}, q));
+    }
+    el('rect', {class: 'plate', x: xf, y: y2 - ph / 2, width: tw(f.name, f3) + f3 * 3.4, height: ph, rx: ph * .34}, q);
+    el('path', {class: 'ic', d: BODY[f.kind] || BODY.read, transform: `translate(${xf + f3 * 1.25} ${y2}) scale(${f3 / 14})`}, q);
+    el('text', {class: 'fl', x: xf + f3 * 2.3, y: y2 + f3 * .36, 'font-size': f3}, q, f.name);
+  });
+  p.agents.forEach((a, i) => {
+    const x = ax(a), y = ay[a.id], r = ar(a), q = el('g', {}, t);
+    el('title', {}, q, `${a.name} · ${M.kinds[a.kind]}`);
+    if (a === lead) el('circle', {class: 'pulse', cx: x, cy: y, r}, q);
+    const b = el('g', {class: 'bob'}, q); b.style.animationDelay = -i * .5 + 's';
+    el('circle', {class: 'body', cx: x, cy: y, r}, b);
+    [-1, 1].forEach((k) => el('ellipse', {class: 'eye', cx: x + r * .12 + k * r * .3, cy: y - r * .05, rx: r * .12, ry: r * .2}, b));
+    el('text', {class: 'who1', x, y: y + r + f3 * 1.15, 'text-anchor': 'middle', 'font-size': f3}, q, a.name);
+  });
+  const by = row(n - 1) + ph / 2;
+  if (iy + ih - by > 34 * s) { const ty = iy + ih + 4; [[-.2, 1.1], [-.14, 1.5], [-.09, 1], [.16, 1.2], [.21, .9]].forEach(([k, z]) => tree(t, cx + iw * k, ty, z * s)); }
+  return {pts, cx, cy};
+}
+
+/* ChatGPT까지: 이어짐 = 다리, 기다림 = 오가는 배, 없음 = 바다 */
+function gptPath(root, st, hub, L, i) {
+  const gpt = byId[st.id].gpt;
+  if (gpt === 'none') return;
+  let d, end;
+  if (st.narrow) {
+    const x = hub[0], y = L.cy;
+    end = hit(L.pts, [x, y], [L.cx, L.cy]);
+    d = `M${x},${hub[1] + st.r + 2}L${x},${y - 14}Q${x},${y} ${x - 14},${y}L${end[0]},${end[1]}`;
+  } else {
+    end = hit(L.pts, hub, [L.cx, L.cy]);
+    const len0 = Math.hypot(end[0] - hub[0], end[1] - hub[1]), sx = hub[0] + (end[0] - hub[0]) * (st.r + 2) / len0, sy = hub[1] + (end[1] - hub[1]) * (st.r + 2) / len0;
+    const len = Math.hypot(end[0] - sx, end[1] - sy), o = .1 * len * (i % 2 ? 1 : -1);
+    d = `M${sx},${sy}Q${(sx + end[0]) / 2 - (end[1] - sy) / len * o},${(sy + end[1]) / 2 + (end[0] - sx) / len * o} ${end[0]},${end[1]}`;
+  }
+  if (gpt === 'linked') { el('path', {class: 'gp case', d}, root); el('path', {class: 'gp deck', d}, root); }
+  else el('path', {class: 'gp waiting', d}, root);
+  el('circle', {class: 'dock', cx: end[0], cy: end[1], r: 7}, root);
+  if (gpt === 'waiting') {
+    const b = el('g', {}, root), k = st.narrow ? .8 : 1.15, h = el('g', {transform: `scale(${k})`}, b);
+    el('path', {class: 'sail', d: 'M0,-22L0,-4L13,-4Z'}, h); el('path', {class: 'boat', d: 'M-15,-3L16,-3L9,7L-9,7Z'}, h);
+    if (reduce) b.setAttribute('transform', `translate(${(hub[0] + end[0]) / 2} ${st.narrow ? end[1] - 30 : (hub[1] + end[1]) / 2})`);
+    else el('animateMotion', {dur: '7s', repeatCount: 'indefinite', path: d, keyPoints: '.12;.88;.12', keyTimes: '0;.5;1', calcMode: 'linear', begin: '-2s'}, b);
+  }
+}
+
+function draw() {
+  const svg = $('#map'), W = $('#mapwrap').clientWidth, H = $('#mapwrap').clientHeight;
+  svg.textContent = ''; svg.setAttribute('width', W); svg.setAttribute('height', H);
+  const actIds = M.scenes[scene];
+  const act = actIds.map((id) => byId[id]).sort((a, b) => b.minutes - a.minutes), rest = M.projects.filter((p) => !actIds.includes(p.id));
+  const st = plan(W, H, act, rest, W < 720 && open), L = {};
+  [...act, ...rest].forEach((p) => { st.id = p.id; L[p.id] = land(svg, p, st.cells[p.id], act.includes(p), !(st.narrow && open && open !== p.id)); });
+  [...act, ...rest].forEach((p, i) => { st.id = p.id; gptPath(svg, st, st.hub, L[p.id], i); });
+  const [hx, hy] = st.hub, r = st.r, hg = el('g', {}, svg);
+  const hex = [0, 1, 2, 3, 4, 5].map((k) => `${hx + r * .48 * Math.cos(k * Math.PI / 3 + Math.PI / 6)},${hy + r * .48 * Math.sin(k * Math.PI / 3 + Math.PI / 6)}`).join(' ');
+  el('circle', {class: 'hub', cx: hx, cy: hy, r}, hg); el('polygon', {class: 'hubin', points: hex}, hg);
+  if (st.narrow) el('text', {class: 'hl', x: hx - r - 8, y: hy + 5, 'text-anchor': 'end', 'font-size': 14}, hg, 'ChatGPT');
+  else el('text', {class: 'hl', x: hx + r + 10, y: hy + 6, 'font-size': 17}, hg, 'ChatGPT');
+}
+
+/* 시간 띠 */
+function time() {
+  const rows = $('#rows'); rows.textContent = '';
+  M.projects.forEach((p) => {
+    const r = document.createElement('div'); r.className = 'tl';
+    const n = document.createElement('div'); n.className = 'nm2'; n.textContent = p.name;
+    const t = document.createElement('div'); t.className = 'trk'; t.style.setProperty('--c', 'var(--c-' + p.id + ')');
+    r.append(n, t); rows.append(r);
+    const tw0 = t.clientWidth;
+    p.history.forEach((h) => {
+      const s = document.createElement('div'), w = (h.from - h.to) / 180 * tw0;
+      s.className = 'seg' + (h.to === 0 && M.scenes[scene].includes(p.id) ? ' now' : '');
+      s.style.left = (180 - h.from) / 180 * 100 + '%'; s.style.width = w + 'px'; s.title = h.task;
+      if (w >= tw(h.task, 13) + 20) s.textContent = h.task;
+      t.append(s);
+    });
+  });
+}
+
+/* 대화 */
+function chat() {
+  const c = $('#chat'), p = open && byId[open];
+  document.body.classList.toggle('open', !!p); c.hidden = !p;
+  if (!p) return;
+  $('#ct').textContent = p.name; c.style.setProperty('--c', 'var(--c-' + p.id + ')');
+  const log = $('#log'); log.textContent = '';
+  if (!p.chat.length) { const e = document.createElement('div'); e.className = 'none'; e.textContent = '대화 없음'; log.append(e); }
+  p.chat.forEach((m) => {
+    const d = document.createElement('div'), w = document.createElement('div'), x = document.createElement('div');
+    d.className = 'msg' + (m.who === 'me' ? ' me' : ''); w.className = 'who'; x.className = 'tx';
+    w.textContent = (m.who === 'me' ? '나' : 'ChatGPT') + ' · ' + ago(m.ago); x.textContent = m.text;
+    d.append(w, x); log.append(d);
+  });
+  log.scrollTop = log.scrollHeight;
+}
+
+function render() {
+  $('#sw').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.s === scene));
+  chat(); draw(); time();
+}
+function go(s, o) { scene = s; open = o; sync(); render(); }
+function close() { const id = open; go(scene, null); const g = id && document.querySelector(`[data-id="${id}"]`); if (g) g.focus(); }
+
+SCENES.forEach(([k, v]) => { const b = document.createElement('button'); b.type = 'button'; b.dataset.s = k; b.textContent = v; b.onclick = () => go(k, open); $('#sw').append(b); });
+$('#ap').textContent = M.alerts.join(', ');
+$('#ab').onclick = () => { const x = $('#ap').hidden; $('#ap').hidden = !x; $('#ab').setAttribute('aria-expanded', x); };
+$('#cx').onclick = close;
+$('#cf').onsubmit = (e) => {
+  e.preventDefault(); const i = $('#ci'), v = i.value.trim(); if (!v || !open) return;
+  byId[open].chat.push({who: 'me', text: v, ago: 0}); i.value = ''; chat();
+};
+$('#map').addEventListener('click', (e) => { const g = e.target.closest('.land'); if (g) go(scene, g.dataset.id); });
+$('#map').addEventListener('keydown', (e) => {
+  const g = e.target.closest && e.target.closest('.land');
+  if (g && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); go(scene, g.dataset.id); setTimeout(() => $('#ci').focus(), 0); }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('#ap').hidden) { $('#ap').hidden = true; $('#ab').setAttribute('aria-expanded', 'false'); $('#ab').focus(); }
+  else if (open) close();
+});
+addEventListener('hashchange', () => { parse(); render(); });
+new ResizeObserver(() => { draw(); time(); }).observe($('#mapwrap'));
+parse(); render();
+})();
+</script>
+</body>
+</html>

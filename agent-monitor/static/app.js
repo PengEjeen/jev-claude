@@ -1,9 +1,10 @@
-// Entry point: routing (#/<project>/<tab>), polling, tabs, theme, feed toggle.
-import {setText, setAttr, setHidden, setClass, reconcile, h} from './dom.js';
+// Entry point: routing (#/<project>/<tab>), polling, map and side panel, tabs, menu, theme.
+import {setText, setAttr, setHidden, h} from './dom.js';
 import {S, TABS, applyFocus, refreshControl, say, controllerAvailable} from './core.js';
 import {buildModel} from './model.js';
 import {timeOf} from './fmt.js';
-import {renderTopbar, renderRail, renderNow, renderFeed, renderOverview, currentProject, hrefFor} from './shell.js';
+import {renderTopbar, renderFeed, currentProject, hrefFor} from './shell.js';
+import {renderMap} from './map.js';
 import {renderChat} from './chat.js';
 import {renderBoard} from './board.js';
 import {renderAgents} from './agents.js';
@@ -46,20 +47,12 @@ function parseRoute() {
   }
 }
 
+// Anything that is not a known project is the map; the last tab is remembered for the next one.
 function resolveRoute() {
   const {slug, tab} = parseRoute();
-  const fallbackTab = controllerAvailable() ? 'chat' : 'plan';
-  if (slug === 'overview') return {kind: 'overview', slug: '', tab: S.route.tab};
-  const project = S.model.bySlug.get(slug);
-  if (project) return {kind: 'project', slug, tab: TABS.some((t) => t.id === tab) ? tab : S.route.kind === 'project' ? S.route.tab : fallbackTab};
-  if (!slug) {
-    // No hash: reopen where the user left off, otherwise start on the overview (who is doing what, everywhere).
-    const saved = (store.get('jev.route') || '').replace(/^#\/?/, '').split('/');
-    const last = S.model.bySlug.get(saved[0]);
-    if (last) return {kind: 'project', slug: last.slug, tab: TABS.some((t) => t.id === saved[1]) ? saved[1] : fallbackTab};
-    return {kind: 'overview', slug: '', tab: fallbackTab};
-  }
-  return {kind: 'overview', slug: '', tab: S.route.tab};
+  const project = slug === 'overview' ? null : S.model.bySlug.get(slug);
+  if (!project) return {kind: 'overview', slug: '', tab: S.route.tab};
+  return {kind: 'project', slug, tab: TABS.some((t) => t.id === tab) ? tab : 'chat'};
 }
 
 function go(hash) {
@@ -75,7 +68,9 @@ function buildTabs() {
   tablist.addEventListener('click', (event) => {
     const tab = event.target.closest('[role=tab]');
     const project = currentProject();
-    if (tab && project) go(hrefFor(project, tab.dataset.tab));
+    if (!tab || !project) return;
+    more = true;   // the tab row keeps the focus, also when it lands on Chat
+    go(hrefFor(project, tab.dataset.tab));
   });
   tablist.addEventListener('keydown', (event) => {
     const tabs = [...tablist.querySelectorAll('[role=tab]')];
@@ -86,6 +81,7 @@ function buildTabs() {
     if (target === undefined) return;
     event.preventDefault();
     const next = tabs[(target + tabs.length) % tabs.length];
+    more = true;
     go(hrefFor(project, next.dataset.tab));
     next.focus();
   });
@@ -114,25 +110,80 @@ function renderTabs(project) {
   }
 }
 
-// ------------------------------------------------------------------ rail keyboard (project tablist)
-function bindRail() {
-  const list = $('rail-list');
-  list.addEventListener('keydown', (event) => {
-    const tabs = [...list.querySelectorAll('[role=tab]')];
-    const index = tabs.indexOf(document.activeElement);
-    if (index < 0) return;
-    const step = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[event.key];
-    const target = step !== undefined ? index + step : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : undefined;
+// ------------------------------------------------------------------ map and side panel
+let more = false;          // the other tabs are shown on demand while the chat is open
+let focusPanel = false;    // a keyboard open moves focus into the panel
+let returnTo = '';         // slug of the island that gets focus back after closing
+
+function openProject(slug, keyboard) {
+  const project = S.model.bySlug.get(slug);
+  if (!project) return;
+  focusPanel = keyboard;
+  go(hrefFor(project, 'chat'));
+}
+
+function closePanel() {
+  if (S.route.kind !== 'project') return;
+  returnTo = S.route.slug;
+  go('#/overview');
+}
+
+function bindMap() {
+  const map = $('map');
+  const islandOf = (node) => node.closest?.('[data-slug]');
+  map.addEventListener('click', (event) => {
+    const island = islandOf(event.target);
+    if (island) openProject(island.dataset.slug, false);
+  });
+  map.addEventListener('keydown', (event) => {
+    const island = islandOf(event.target);
+    if (!island) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      openProject(island.dataset.slug, true);
+      return;
+    }
+    const all = [...map.querySelectorAll('[data-slug]')];
+    const index = all.indexOf(island);
+    const target = {ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1, ArrowUp: index - 1, Home: 0, End: all.length - 1}[event.key];
     if (target === undefined) return;
     event.preventDefault();
-    const next = tabs[(target + tabs.length) % tabs.length];
-    go(next.getAttribute('href'));
-    next.focus();
+    all[(target + all.length) % all.length].focus();
   });
-  list.addEventListener('click', (event) => {
-    const a = event.target.closest('a[role=tab]');
-    if (a && location.hash === a.getAttribute('href')) S.render();
+  $('panel-close').addEventListener('click', closePanel);
+  $('panel-more').addEventListener('click', () => {
+    more = $('tabs').hidden;
+    if (!more && S.route.tab !== 'chat') go(hrefFor(currentProject(), 'chat'));
+    else S.render();
   });
+  let frame = 0;
+  new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => S.render()); }).observe($('mapwrap'));
+}
+
+function setMenu(open) {
+  $('app').dataset.menu = open ? 'open' : 'closed';
+  setAttr($('menu-btn'), 'aria-expanded', String(open));
+  if (!open) for (const [id, button] of [['control-pop', 'control-mode'], ['auto-pop', 'auto-pill']]) { setHidden($(id), true); setAttr($(button), 'aria-expanded', 'false'); }
+}
+function setAlerts(open) {
+  setHidden($('alerts'), !open);
+  setAttr($('alert-btn'), 'aria-expanded', String(open));
+}
+
+function bindChrome() {
+  $('menu-btn').addEventListener('click', () => { setAlerts(false); setMenu($('app').dataset.menu !== 'open'); });
+  $('alert-btn').addEventListener('click', () => setAlerts($('alerts').hidden));
+  S.openControl = () => { setMenu(true); if ($('control-pop').hidden) $('control-mode').click(); };
+  // Capture phase: it sees which layer is open before that layer's own Escape handler runs.
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    if ($('logdrawer').contains(document.activeElement)) { event.stopPropagation(); closeLog(); $('panel-close').focus(); return; }   // only the log
+    if ($('view-project').contains(document.activeElement)) { setAlerts(false); setMenu(false); closePanel(); return; }
+    if (!$('control-pop').hidden || !$('auto-pop').hidden) return;
+    if (!$('alerts').hidden) { setAlerts(false); $('alert-btn').focus(); }
+    else if ($('app').dataset.menu === 'open') { setMenu(false); $('menu-btn').focus(); }
+    else closePanel();
+  }, true);
 }
 
 // ------------------------------------------------------------------ render
@@ -140,27 +191,40 @@ function render() {
   if (!S.snap || !S.model) return;
   S.route = resolveRoute();
   const project = currentProject();
-  renderTopbar();
-  renderAutomation();
-  renderRail();
   const overview = S.route.kind === 'overview';
-  $('app').dataset.route = overview ? 'overview' : 'project';
-  setHidden($('view-overview'), !overview);
+  $('app').dataset.route = S.route.kind;
+  $('app').dataset.tab = overview ? '' : S.route.tab;
+  renderAutomation();
+  renderTopbar();
   setHidden($('view-project'), overview);
   document.title = (project ? project.label + ' · ' : '') + 'Agent Monitor';
   if (overview) {
+    more = false;
     if (S.lastSlug) { closeLog(); S.lastSlug = ''; }
-    renderOverview();
   } else {
-    renderNow(project);
+    setText($('ph-name'), project.label);
+    setAttr($('ph-name'), 'title', project.path);
+    setAttr($('view-project'), 'aria-label', project.label);
+    const tabsShown = more || S.route.tab !== 'chat';
+    setHidden($('tabs'), !tabsShown);
+    setAttr($('panel-more'), 'aria-expanded', String(tabsShown));
     renderTabs(project);
     RENDERERS[S.route.tab](project);
-    store.set('jev.route', hrefFor(project));
     if (S.lastSlug !== project.slug) closeLog();
     S.lastSlug = project.slug;
   }
+  renderMap(S.route.slug);
   renderFeed();
   applyFocus();
+  if (focusPanel && !overview) {
+    focusPanel = false;
+    const box = $('composer-text');
+    (box?.getClientRects().length ? box : $('panel-close')).focus();
+  }
+  if (returnTo && overview) {
+    [...$('map').querySelectorAll('[data-slug]')].find((node) => node.dataset.slug === returnTo)?.focus();
+    returnTo = '';
+  }
 }
 
 // ------------------------------------------------------------------ polling
@@ -250,7 +314,7 @@ function applyTheme(mode) {
 function init() {
   initLogs();
   buildTabs();
-  bindRail();
+  bindMap();
   S.render = () => { try { render(); } catch (error) { showRenderError(error); } };
   S.refresh = () => { clearTimeout(timer); tick(); };
 
@@ -262,18 +326,18 @@ function init() {
     applyTheme(theme);
   });
 
-  const stored = store.get('jev.feed');
-  const wide = matchMedia('(min-width: 1100px)').matches;
   const setFeed = (open) => {
     $('app').dataset.feed = open ? 'open' : 'closed';
     setAttr($('feed-toggle'), 'aria-expanded', String(open));
   };
-  setFeed(stored ? stored === 'open' : wide);
-  $('feed-toggle').addEventListener('click', () => {
+  setFeed(store.get('jev.feed') === 'open');
+  const toggleFeed = () => {
     const open = $('app').dataset.feed !== 'open';
     setFeed(open);
     store.set('jev.feed', open ? 'open' : 'closed');
-  });
+  };
+  $('feed-toggle').addEventListener('click', toggleFeed);
+  $('feed-close').addEventListener('click', () => { toggleFeed(); $('panel-close').focus(); });
 
   const pop = $('control-pop');
   const mode = $('control-mode');
@@ -290,11 +354,7 @@ function init() {
     if (event.key === 'Escape' && !pop.hidden) { closePop(); mode.focus(); }
   });
 
-  $('now-toggle').addEventListener('click', () => {
-    const open = $('now').dataset.open !== '1';
-    $('now').dataset.open = open ? '1' : '0';
-    setAttr($('now-toggle'), 'aria-expanded', String(open));
-  });
+  bindChrome();
   $('toast-close').addEventListener('click', () => say(''));
   window.addEventListener('hashchange', () => {
     if (consumeControlHash()) S.refresh();

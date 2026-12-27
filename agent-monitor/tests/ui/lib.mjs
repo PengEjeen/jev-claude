@@ -129,24 +129,43 @@ export const sessionToggles = page => any(page, 'session-toggle', () => page.loc
 export const planCards = page => any(page, 'plan-card', () => page.locator('tr, li, article').filter({ hasText: /ALPHA-ONLY|BETA-ONLY/ }));
 export const text = async page => (await page.locator('body').innerText());
 
+/** Open a project by clicking its island (exact slug, else the first island whose name starts with `name`). */
 export async function selectProject(page, name) {
-  const tabs = await projectTabs(page);
-  await tabs.filter({ hasText: name }).first().click();
-  await page.waitForFunction(n => [...document.querySelectorAll('[role=tab],[data-testid=project-tab]')].some(t => /selected|true/.test(t.getAttribute('aria-selected') || t.getAttribute('aria-current') || '') && t.textContent.includes(n)), name, { timeout: 5000 });
-  await page.waitForTimeout(400);
+  await page.waitForSelector('[data-testid=project-tab]');
+  const slug = await page.evaluate(n => {
+    const all = [...document.querySelectorAll('[data-testid=project-tab]')];
+    const hit = all.find(t => t.dataset.slug === n)
+      || all.filter(t => t.getAttribute('aria-label').startsWith(n)).sort((a, b) => a.getAttribute('aria-label').localeCompare(b.getAttribute('aria-label')))[0];
+    return hit?.dataset.slug;
+  }, name);
+  const island = page.locator(`[data-testid=project-tab][data-slug="${slug}"]`);
+  await island.click();
+  await page.waitForFunction(n => !document.getElementById('view-project').hidden && document.getElementById('ph-name').textContent.startsWith(n), name, { timeout: 5000 });
+  await page.waitForTimeout(700);   // the map narrows or widens and the islands glide to their new places
+}
+
+/** The menu bar (usage, health, control key, automation, theme) is shown on demand. */
+export async function openMenu(page) {
+  if (await page.locator('#app').getAttribute('data-menu') !== 'open') await tid(page, 'menu-button').click();
+}
+export async function closeMenu(page) {
+  if (await page.locator('#app').getAttribute('data-menu') === 'open') await tid(page, 'menu-button').click();
 }
 
 export const TAB_IDS = ['chat', 'plan', 'agents', 'activity', 'usage'];
-/** The unified UI keeps one workspace tab per concern; open one by its data-testid (tab-<id>). */
+/** One workspace tab per concern (data-testid tab-<id>); while the chat is open they sit behind the panel's "more" control. */
 export async function openTab(page, id) {
-  await page.locator(`[data-testid="tab-${id}"]`).click();
+  const tab = page.locator(`[data-testid="tab-${id}"]`);
+  if (!await tab.isVisible()) await tid(page, 'panel-more').click();
+  await tab.click();
   await page.waitForFunction(i => document.querySelector(`[data-testid="tab-${i}"]`)?.getAttribute('aria-selected') === 'true', id, { timeout: 5000 });
   await page.waitForTimeout(250);
 }
-/** Text of every workspace tab of the current project, concatenated (isolation checks look at all of them). */
+export const panelText = page => page.locator('#view-project').innerText();
+/** Text of every workspace tab of the open project (the map behind shows every project by design, so it is left out). */
 export async function allTabsText(page) {
   let out = '';
-  for (const id of TAB_IDS) { await openTab(page, id); await page.waitForTimeout(id === 'agents' ? 1000 : 150); out += '\n' + await text(page); }
+  for (const id of TAB_IDS) { await openTab(page, id); await page.waitForTimeout(id === 'agents' ? 1000 : 150); out += '\n' + await panelText(page) + '\n' + await page.locator('#feed').textContent(); }
   return out;
 }
 

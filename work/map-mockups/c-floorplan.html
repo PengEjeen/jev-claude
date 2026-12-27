@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>작업 평면도</title>
+<style>
+:root{--bg:#f3f1ec;--paper:#fffef9;--ink:#23272e;--ink2:#555c67;--wall:#2f343c;--off:#cdcdc7;--lit:#fffdf3;--cf:#e7e6e0;--desk:#d8c7a6;--surf:#fff;
+--shop:#2a78d6;--jev:#eb6834;--blog:#1baa7a;--docs:#8a909a;--focus:#1456b8;--warn:#9a5b00;--line:#d6d3cb}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--paper:#1d2025;--ink:#eceef1;--ink2:#a4abb5;--wall:#8b94a1;--off:#0a0b0d;--lit:#272b32;--cf:#1e2127;--desk:#564f3c;--surf:#20242a;
+--shop:#3987e5;--jev:#d95926;--blog:#199e70;--docs:#8f96a1;--focus:#8ab4f8;--warn:#f0b44c;--line:#2f343c}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--ink);font:14px/1.4 'Pretendard','Malgun Gothic','Apple SD Gothic Neo',sans-serif}
+button,input{font:inherit;color:inherit}
+#app{height:100dvh;display:grid;grid-template-columns:1fr;grid-template-rows:1fr;min-height:0}
+#app.open{grid-template-columns:1fr 380px}
+#main{display:grid;grid-template-rows:1fr auto;min-width:0;min-height:0}
+#stage{position:relative;overflow:auto;min-height:0}
+#plan{display:block}
+#alert-wrap{position:absolute;top:4px;right:8px;display:flex;flex-direction:column;align-items:flex-end;z-index:2}
+#alert{width:44px;height:44px;border:0;background:none;border-radius:6px;cursor:pointer;display:grid;place-items:center}
+#alert svg{width:26px;height:26px;fill:none;stroke:var(--warn);stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round}
+#alert-pop{background:var(--surf);border:1px solid var(--line);border-radius:6px;padding:8px 12px;box-shadow:0 4px 14px #0003;margin-top:2px}
+#alert-pop[hidden]{display:none}
+#foot{display:flex;align-items:flex-end;gap:12px;padding:0 12px 6px 12px}
+#strip{flex:1;min-width:0;height:114px;display:block}
+#scenes{display:flex;border:1.5px solid var(--wall);border-radius:6px;overflow:hidden;margin-bottom:2px}
+#scenes button{height:44px;min-width:70px;padding:0 12px;border:0;background:transparent;cursor:pointer}
+#scenes button+button{border-left:1.5px solid var(--wall)}
+#scenes button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+button:focus-visible,input:focus-visible,.room:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.room{cursor:pointer;outline:none}
+.room .fring{opacity:0}
+.room:focus-visible .fring{opacity:1}
+.room .ring{opacity:0}
+.room.sel .ring{opacity:1}
+.room:hover .floor{filter:brightness(1.05)}
+.lit{--fl:color-mix(in srgb,var(--c) 15%,var(--lit))}
+.off{--fl:var(--off)}
+.floor{fill:var(--fl)}
+.wall{fill:none;stroke:var(--wall);stroke-width:6;stroke-linejoin:miter}
+.cfloor{fill:var(--cf)}
+.nm{font-size:15px;font-weight:700;fill:var(--ink)}
+.tk{font-size:13px;fill:var(--ink2)}
+.lab{font-size:13px;fill:var(--ink);text-anchor:middle}
+.mn{font-size:14px;fill:var(--ink);text-anchor:end}
+.cn{font-size:13px;font-weight:700;fill:var(--ink)}
+.off .slot{opacity:.55}
+.desk{fill:var(--desk);stroke:var(--wall);stroke-width:1.5}
+.sheet{fill:var(--paper);stroke:var(--wall);stroke-width:1}
+.thin{stroke:var(--wall);stroke-width:1.2;fill:none}
+.term{fill:var(--ink)}
+.termk{stroke:var(--paper);stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.cur{fill:var(--paper)}
+.pen{stroke:var(--ink);stroke-width:3.5;stroke-linecap:round}
+.ag{fill:var(--c);stroke:var(--paper);stroke-width:2}
+.halo{fill:none;stroke:var(--c);stroke-width:2}
+.dleaf{stroke:var(--ink);stroke-width:2.5;stroke-linecap:round;fill:none}
+.darc{stroke:var(--ink2);stroke-width:1.2;stroke-dasharray:3 3;fill:none}
+.jamb{fill:var(--wall)}
+.dfl{fill:var(--fl)}
+.dcf{fill:var(--cf)}
+.wdot{fill:var(--ink)}
+.wring{fill:none;stroke:var(--ink);stroke-width:1.8}
+.brick{fill:var(--wall)}
+.brickx{stroke:var(--cf);stroke-width:1.5}
+.lampf{fill:var(--c);stroke:none}
+.lampr{stroke:var(--c);stroke-width:2;stroke-linecap:round}
+.lampo{fill:none;stroke:var(--ink2);stroke-width:2}
+.ring{fill:none;stroke:var(--ink);stroke-width:2.5}
+.fring{fill:none;stroke:var(--focus);stroke-width:3.5}
+.track{fill:var(--off)}
+.seg{fill:var(--c)}
+.tick{stroke:var(--line);stroke-width:1}
+.sl{font-size:13px;fill:var(--ink)}
+.ax{font-size:13px;fill:var(--ink2)}
+.anim .pen{transform-box:fill-box;transform-origin:0% 100%;animation:pen .55s ease-in-out infinite alternate}
+.anim .cur{animation:blink 1s steps(2) infinite}
+.anim .rp{transform-box:fill-box;transform-origin:0% 50%;animation:flip 1.4s ease-in-out infinite}
+.anim .bob{animation:bob .7s ease-in-out infinite alternate}
+.anim .halo{transform-box:fill-box;transform-origin:center;animation:halo 1.8s ease-out infinite}
+.anim .halo.h2{animation-delay:.9s}
+.anim .look{transform-box:fill-box;transform-origin:center;animation:look 1.6s ease-in-out infinite alternate}
+.anim .wring{transform-box:fill-box;transform-origin:center;animation:wait 1.5s ease-out infinite}
+@keyframes pen{from{transform:rotate(-12deg)}to{transform:rotate(10deg)}}
+@keyframes blink{50%{opacity:0}}
+@keyframes flip{0%,60%,100%{transform:scaleX(1)}80%{transform:scaleX(.15)}}
+@keyframes bob{from{transform:translateY(0)}to{transform:translateY(-2.5px)}}
+@keyframes halo{0%{transform:scale(.55);opacity:.9}100%{transform:scale(1.5);opacity:0}}
+@keyframes look{from{transform:rotate(-18deg)}to{transform:rotate(18deg)}}
+@keyframes wait{0%{transform:scale(.7);opacity:1}100%{transform:scale(1.7);opacity:0}}
+@media (prefers-reduced-motion:reduce){.anim *{animation:none!important}}
+.halo.h2{display:none}
+.anim .halo.h2{display:inline}
+.halo{opacity:.7}
+#chat{display:none;flex-direction:column;min-height:0;background:var(--surf);border-left:1.5px solid var(--wall)}
+#app.open #chat{display:flex}
+#chat header{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 16px;border-bottom:1px solid var(--line)}
+#chat h2{margin:0;font-size:16px;flex:1;min-width:0}
+#close{width:44px;height:44px;border:0;background:none;border-radius:6px;cursor:pointer;display:grid;place-items:center}
+#close svg{width:20px;height:20px;stroke:var(--ink);stroke-width:2.2;stroke-linecap:round}
+#msgs{flex:1;min-height:0;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.m{max-width:88%;padding:8px 12px;border-radius:6px;background:var(--bg);align-self:flex-start}
+.m.me{align-self:flex-end;background:color-mix(in srgb,var(--ink) 12%,var(--surf))}
+.m small{display:block;color:var(--ink2);font-size:13px}
+#send{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line)}
+#send input{flex:1;min-width:0;height:44px;padding:0 12px;border:1.5px solid var(--wall);border-radius:6px;background:var(--bg)}
+#send input:disabled{opacity:.6}
+#send button{height:44px;padding:0 16px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);cursor:pointer}
+#send button:disabled{opacity:.4;cursor:default}
+@media (max-width:720px){
+ #app.open{grid-template-columns:1fr;grid-template-rows:1fr 44dvh}
+ #chat{border-left:0;border-top:1.5px solid var(--wall)}
+ #app.open #foot{display:none}
+ #foot{flex-direction:column;align-items:stretch;gap:2px}
+ #scenes{align-self:flex-end;margin-bottom:0}
+ #strip{height:114px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+ <main id="main">
+  <div id="stage">
+   <svg id="plan" role="group" aria-label="작업 평면도"></svg>
+   <div id="alert-wrap"><button id="alert" aria-expanded="false" aria-controls="alert-pop"><svg viewBox="0 0 24 24"><path d="M12 3 22 20H2Z"/><path d="M12 10v5M12 17.5v.5"/></svg></button><div id="alert-pop" hidden></div></div>
+  </div>
+  <footer id="foot"><svg id="strip" role="img" aria-label="최근 3시간 불 켜진 시간"></svg><div id="scenes" role="group" aria-label="장면"></div></footer>
+ </main>
+ <aside id="chat" aria-label="대화">
+  <header><h2 id="ctitle"></h2><button id="close" aria-label="닫기"><svg viewBox="0 0 20 20"><path d="M3 3 17 17M17 3 3 17"/></svg></button></header>
+  <div id="msgs"></div>
+  <form id="send"><input id="inp" autocomplete="off" aria-label="메시지"><button id="sbtn">보내기</button></form>
+ </aside>
+</div>
+<script src="data.js"></script>
+<script>
+const NS = 'http://www.w3.org/2000/svg';
+const $ = (id) => document.getElementById(id);
+const SCENES = [['busy', '바쁠 때'], ['one', '하나만'], ['idle', '쉬는 중']];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let scene = 'busy', sel = null;
+const sent = {};
+
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function h(tag, props, parent, text) {
+  const e = document.createElement(tag);
+  Object.assign(e, props || {});
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function parse() {
+  const [s, p] = location.hash.slice(1).split(':');
+  scene = MAP.scenes[s] ? s : 'busy';
+  sel = MAP.projects.some((x) => x.id === p) ? p : null;
+}
+const go = (s, p) => { location.hash = p ? s + ':' + p : s; };
+
+// 방 안 책상 자리: 지휘자 자리(책상 없음) + 파일마다 하나
+function slotsOf(p, work) {
+  const out = [];
+  if (!work) return p.files.map((f) => ({file: f}));
+  const lead = p.agents.find((a) => a.kind === 'delegate' && !a.target);
+  if (lead) out.push({podium: lead});
+  const byT = {};
+  p.agents.forEach((a) => { if (a.target) byT[a.target] = a; });
+  p.files.forEach((f) => { out.push({file: f, agent: byT[f.name]}); delete byT[f.name]; });
+  Object.values(byT).forEach((a) => out.push({file: {name: a.target, kind: a.kind}, agent: a}));
+  return out;
+}
+
+function grid(zw, zh, n) {
+  let best = null;
+  for (let cols = 1; cols <= Math.min(n, Math.max(1, Math.floor(zw / 104))); cols++) {
+    const rows = Math.ceil(n / cols), cw = zw / cols;
+    const s = clamp(Math.min(cw / 104, zh / rows / 88), 1, 1.9);
+    if (!best || s > best.s - 0.01) best = {cols, rows, cw, s, rowH: Math.min(zh / rows, 88 * s * 1.1)};
+  }
+  return best;
+}
+
+// 배치: 장면과 화면 크기로 계산. 넓으면 방을 가로로 늘어놓고 상담실이 아래, 좁으면 방을 세로로 쌓고 상담실이 왼쪽.
+function layout(W, H) {
+  const work = new Set(MAP.scenes[scene]);
+  const rs = MAP.projects.map((p) => {
+    const w = work.has(p.id);
+    return {p, work: w, n: slotsOf(p, w).length, files: p.files.length};
+  });
+  const M = 12, TOP = 52, wide = W >= 760;
+  if (wide) {
+    const T = 76, availW = W - 2 * M, roomsH = Math.max(300, H - TOP - M - T);
+    let idleS = 0, workS = 0;
+    rs.forEach((r) => {
+      if (r.work) { r.w = Math.min(560, 250 + 70 * r.n); workS += r.w; } else { r.w = 130 + 28 * r.files; idleS += r.w; }
+    });
+    const k = workS ? Math.min(1, (availW - idleS) / workS) : 1;
+    rs.forEach((r) => { if (r.work) r.w *= k; r.h = Math.round(roomsH * (r.work ? Math.min(1, 0.55 + 0.12 * r.n) : 0.42 + 0.05 * r.files)); });
+    const BW = rs.reduce((a, r) => a + r.w, 0), maxH = Math.max(...rs.map((r) => r.h));
+    let x = M + (availW - BW) / 2;
+    const y0 = TOP + (roomsH - maxH) / 2 + (H - TOP - M - T - roomsH) / 2;
+    rs.forEach((r) => { r.x = x; r.y = y0 + maxH - r.h; x += r.w; });
+    return {wide, rs, consult: {x: M + (availW - BW) / 2, y: y0 + maxH, w: BW, h: T}, H, W};
+  }
+  const T = 68, RW = W - 2 * M - T, x0 = M + T, availH = H - TOP - M;
+  rs.forEach((r) => {
+    r.c = !!sel && r.p.id !== sel;
+    r.w = r.work ? RW : Math.max(150, RW * 0.62);
+    const rows = r.work && !r.c ? Math.ceil(r.n / Math.max(1, Math.floor((r.w - 24) / 104))) : 0;
+    r.min = r.work && !r.c ? 52 + rows * 88 + 12 : 56;
+  });
+  let sum = rs.reduce((a, r) => a + r.min, 0);
+  const extra = Math.max(0, availH - sum), wmin = rs.filter((r) => r.work).reduce((a, r) => a + r.min, 0);
+  rs.forEach((r) => {
+    r.h = r.min + (wmin ? (r.work ? Math.min(extra * r.min / wmin, r.min * 0.6) : 0) : Math.min(extra / rs.length, r.min * 0.6));
+  });
+  const BH = rs.reduce((a, r) => a + r.h, 0), Hs = Math.max(H, TOP + BH + M);
+  let y = TOP + Math.max(0, (availH - BH) / 2);
+  const y0 = y;
+  rs.forEach((r) => { r.x = x0; r.y = y; y += r.h; });
+  return {wide, rs, consult: {x: M, y: y0, w: T, h: BH}, H: Hs, W};
+}
+
+function lamp(g, cx, cy, on) {
+  if (!on) { el('circle', {cx, cy, r: 5, class: 'lampo'}, g); return; }
+  el('circle', {cx, cy, r: 4.5, class: 'lampf'}, g);
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    el('line', {x1: cx + Math.cos(a) * 7.5, y1: cy + Math.sin(a) * 7.5, x2: cx + Math.cos(a) * 10, y2: cy + Math.sin(a) * 10, class: 'lampr'}, g);
+  }
+}
+
+// 책상 하나: 위쪽 파일 이름, 책상 위 물건(수정=연필, 실행=터미널, 읽기=책), 아래쪽 에이전트
+function drawSlot(parent, sl, work, tx, ty, s, p) {
+  const g = el('g', {class: 'slot' + (work && sl.agent ? ' anim' : ''), transform: `translate(${tx},${ty}) scale(${s})`}, parent);
+  if (sl.podium) {
+    el('circle', {cx: 0, cy: 44, r: 22, class: 'halo'}, g);
+    el('circle', {cx: 0, cy: 44, r: 22, class: 'halo h2'}, g);
+    el('circle', {cx: 0, cy: 44, r: 9, class: 'ag'}, g);
+    el('title', {}, g, `${sl.podium.name} · ${MAP.kinds.delegate}`);
+    return;
+  }
+  const kind = (sl.agent || sl.file).kind || sl.file.kind;
+  const f = sl.file;
+  el('text', {x: 0, y: 13, class: 'lab'}, g, f.name);
+  el('rect', {x: -36, y: 22, width: 72, height: 30, rx: 3, class: 'desk'}, g);
+  const o = el('g', {transform: 'translate(0,37)'}, g);
+  if (f.kind === 'edit') {
+    el('rect', {x: -18, y: -9, width: 24, height: 18, class: 'sheet'}, o);
+    el('path', {d: 'M-13-3H1M-13 3H-3', class: 'thin'}, o);
+    el('line', {x1: 6, y1: 6, x2: 19, y2: -7, class: 'pen'}, o);
+  } else if (f.kind === 'run') {
+    el('rect', {x: -18, y: -10, width: 36, height: 20, rx: 2, class: 'term'}, o);
+    el('path', {d: 'M-12-4 -7 0-12 4', class: 'termk'}, o);
+    el('rect', {x: -2, y: 3, width: 9, height: 2.5, class: 'cur'}, o);
+  } else {
+    el('path', {d: 'M-18-8-1-6V10L-18 8Z', class: 'sheet'}, o);
+    el('path', {d: 'M18-8 1-6V10L18 8Z', class: 'sheet rp'}, o);
+  }
+  if (sl.agent) {
+    const a = el('g', {class: kind === 'edit' ? 'bob' : ''}, g);
+    if (kind === 'run') el('circle', {cx: 0, cy: 70, r: 18, class: 'halo'}, g);
+    el('ellipse', {cx: 0, cy: 73, rx: 14, ry: 7, class: 'ag'}, a);
+    el('circle', {cx: 0, cy: 65, r: 7, class: 'ag' + (kind === 'read' ? ' look' : '')}, a);
+    el('title', {}, g, `${sl.agent.name} · ${MAP.kinds[kind]} · ${f.name}`);
+  } else {
+    el('title', {}, g, `${f.name} · ${MAP.kinds[f.kind]}`);
+  }
+}
+
+function drawRoom(svg, L, r) {
+  const {p, work, x, y, w, h} = r;
+  const g = el('g', {class: 'room ' + (work ? 'lit' : 'off') + (sel === p.id ? ' sel' : ''), transform: `translate(${x},${y})`, tabindex: 0, role: 'button', 'aria-label': p.name + (work ? ', ' + p.task : '')}, svg);
+  g.style.setProperty('--c', `var(--${p.id}, var(--docs))`);
+  el('title', {}, g, p.name + (work ? ' · ' + p.task : ''));
+  el('rect', {width: w, height: h, class: 'floor'}, g);
+  el('text', {x: 14, y: 26, class: 'nm'}, g, p.name);
+  if (work) {
+    el('text', {x: 14, y: 46, class: 'tk'}, g, p.task);
+    const t = el('text', {x: w - 14, y: 26, class: 'mn'}, g, p.minutes + '분');
+    lamp(g, w - 14 - t.getBBox().width - 18, 21, true);
+  } else {
+    const nb = g.querySelector('.nm').getBBox().width;
+    if (nb + 14 + 36 < w) lamp(g, w - 20, 21, false);
+  }
+  // 책상
+  const list = slotsOf(p, work);
+  const zw = w - 24, zh = h - 56 - 12;
+  if (!r.c && list.length && zw >= 104 && (work || (L.wide && grid(zw, 1e4, list.length).rows * 88 <= zh))) {
+    const G = grid(zw, zh, list.length), top = 56 + (zh - G.rows * G.rowH) / 2;
+    list.forEach((sl, i) => {
+      const c = i % G.cols, rw = Math.floor(i / G.cols), inRow = Math.min(G.cols, list.length - rw * G.cols);
+      const cx = 12 + (G.cols - inRow) * G.cw / 2 + (c + 0.5) * G.cw;
+      drawSlot(g, sl, work, cx, top + (rw + 0.5) * G.rowH - 44 * G.s, G.s, p);
+    });
+  }
+  el('rect', {width: w, height: h, class: 'wall'}, g);
+  el('rect', {x: 7, y: 7, width: w - 14, height: h - 14, class: 'ring'}, g);
+  el('rect', {x: 7, y: 7, width: w - 14, height: h - 14, class: 'fring'}, g);
+  // 문: 방과 상담실 사이 벽
+  const d = el('g', {class: work ? 'anim' : '', transform: L.wide ? `translate(${w / 2},${h})` : `translate(0,${h / 2}) rotate(90)`}, g);
+  const st = p.gpt;
+  if (st === 'none') {
+    el('rect', {x: -20, y: -4, width: 40, height: 8, class: 'brick'}, d);
+    el('path', {d: 'M-12 4 -4-4M-2 4 6-4M8 4 16-4', class: 'brickx'}, d);
+  } else {
+    el('rect', {x: -20, y: -3.6, width: 40, height: 3.6, class: 'dfl'}, d);
+    el('rect', {x: -20, y: 0, width: 40, height: 3.6, class: 'dcf'}, d);
+    el('rect', {x: -23, y: -3.5, width: 5, height: 7, class: 'jamb'}, d);
+    el('rect', {x: 18, y: -3.5, width: 5, height: 7, class: 'jamb'}, d);
+    if (st === 'linked') {
+      el('path', {d: 'M-20 38A38 38 0 0 0 18 0', class: 'darc'}, d);
+      el('line', {x1: -20, y1: 0, x2: -20, y2: 38, class: 'dleaf'}, d);
+    } else {
+      el('line', {x1: -19, y1: 0, x2: 19, y2: 0, class: 'dleaf'}, d);
+      el('circle', {cx: 0, cy: 22, r: 11, class: 'wring'}, d);
+      el('circle', {cx: 0, cy: 22, r: 6, class: 'wdot'}, d);
+    }
+    el('title', {}, d, 'ChatGPT ' + MAP.gpt[st]);
+  }
+  const act = () => go(scene, sel === p.id ? null : p.id);
+  g.addEventListener('click', act);
+  g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); act(); } });
+}
+
+function drawMap() {
+  const stage = $('stage'), svg = $('plan');
+  const L = layout(stage.clientWidth, stage.clientHeight);
+  svg.setAttribute('width', L.W); svg.setAttribute('height', L.H);
+  svg.setAttribute('viewBox', `0 0 ${L.W} ${L.H}`);
+  svg.replaceChildren();
+  const c = L.consult;
+  const cg = el('g', {transform: `translate(${c.x},${c.y})`}, svg);
+  el('rect', {width: c.w, height: c.h, class: 'cfloor'}, cg);
+  if (L.wide) el('text', {x: 16, y: c.h / 2 + 5, class: 'cn'}, cg, 'ChatGPT');
+  else el('text', {x: c.w / 2, y: 22, class: 'cn', 'text-anchor': 'middle'}, cg, 'ChatGPT');
+  el('rect', {width: c.w, height: c.h, class: 'wall'}, cg);
+  L.rs.forEach((r) => drawRoom(svg, L, r));
+}
+
+function drawStrip() {
+  const svg = $('strip'), W = Math.floor(svg.getBoundingClientRect().width) || 300;
+  svg.setAttribute('viewBox', `0 0 ${W} 114`);
+  svg.replaceChildren();
+  const x0 = 92, bw = W - x0 - 14, work = new Set(MAP.scenes[scene]);
+  const X = (m) => x0 + (180 - m) / 180 * bw;
+  [60, 120].forEach((m) => el('line', {x1: X(m), x2: X(m), y1: 2, y2: 92, class: 'tick'}, svg));
+  MAP.projects.forEach((p, i) => {
+    const y = 4 + i * 22, g = el('g', {}, svg);
+    g.style.setProperty('--c', `var(--${p.id}, var(--docs))`);
+    el('text', {x: 0, y: y + 15, class: 'sl'}, g, p.name);
+    el('rect', {x: x0, y: y + 9, width: bw, height: 4, rx: 2, class: 'track'}, g);
+    p.history.forEach((s) => {
+      if (s.to === 0 && !work.has(p.id)) return; // 이 장면에서 쉬는 프로젝트는 지금 불이 꺼져 있다
+      const sg = el('rect', {x: X(s.from), y: y + 4, width: Math.max(4, (s.from - s.to) / 180 * bw), height: 14, rx: 2, class: 'seg'}, g);
+      el('title', {}, sg, `${s.task} · ${s.from - s.to}분`);
+    });
+  });
+  [['3시간 전', 0, 'start'], ['2시간', 60, 'middle'], ['1시간', 120, 'middle'], ['지금', 180, 'end']].forEach(([t, m, a]) => el('text', {x: x0 + m / 180 * bw, y: 108, class: 'ax', 'text-anchor': a}, svg, t));
+}
+
+function drawChat() {
+  const p = MAP.projects.find((x) => x.id === sel);
+  $('app').classList.toggle('open', !!p);
+  if (!p) return;
+  $('ctitle').textContent = p.name;
+  const box = $('msgs');
+  box.replaceChildren();
+  const lines = p.chat.concat(sent[p.id] || []);
+  lines.forEach((m) => {
+    const d = h('div', {className: 'm ' + m.who}, box);
+    h('small', {}, d, (m.who === 'me' ? '나' : 'ChatGPT') + ' · ' + (m.ago ? m.ago + '분 전' : '방금'));
+    h('span', {}, d, m.text);
+  });
+  box.scrollTop = box.scrollHeight;
+  const off = p.gpt === 'none';
+  $('inp').disabled = off; $('sbtn').disabled = off;
+  $('inp').placeholder = off ? 'ChatGPT 연결 안 됨' : '메시지';
+}
+
+function render() {
+  parse();
+  document.querySelectorAll('#scenes button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.s === scene));
+  drawChat();
+  drawMap();
+  drawStrip();
+  const o = document.querySelector('.room.sel');
+  if (o && matchMedia('(max-width:720px)').matches) o.scrollIntoView({block: 'nearest'});
+}
+
+SCENES.forEach(([s, t]) => {
+  const b = h('button', {type: 'button'}, $('scenes'), t);
+  b.dataset.s = s;
+  b.addEventListener('click', () => go(s, sel));
+});
+$('alert-pop').replaceChildren(...MAP.alerts.map((a) => h('div', {}, null, a)));
+$('alert').setAttribute('aria-label', '경고 ' + MAP.alerts.length + '건');
+$('alert').addEventListener('click', () => {
+  const pop = $('alert-pop'), open = pop.hidden;
+  pop.hidden = !open;
+  $('alert').setAttribute('aria-expanded', open);
+});
+$('close').addEventListener('click', () => { const id = sel; go(scene, null); setTimeout(() => { const r = document.querySelector(`.room[aria-label^="${id}"]`); if (r) r.focus(); }, 0); });
+$('send').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('inp').value.trim();
+  if (!v || !sel) return;
+  (sent[sel] = sent[sel] || []).push({who: 'me', text: v, ago: 0});
+  $('inp').value = '';
+  drawChat();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('alert-pop').hidden) { $('alert-pop').hidden = true; $('alert').setAttribute('aria-expanded', 'false'); } else if (sel) $('close').click();
+});
+addEventListener('hashchange', render);
+let raf = 0;
+new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(render); }).observe($('stage'));
+render();
+</script>
+</body>
+</html>

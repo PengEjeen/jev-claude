@@ -42,7 +42,13 @@ export function register(on) {
         if (!(await $.fs.exists(tsx)) || !(await $.fs.exists(script))) return next(e)
         argv = ['timeout', TIMEOUT_S, tsx, script]
       }
-      const payload = JSON.stringify({ prompt: text, origin: e.origin, command: e.command, hasAttachments: Boolean(e.attachments && e.attachments.length) })  // cwd: the gate process starts in the session's working directory
+      let hasWorkflowTool // undefined (dropped from the JSON) when the list cannot be read
+      try {
+        hasWorkflowTool = (await $.tool.list()).some((t) => t.name === 'Workflow')
+      } catch {
+        // the gate then words the fallback as conditional
+      }
+      const payload = JSON.stringify({ hasWorkflowTool, prompt: text, origin: e.origin, command: e.command, hasAttachments: Boolean(e.attachments && e.attachments.length) })  // cwd: the gate process starts in the session's working directory
       const out = await $.process.run([...argv, payload])
       if (out.exitCode !== 0) return next(e)
       const result = JSON.parse(out.stdout.trim().split('\n').pop())

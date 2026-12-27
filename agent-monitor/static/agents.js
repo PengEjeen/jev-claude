@@ -1,4 +1,5 @@
 // 에이전트 tab: lead Claude Code -> JEV router -> agents, config summary, sessions (execution graph), processes.
+import {headlineOf} from './map-data.js';
 import {h, fill, reconcile, setText, setAttr, setHidden, setClass, whenChanged, svgIcon} from './dom.js';
 import {S, canControlPath, control, trackOpen} from './core.js';
 import {renderActions, badge, emptyState} from './widgets.js';
@@ -205,7 +206,8 @@ function renderSessions(project) {
       setText(name, s.name);
       setText(tag, s.engine + (s.parent && byId.has(s.parent) ? ' · 서브에이전트' : ''));
       setAttr(tag, 'data-engine', s.engine);
-      setText(doing, last ? [last.agent, last.stage, resultOf(last).label].filter(Boolean).join(' · ') + ' (' + events.length + '건)' + (plan ? ' · 기획 “' + plan.title + '”' : '') : plan ? '기획 “' + plan.title + '”' : '이벤트 없음');
+      const what = s.work?.title || s.work?.request ? headlineOf(s) + ' · ' : '';
+      setText(doing, what + (last ? [last.agent, last.stage, resultOf(last).label].filter(Boolean).join(' · ') + ' (' + events.length + '건)' + (plan ? ' · 기획 “' + plan.title + '”' : '') : plan ? '기획 “' + plan.title + '”' : 'JEV 이벤트 없음'));
       whenChanged(status, 'st', s.status, () => status.replaceChildren(badge(statusLabel(s.status), s.status === 'running' ? 'ok' : s.status === 'failed' ? 'bad' : s.status === 'complete' ? 'neutral' : 'warn', s.status === 'running' ? 'play' : s.status === 'failed' ? 'x' : null)));
       setText(model, s.model || '–');
       setText(time, when(s.updated));

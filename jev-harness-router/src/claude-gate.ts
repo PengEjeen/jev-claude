@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { claudeIntent, hardBan, isHarnessPrompt } from "./claude-intent.ts";
 import { pickStrategy, simpleEvidence, type StrategyResult } from "./claude-strategy.ts";
 import { record } from "./claude-telemetry.ts";
@@ -16,6 +16,8 @@ export interface GateInput {
   hasAttachments?: boolean;
   cwd: string;
   env?: Record<string, string | undefined>;
+  /** From the mod's $.tool.list(); absent when it could not be read. */
+  hasWorkflowTool?: boolean;
 }
 export type GateResult = { action: "pass"; why: string } | { action: "workflow"; requestFile: string; text: string; why: string };
 
@@ -66,7 +68,6 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   const pass = (why: string, complex = false) => ({ action: "pass" as const, why, complex });
   if (env.JEV_DISABLED === "1") return pass("jev-disabled");
   if (env.JEV_REQUEST_MODE === "0") return pass("request-mode-off");
-  if (env.CLAUDE_CODE_DISABLE_WORKFLOWS === "1") return pass("workflows-disabled");
   if (input.command || prompt.trimStart().startsWith("/")) return pass("slash-command");
   const kind = input.origin?.kind;
   if (kind === "plugin" || kind === "task-notification") return pass(`origin-${kind}`);
@@ -84,14 +85,23 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
 
   const now = Date.now();
   const id = `${now.toString(36).padStart(9, "0")}-${createHash("sha1").update(prompt).digest("hex").slice(0, 8)}`;
-  const dir = join(input.cwd, REQUEST_DIR);
+  // Absolute: the session may change folder before the workflow reads the file.
+  const dir = resolve(input.cwd, REQUEST_DIR);
   mkdirSync(dir, { recursive: true });
   cleanup(dir, now);
-  const requestFile = `${REQUEST_DIR}/${id}.md`;
-  const abs = join(input.cwd, requestFile);
-  writeFileSync(abs, prompt, { mode: 0o600 });
-  chmodSync(abs, 0o600);
-  const text = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"${requestFile}"}. When it finishes, if plan.strategy is "direct" the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise treat each row's reported test results as already verified and handle only the result's verification field: check (1) each entry of verification.unverified (a requirement whose state is fail, not-run or env-blocked) and (2) each entry of verification.interfaces (pieces whose shared paths, field names or response shapes still need confirming). When both lists are empty and the rows are ok, finish at once without further checks. Fix any defect yourself in the affected files and rerun only the tests related to the fix; use no reviewer or other verification agent. Then report the plan strategy and reason, each result row status, what you checked and what you fixed.`;
+  const requestFile = join(dir, `${id}.md`);
+  writeFileSync(requestFile, prompt, { mode: 0o600 });
+  chmodSync(requestFile, 0o600);
+  // agent-monitor/session_work.py parses this opening.
+  const call = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args ${JSON.stringify({ requestFile })}.`;
+  const followUp = `When it finishes, if plan.strategy is "direct" the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise treat each row's reported test results as already verified and handle only the result's verification field: check (1) each entry of verification.unverified (a requirement whose state is fail, not-run or env-blocked) and (2) each entry of verification.interfaces (pieces whose shared paths, field names or response shapes still need confirming). When both lists are empty and the rows are ok, finish at once without further checks. Fix any defect yourself in the affected files and rerun only the tests related to the fix; use no reviewer or other verification agent. Then report the plan strategy and reason, each result row status, what you checked and what you fixed.`;
+  const fallback = "say in the first line of your reply that the Workflow tool is missing, read the whole request file named in those args, then split independent pieces across parallel jev-builder agents with disjoint files (Agent tool); small or coupled work you may do directly. Do not silently do it all alone.";
+  const hasWorkflow = env.CLAUDE_CODE_DISABLE_WORKFLOWS === "1" ? false : input.hasWorkflowTool;
+  const text = hasWorkflow === false
+    ? `${call} This session has no Workflow tool, so that call cannot be made. Instead, ${fallback} Exception: if Workflow is among your deferred tools, it is not missing: load it and make the call. ${followUp}`
+    : hasWorkflow
+      ? `${call} ${followUp}`
+      : `${call} ${followUp} Only if you have no Workflow tool at all (a deferred tool that only needs loading is not missing, and a call the user declines is not missing either: do not retry it), ${fallback}`;
   return { action: "workflow", requestFile, text, why: scope.why, complex: true };
 }
 

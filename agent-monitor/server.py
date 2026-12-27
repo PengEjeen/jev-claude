@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 from threading import Lock, Thread
 
 import desktop_jobs
+import session_work
 from planning_queue import plan_summaries, run_plan, state_file
 
 PAGE = Path(__file__).with_name('index.html')            # served at /legacy (old controller UI)
@@ -38,6 +39,7 @@ PAGE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 's
 RECENT_SECONDS = 24 * 60 * 60
 QUIET_SECONDS = 5 * 60
 TAIL_BYTES = 2 * 1024 * 1024
+WORK_BYTES = 64 * 1024 * 1024  # most of one transcript that is read for its work history, once; then only appended bytes
 # Routing events from these smoke-test sessions are noise on the dashboard.
 # Throwaway project dirs (scratch/test runs) must not show up as projects.
 IGNORED_PROJECT_PREFIXES = ('/tmp/',)
@@ -76,15 +78,24 @@ PRICE_ESTIMATE_PER_MTOK = {
 def read_json(path):
     try:
         return json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
+
+
+def text(value):
+    """A transcript field that must be text. Another program writes these files, so any field may hold anything."""
+    return value if isinstance(value, str) and value else None
+
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
 
 
 def decode_lines(lines):
     for line in lines:
         try:
             record = json.loads(line)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict):
             yield record
@@ -97,6 +108,35 @@ def tail(path):
         if size > TAIL_BYTES:
             stream.readline()
         return list(decode_lines(stream.read().splitlines()))
+
+
+_work_cache = {}  # path -> (bytes read, the last bytes before that point, Work fed so far)
+
+
+def followed_work(path, feed, make):
+    """The session's Work, fed with the lines appended since the last call: 3 hours of a busy session do not fit in the tail."""
+    with path.open('rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        done, mark, work = _work_cache.get(str(path), (0, b'', None))
+        stream.seek(max(0, done - len(mark)))
+        if work is None or size < done or stream.read(len(mark)) != mark:  # new, or rewritten in place
+            work, done = make(), max(0, size - WORK_BYTES)
+            stream.seek(done)
+            if done:
+                done += len(stream.readline())
+        while done < size:
+            line = stream.readline()
+            if not line.endswith(b'\n'):
+                break   # still being written
+            done += len(line)
+            for record in decode_lines([line]):
+                try:
+                    feed(work, record)
+                except (ArithmeticError, AttributeError, TypeError, ValueError):
+                    continue
+        stream.seek(max(0, done - 64))
+        _work_cache[str(path)] = (done, stream.read(min(done, 64)), work)
+    return work
 
 
 def child_source(source):
@@ -112,17 +152,18 @@ def child_source(source):
 def codex_session(path, updated, now):
     with path.open('rb') as stream:
         first = next(decode_lines([stream.readline()]), {})
-    meta = first.get('payload', {}) if first.get('type') == 'session_meta' else {}
+    meta = mapping(first.get('payload')) if first.get('type') == 'session_meta' else {}
     source = child_source(meta.get('source')) or child_source(meta.get('thread_source'))
-    cwd = meta.get('cwd')
+    started_in = cwd = text(meta.get('cwd'))
     model = None
     status = 'unknown'
     state_time = updated
+    work = followed_work(path, lambda work, record: work.codex(record), lambda: session_work.Work(child=bool(source)))
     for record in tail(path):
-        payload = record.get('payload') or {}
+        payload = mapping(record.get('payload'))
         if record.get('type') == 'turn_context':
-            cwd = payload.get('cwd') or cwd
-            model = payload.get('model') or model
+            cwd = text(payload.get('cwd')) or cwd
+            model = text(payload.get('model')) or model
         if record.get('type') != 'event_msg':
             continue
         event = payload.get('type')
@@ -136,35 +177,35 @@ def codex_session(path, updated, now):
             status = 'stopped'
     if status == 'running' and now - state_time > QUIET_SECONDS and now - updated > QUIET_SECONDS:
         status = 'unconfirmed'
-    return {'id': meta.get('id') or path.stem, 'engine': 'Codex',
-            'name': source.get('agent_role') or source.get('agent_nickname') or 'Codex',
-            'parent': source.get('parent_thread_id'), 'project': cwd,
-            'model': model, 'status': status, 'updated': updated}
+    return {'id': text(meta.get('id')) or path.stem, 'engine': 'Codex',
+            'name': text(source.get('agent_role')) or text(source.get('agent_nickname')) or 'Codex',
+            'parent': text(source.get('parent_thread_id')), 'project': cwd,
+            'model': model, 'status': status, 'updated': updated, 'work': work.result(started_in or cwd)}
 
 
 def event_time(record, fallback):
     try:
         return datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
-    except (KeyError, ValueError, AttributeError, TypeError):
+    except (ArithmeticError, KeyError, ValueError, AttributeError, TypeError):
         return fallback
 
 
 def claude_session(path, updated, now):
     child = path.parent.name == 'subagents'
-    meta = read_json(path.with_suffix('.meta.json')) if child else {}
-    if not isinstance(meta, dict):
-        meta = {}
+    meta = mapping(read_json(path.with_suffix('.meta.json'))) if child else {}
     project = None
-    model = meta.get('model')
+    model = text(meta.get('model'))
     status = 'unknown'
+    work = followed_work(path, lambda work, record: work.claude(record), lambda: session_work.Work(child=child))
+    work.describe(meta.get('description'))
     for record in tail(path):
-        project = record.get('cwd') or project
+        project = text(record.get('cwd')) or project
         kind = record.get('type')
         if kind == 'user':
             if not record.get('isMeta'):
                 status = 'running'
         elif kind == 'assistant':
-            model = (record.get('message') or {}).get('model') or model
+            model = text(mapping(record.get('message')).get('model')) or model
             if record.get('isApiErrorMessage'):
                 status = 'failed'
             elif record.get('isAbortedMidStream'):
@@ -178,9 +219,11 @@ def claude_session(path, updated, now):
             status = 'complete'
     if status == 'running' and now - updated > QUIET_SECONDS:
         status = 'unconfirmed'
-    return {'id': path.stem, 'engine': 'Claude', 'name': meta.get('agentType') or 'Claude Code',
+    folder = path.parents[2] if child else path.parent
+    project = session_work.launch_dir(folder.name, project, (Path.home(), *list(folder.parents)[2:3]))
+    return {'id': path.stem, 'engine': 'Claude', 'name': text(meta.get('agentType')) or 'Claude Code',
             'parent': path.parent.parent.name if child else None, 'project': project,
-            'model': model, 'status': status, 'updated': updated}
+            'model': model, 'status': status, 'updated': updated, 'work': work.result(project)}
 
 
 def is_test_session(session_id):
@@ -412,20 +455,21 @@ def routing_events(path, projects_by_session, now):
     events = []
     for record in records:
         kind = record.get('event')
-        session_id = record.get('sessionId')
+        session_id = text(record.get('sessionId'))
         updated = event_time(record, 0)
         if kind not in ('route', 'fork', 'agent_result') or now - updated >= RECENT_SECONDS:
             continue
         if session_id not in projects_by_session or is_test_session(session_id):
             continue
+        servers, latency = record.get('mcpServers'), record.get('latencyMs')
         events.append({
             'kind': kind, 'session': session_id, 'project': projects_by_session[session_id],
-            'updated': updated, 'source': record.get('source'), 'stage': record.get('stage'),
-            'agent': record.get('selectedAgent') or record.get('pluginAgent') or record.get('agent'),
-            'mcpServers': record.get('mcpServers'),
-            'model': record.get('model'), 'codexMode': record.get('codexMode'),
-            'latencyMs': record.get('latencyMs'), 'failed': record.get('failed'),
-            'interrupted': record.get('interrupted'),
+            'updated': updated, 'source': text(record.get('source')), 'stage': text(record.get('stage')),
+            'agent': text(record.get('selectedAgent')) or text(record.get('pluginAgent')) or text(record.get('agent')),
+            'mcpServers': [name for name in servers if text(name)] if isinstance(servers, list) else None,
+            'model': text(record.get('model')), 'codexMode': text(record.get('codexMode')),
+            'latencyMs': latency if _finite(latency) is not None else None, 'failed': bool(record.get('failed')),
+            'interrupted': bool(record.get('interrupted')),
             'failure': record.get('failure')[:500] if isinstance(record.get('failure'), str) else None,
         })
     return events
@@ -438,7 +482,7 @@ _router_state = {'path': None, 'size': 0, 'offset': 0, 'items': []}
 
 def _counts(usage, key):
     value = usage.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**12 else 0
 
 
 def _read_new(path, state, budget, on_record):
@@ -464,7 +508,7 @@ def _read_new(path, state, budget, on_record):
     for line in chunk[:end].splitlines():
         try:
             record = json.loads(line)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict):
             on_record(record)
@@ -536,13 +580,13 @@ def usage_snapshot(claude_home, projects_by_session, now):
                 continue
 
             def on_record(record, state=state, stat=stat):
-                state['project'] = state['project'] or record.get('cwd')
+                state['project'] = state['project'] or text(record.get('cwd'))
                 message = record.get('message')
                 if record.get('type') != 'assistant' or not isinstance(message, dict) or not isinstance(message.get('usage'), dict):
                     return
                 usage = message['usage']
-                ident = (message.get('id') or record.get('uuid') or str(state['offset'])) + '|' + str(record.get('requestId') or '')
-                state['items'][ident] = (event_time(record, stat.st_mtime), message.get('model'),
+                ident = (text(message.get('id')) or text(record.get('uuid')) or str(state['offset'])) + '|' + str(record.get('requestId') or '')
+                state['items'][ident] = (event_time(record, stat.st_mtime), text(message.get('model')),
                                          _counts(usage, 'input_tokens'), _counts(usage, 'output_tokens'),
                                          _counts(usage, 'cache_creation_input_tokens'), _counts(usage, 'cache_read_input_tokens'))
             budget -= _read_new(path, state, budget, on_record)
@@ -642,11 +686,14 @@ def snapshot(home=None, now=None, include_processes=True, include_usage=True):
                 item = parse_session(parser, path, updated, now, seen_sessions, injected_now is None)
                 if str(item.get('project') or '').startswith(IGNORED_PROJECT_PREFIXES):
                     continue
+                item['work'] = session_work.recent(item['work'], now)  # a copy: the cached entry keeps the full history
                 sessions.append(item)
-            except OSError:
+            except Exception:  # one malformed transcript must not take the page down
                 continue
     for key in [key for key in _session_cache if key not in seen_sessions]:
         del _session_cache[key]
+    for key in [key for key in _work_cache if key not in seen_sessions]:
+        del _work_cache[key]
     projects_by_session = {item['id']: item['project'] for item in sessions if item['project']}
     for item in sessions:
         item['project'] = projects_by_session.get(item['parent']) or item['project']
@@ -674,7 +721,10 @@ def static_asset(name):
 
 
 def _finite(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+    try:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+    except OverflowError:  # an integer too large for a float
+        return None
 
 
 def _count(value):
@@ -765,11 +815,18 @@ def stable_digest(payload):
         stable['usage'] = {**stable['usage'], 'since5h': 0}
     if isinstance(stable.get('automation'), dict):
         stable['automation'] = {**stable['automation'], 'ts': 0, 'ageSeconds': 0}  # `state` stays: a state change must bust the ETag
-    return hashlib.sha1(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    return hashlib.sha1(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode(errors='replace')).hexdigest()
 
 
 def status_etag(payload):
     return f'"{stable_digest(payload)[:24]}"'
+
+
+def loopback_only(server):
+    try:
+        return ipaddress.ip_address(server.server_address[0]).is_loopback
+    except (AttributeError, ValueError):
+        return False
 
 
 _status_lock = Lock()
@@ -781,7 +838,7 @@ def cached_status(server, now=None):
 
     Returns {'payload', 'stable': stable-hash of payload, 'body': JSON bytes}. The entry is never mutated after it is published.
     """
-    key = (id(server), str(Path.home()), os.environ.get('CLAUDE_CONFIG_DIR'), os.environ.get('CODEX_HOME'), str(state_file()))
+    key = (id(server), loopback_only(server), str(Path.home()), os.environ.get('CLAUDE_CONFIG_DIR'), os.environ.get('CODEX_HOME'), str(state_file()))
     entry = _status_cache.get(key)
     age = time.monotonic() - entry['mono'] if entry else None
     if entry and age < STATUS_TTL_SECONDS:
@@ -796,7 +853,9 @@ def cached_status(server, now=None):
             return entry
         payload = {**snapshot(now=now), 'controller': bool(getattr(server, 'control_token', None)),
                    'registered': [{'name': name, 'path': path} for name, path in getattr(server, 'control_projects', {}).items()]}
-        entry = {'mono': time.monotonic(), 'payload': payload, 'body': json.dumps(payload, ensure_ascii=False).encode(),
+        if not loopback_only(server):  # prompts and narration are private: never serve them to the network
+            payload['sessions'] = [{k: v for k, v in item.items() if k != 'work'} for item in payload['sessions']]
+        entry = {'mono': time.monotonic(), 'payload': payload, 'body': json.dumps(payload, ensure_ascii=False).encode(errors='replace'),  # half an emoji
                  'stable': stable_digest(payload)}
         if len(_status_cache) > 8:
             _status_cache.clear()

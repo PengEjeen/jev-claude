@@ -301,16 +301,16 @@ export function renderChat(project) {
   // Gate: why the conversation is not available (always says what to do next).
   let gate = null;
   if (!project.registered) {
-    gate = emptyState('이 프로젝트는 ChatGPT 대화에 연결되어 있지 않습니다',
-      '서버를 --control --project 별칭=' + project.path + ' 로 시작하면 이 프로젝트의 채팅을 쓸 수 있습니다. 지금은 기획·에이전트·활동·사용량 탭에서 읽기 전용으로 볼 수 있습니다.');
+    gate = emptyState('ChatGPT 연결 대상이 아닙니다', '--control --project 별칭=' + project.path);
   } else if (!controllerAvailable()) {
-    gate = emptyState('읽기 전용 모드입니다', '채팅과 실행 조작은 서버를 --control 로 시작해야 켤 수 있습니다. 다른 탭은 그대로 볼 수 있습니다.');
+    gate = emptyState('읽기 전용', '--control 로 시작하면 채팅할 수 있습니다.');
   } else if (!S.key) {
-    gate = emptyState('제어 키가 필요합니다', '상단의 “읽기 전용” 버튼에서 로컬 제어 키를 입력하세요. 런처로 열었다면 주소의 #control= 키가 자동으로 쓰입니다.');
+    gate = emptyState('제어 키가 필요합니다', '');
+    gate.append(h('button', {type: 'button', class: 'btn btn-primary', on: {click: () => S.openControl()}}, '제어 키 입력'));
   } else if (!S.ctl) {
-    gate = emptyState('제어 연결 중…', '잠시 후에도 이 안내가 계속되면 상단 연결 상태를 확인하세요.');
+    gate = emptyState('제어 연결 중…', '');
   } else if (!session) {
-    gate = emptyState('프로젝트의 대화를 준비하는 중입니다', '곧 이 프로젝트의 ChatGPT 대화가 자동으로 만들어집니다.');
+    gate = emptyState('대화 준비 중…', '');
   }
   whenChanged(b.gate, 'gate', gate ? gate.textContent : '', () => b.gate.replaceChildren(...(gate ? [gate] : [])));
   setHidden(b.gate, !gate);

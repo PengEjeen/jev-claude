@@ -19,7 +19,6 @@ describe("gate: pass reasons", () => {
   const cases: [string, Partial<Parameters<typeof gate>[0]>, string][] = [
     ["JEV_DISABLED", { env: { JEV_DISABLED: "1" } }, "jev-disabled"],
     ["JEV_REQUEST_MODE=0", { env: { JEV_REQUEST_MODE: "0" } }, "request-mode-off"],
-    ["workflows disabled", { env: { CLAUDE_CODE_DISABLE_WORKFLOWS: "1" } }, "workflows-disabled"],
     ["slash prompt", { prompt: "/review something" }, "slash-command"],
     ["command set", { command: { name: "x" } }, "slash-command"],
     ["plugin origin", { origin: { kind: "plugin", name: "p" } }, "origin-plugin"],
@@ -57,10 +56,11 @@ describe("gate: workflow", () => {
     const r = gate({ prompt: complex, cwd });
     expect(r.action).toBe("workflow");
     if (r.action !== "workflow") return;
-    const abs = join(cwd, r.requestFile);
+    const abs = r.requestFile;
+    expect(abs.startsWith(`${cwd}/.jev/requests/`)).toBe(true);
     expect(readFileSync(abs, "utf8")).toBe(complex);
     expect(statSync(abs).mode & 0o777).toBe(0o600);
-    expect(r.requestFile).toMatch(/^\.jev\/requests\/[0-9a-z]+-[0-9a-f]{8}\.md$/);
+    expect(r.requestFile).toMatch(/^\/.*\/\.jev\/requests\/[0-9a-z]+-[0-9a-f]{8}\.md$/);
     expect(r.text.startsWith(MARKER)).toBe(true);
     expect(r.text).toContain(`"requestFile":"${r.requestFile}"`);
     expect(r.text).toContain('"jev-fanout"');
@@ -93,6 +93,83 @@ describe("gate: workflow", () => {
     const log = readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "jev-router", "events.jsonl"), "utf8");
     expect(log).toContain('"event":"gate"');
     expect(log).not.toContain("billing");
+  });
+});
+
+describe("gate: request path and missing Workflow tool", () => {
+  const prompt = "Add a login button to the header";
+  const route = (patch: Partial<Parameters<typeof gate>[0]> = {}) => {
+    const r = gate({ prompt, cwd: dir(), ...patch });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    return r;
+  };
+  const argsOf = (text: string) => JSON.parse(/ and args (\{"requestFile":".*?[^\\]"\})/.exec(text)![1]!) as { requestFile: string };
+  const opening = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"`;
+
+  it("escapes a folder name with a space and quotes inside args", () => {
+    const cwd = join(dir(), 'my "odd" \\ folder');
+    mkdirSync(cwd);
+    const r = route({ cwd });
+    expect(r.requestFile.startsWith(`${cwd}/.jev/requests/`)).toBe(true);
+    expect(argsOf(r.text).requestFile).toBe(r.requestFile);
+    expect(readFileSync(r.requestFile, "utf8")).toBe(prompt);
+  });
+
+  it("a relative cwd still yields an absolute path", () => {
+    const before = process.cwd();
+    process.chdir(dir());
+    try {
+      expect(route({ cwd: "." }).requestFile.startsWith(`${process.cwd()}/.jev/requests/`)).toBe(true);
+    } finally {
+      process.chdir(before);
+    }
+  });
+
+  it("with the Workflow tool present the text has no fallback", () => {
+    const { text } = route({ hasWorkflowTool: true });
+    expect(text.startsWith(opening)).toBe(true);
+    expect(text).toContain("When it finishes");
+    expect(text).not.toContain("jev-builder agents");
+    expect(text).not.toContain("is missing");
+  });
+
+  it("without the Workflow tool the lead must say so, read the file and split across jev-builder", () => {
+    const { text } = route({ hasWorkflowTool: false });
+    expect(text.startsWith(opening)).toBe(true);
+    expect(text).toContain("has no Workflow tool");
+    expect(text).toContain("first line of your reply that the Workflow tool is missing");
+    expect(text).toContain("read the whole request file");
+    expect(text).toContain("parallel jev-builder agents with disjoint files");
+    expect(text).toContain("small or coupled work you may do directly");
+  });
+
+  it("workflows turned off by env count as a missing tool, whatever the list said", () => {
+    for (const hasWorkflowTool of [undefined, true, false]) {
+      const { text } = route({ hasWorkflowTool, env: { CLAUDE_CODE_DISABLE_WORKFLOWS: "1" } } as Partial<Parameters<typeof gate>[0]>);
+      expect(text).toContain("has no Workflow tool");
+      expect(text).toContain("parallel jev-builder agents with disjoint files");
+    }
+  });
+
+  it("the missing-tool text still sends a deferred Workflow tool back to the call", () => {
+    const { text } = route({ hasWorkflowTool: false });
+    const [missing, deferred] = text.split("Exception: ") as [string, string];
+    expect(missing).not.toContain("When it finishes");
+    expect(deferred).toContain("if Workflow is among your deferred tools, it is not missing: load it and make the call");
+    expect(deferred).toContain("When it finishes");
+    expect(deferred).toContain("verification.unverified");
+  });
+
+  it("when the tool list is unknown the fallback is conditional and the present-case text is kept whole", () => {
+    const cwd = dir();
+    const known = route({ cwd, hasWorkflowTool: true }).text;
+    const unknown = route({ cwd }).text;
+    const strip = (t: string) => t.replace(/[0-9a-z]+-[0-9a-f]{8}\.md/g, "ID.md");
+    expect(strip(unknown).startsWith(strip(known))).toBe(true);
+    expect(unknown).toContain("Only if you have no Workflow tool");
+    expect(unknown).toContain("deferred tool that only needs loading is not missing");
+    expect(unknown).toContain("declines is not missing either: do not retry it");
+    expect(unknown).toContain("parallel jev-builder agents with disjoint files");
   });
 });
 

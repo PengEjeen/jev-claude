@@ -4,13 +4,14 @@ import { register } from "../mod/hooks/register.js";
 
 // JEV_GATE_CMD replaces the tsx gate command, so the fake $.process.run needs no tsx.
 type Handler = (api: unknown, e: Record<string, unknown>, next: (e: Record<string, unknown>) => unknown) => Promise<unknown>;
-function setup(run: (argv: string[]) => Promise<{ exitCode: number; stdout: string }>) {
+function setup(run: (argv: string[]) => Promise<{ exitCode: number; stdout: string }>, list = async () => [{ name: "Workflow" }]) {
   let handler!: Handler;
   register((_event: string, h: Handler) => { handler = h; });
   const calls: string[][] = [];
   const api = {
     env: { get: async () => "fake-gate --x" },
     fs: { exists: async () => true },
+    tool: { list },
     process: { run: async (argv: string[]) => { calls.push(argv); return run(argv); } },
   };
   const fire = (e: Record<string, unknown>) => handler(api, e, (x) => x);
@@ -39,6 +40,19 @@ describe("mod register", () => {
       async () => ({ exitCode: 124, stdout: "" }),
       async () => ({ exitCode: 0, stdout: "not json" }),
     ]) expect(await setup(run).fire(e)).toBe(e);
+  });
+
+  it("tells the gate whether the session has the Workflow tool, and omits it when the list fails", async () => {
+    const cases: [() => Promise<{ name: string }[]>, boolean | undefined][] = [
+      [async () => [{ name: "Agent" }, { name: "Workflow" }], true],
+      [async () => [{ name: "Agent" }], false],
+      [async () => { throw new Error("no list"); }, undefined],
+    ];
+    for (const [list, expected] of cases) {
+      const { fire, calls } = setup(ok({ action: "pass", why: "x" }), list);
+      await fire({ text: "big" });
+      expect(JSON.parse(calls[0]!.at(-1)!).hasWorkflowTool).toBe(expected);
+    }
   });
 
   it("skips its own prompts without calling the gate", async () => {

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>작업 노선도</title>
+<style>
+:root{
+  --bg:#f6f7f9; --ink:#1c2128; --muted:#58616d; --faint:#c5cad2; --panel:#ffffff; --hover:rgba(28,33,40,.06); --warn:#b45309;
+  --c-shop:#2a78d6; --c-jev:#eb6834; --c-blog:#1baa7a; --c-docs:#8a919b;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#14171c; --ink:#e8ebef; --muted:#a3abb6; --faint:#3a414b; --panel:#1b1f26; --hover:rgba(232,235,239,.08); --warn:#f59e0b;
+    --c-shop:#3987e5; --c-jev:#d95926; --c-blog:#199e70; --c-docs:#8b929c;
+  }
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:13px/1.4 'Pretendard','Malgun Gothic','Apple SD Gothic Neo',sans-serif;overflow:hidden}
+button,input{font:inherit;color:inherit}
+#app{display:flex;height:100vh;height:100dvh}
+#map{position:relative;flex:1;min-width:0;min-height:0}
+#svg{position:absolute;inset:0;display:block}
+svg text{fill:var(--ink)}
+.muted{fill:var(--muted)!important}
+.halo{paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.lane{cursor:pointer;outline:none}
+.lane .hit{fill:transparent}
+.lane:hover .hit,.lane.sel .hit{fill:var(--hover)}
+.lane:focus-visible .hit{stroke:var(--ink);stroke-width:3;fill:var(--hover)}
+.flow{animation:flow 1.1s linear infinite}
+.pulse{animation:pulse 1.6s ease-in-out infinite}
+@keyframes flow{to{stroke-dashoffset:-30}}
+@keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.flow,.pulse{animation:none}}
+
+#alertBtn{position:absolute;top:4px;right:6px;width:44px;height:44px;border:0;background:transparent;border-radius:10px;cursor:pointer;display:grid;place-items:center}
+#alertBtn:hover{background:var(--hover)}
+#alertBox{position:absolute;top:50px;right:8px;background:var(--panel);border:1px solid var(--faint);border-radius:10px;padding:10px 14px;z-index:5}
+#alertBox[hidden]{display:none}
+#scenes{position:absolute;right:10px;bottom:10px;display:flex;border:2px solid var(--ink);border-radius:12px;overflow:hidden;background:var(--bg)}
+#scenes button{min-width:76px;min-height:44px;padding:0 14px;border:0;background:transparent;cursor:pointer}
+#scenes button+button{border-left:1px solid var(--faint)}
+#scenes button[aria-pressed=true]{background:var(--ink);color:var(--bg);font-weight:700}
+button:focus-visible,input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+
+#panel{width:360px;flex:none;display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--faint);min-height:0}
+#panel[hidden]{display:none}
+#panel header{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px;border-bottom:1px solid var(--faint)}
+#panel h2{flex:1;margin:0;font-size:16px;line-height:1.3;min-width:0}
+#panel h2 span{display:block;font-size:13px;font-weight:400;color:var(--muted)}
+#close{min-width:56px;min-height:44px;border:1px solid var(--faint);background:transparent;border-radius:10px;cursor:pointer}
+#close:hover{background:var(--hover)}
+#log{flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;min-height:0}
+.msg{max-width:88%}
+.msg.me{align-self:flex-end;text-align:right}
+.msg .b{display:inline-block;padding:8px 12px;border-radius:14px;background:var(--hover);text-align:left}
+.msg.me .b{background:var(--ink);color:var(--bg)}
+.msg small{display:block;color:var(--muted);margin-top:2px}
+#none{color:var(--muted)}
+#send{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--faint)}
+#send input{flex:1;min-width:0;min-height:44px;padding:0 12px;border:1px solid var(--muted);border-radius:10px;background:var(--bg)}
+#send button{min-width:64px;min-height:44px;border:0;border-radius:10px;background:var(--ink);color:var(--bg);font-weight:700;cursor:pointer}
+
+@media (max-width:700px){
+  #app{flex-direction:column}
+  #panel{width:auto;height:46%;border-left:0;border-top:1px solid var(--faint)}
+  #scenes button{min-width:68px;padding:0 8px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <main id="map">
+    <svg id="svg" role="group" aria-label="작업 노선도"></svg>
+    <button id="alertBtn" aria-expanded="false" aria-controls="alertBox" aria-label="경고">
+      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 3 L24 22 H2 Z" fill="none" stroke="var(--warn)" stroke-width="2.6" stroke-linejoin="round"/><path d="M13 10 V15.5" stroke="var(--warn)" stroke-width="2.6" stroke-linecap="round"/><circle cx="13" cy="19" r="1.6" fill="var(--warn)"/></svg>
+    </button>
+    <div id="alertBox" hidden></div>
+    <div id="scenes" role="group" aria-label="장면">
+      <button data-s="busy">바쁠 때</button><button data-s="one">하나만</button><button data-s="idle">쉬는 중</button>
+    </div>
+  </main>
+  <aside id="panel" hidden aria-label="대화">
+    <header><h2 id="pname"></h2><button id="close" type="button">닫기</button></header>
+    <div id="log"></div>
+    <form id="send"><input id="msgIn" autocomplete="off" aria-label="메시지"><button type="submit">보내기</button></form>
+  </aside>
+</div>
+<script src="data.js"></script>
+<script>
+(function(){
+const NS='http://www.w3.org/2000/svg';
+const FONT="'Pretendard','Malgun Gothic','Apple SD Gothic Neo',sans-serif";
+const $=(s)=>document.querySelector(s);
+const map=$('#map'), svg=$('#svg'), panel=$('#panel');
+const ctx=document.createElement('canvas').getContext('2d');
+const mw=(t,size,w)=>{ctx.font=(w||400)+' '+size+'px '+FONT;return Math.ceil(ctx.measureText(t).width);};
+const S=(tag,a,p,t)=>{const e=document.createElementNS(NS,tag);for(const k in a||{})e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;if(p)p.appendChild(e);return e;};
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const chats={};MAP.projects.forEach(p=>chats[p.id]=p.chat.slice());
+
+let scene='busy', open=null, lastFocus=null;
+function parseHash(){
+  const [s,id]=location.hash.slice(1).split(':');
+  scene=MAP.scenes[s]?s:'busy';
+  open=MAP.projects.some(p=>p.id===id)?id:null;
+}
+
+function render(){
+  const W=map.clientWidth,H=map.clientHeight;
+  if(!W||!H)return;
+  svg.replaceChildren();
+  svg.setAttribute('viewBox','0 0 '+W+' '+H);
+  const narrow=W<640, padL=narrow?14:28, padR=narrow?10:24;
+  const working=MAP.scenes[scene];
+  const ps=[...working.map(id=>MAP.projects.find(p=>p.id===id)),...MAP.projects.filter(p=>!working.includes(p.id))];
+  const terms=(p)=>working.includes(p.id)?p.agents.filter(a=>a.target):[];
+
+  // 가로 배치: 왼쪽은 3시간 전~20분 전(압축), 오른쪽 절반은 최근 20분과 갈래
+  const tw=Math.max(60,...MAP.projects.flatMap(p=>p.agents.filter(a=>a.target).map(a=>mw(a.target,13))));
+  const branchLen=narrow?30:Math.round(clamp(W*0.1,100,170));
+  const forkTotal=branchLen+16+tw+padR;
+  const xNow=W-forkTotal, xT=xNow+branchLen;
+  const recentW=Math.max(.5*W-forkTotal,.4*(xNow-padL));
+  const xB=xNow-recentW;
+  const xOf=(m)=>m<=20?xNow-m/20*recentW:xB-Math.min(m-20,160)/160*(xB-padL-4);
+  const taskFS=narrow?14:16;
+  const maxTask=Math.max(...MAP.projects.map(p=>mw(p.task,taskFS,700)));
+  const trainBase=narrow?72:110;
+  let xG=xNow-Math.max(trainBase,maxTask)-46; // 환승 줄기, 노선 쪽 환승 지점은 xG+30
+  const starts=working.map(id=>xOf(MAP.projects.find(p=>p.id===id).minutes)).sort((a,b)=>b-a);
+  for(let k=0;k<4;k++)starts.forEach(x=>{if(x>xG-18&&x<xG+72)xG=x-72;});
+  const xP=xG+30;
+
+  // 세로 배치: 일하는 노선은 넓게, 쉬는 노선은 얇게
+  const top=narrow?72:86, bottom=H-(narrow?62:74), avail=bottom-top;
+  const anyWork=working.length>0;
+  const restH=anyWork?clamp(avail*.1,54,66):clamp(avail/ps.length,54,150);
+  const wts=ps.map(p=>working.includes(p.id)?3+.5*Math.max(0,terms(p).length-1):0);
+  const sumW=wts.reduce((a,b)=>a+b,0)||1;
+  const workPool=avail-ps.filter(p=>!working.includes(p.id)).length*restH;
+  const wCap=narrow?190:300;
+  const hs=ps.map((p,i)=>wts[i]?Math.min(wCap*wts[i]/3,workPool*wts[i]/sumW):restH);
+  let y0=top+(avail-hs.reduce((a,b)=>a+b,0))/2;
+
+  // 시간 눈금: 줄에 붙은 글자만, 별도 띠 없음
+  const axis=S('g',{},svg);
+  S('line',{x1:xB,x2:xB,y1:34,y2:bottom,stroke:'var(--faint)','stroke-width':1.5,'stroke-dasharray':'2 5'},axis);
+  S('line',{x1:xNow,x2:xNow,y1:34,y2:bottom,stroke:'var(--faint)','stroke-width':1.5,'stroke-dasharray':'2 5'},axis);
+  S('text',{x:padL,y:24,class:'muted'},axis,'3시간 전');
+  S('text',{x:xB,y:24,'text-anchor':'middle',class:'muted'},axis,'20분 전');
+  S('text',{x:xNow,y:24,'text-anchor':'middle','font-weight':700},axis,'지금');
+
+  // ChatGPT 환승역
+  const nodeY=narrow?54:58;
+  const trunk=S('g',{},svg);
+  const geo=[];
+  ps.forEach((p,i)=>{geo.push(y0+hs[i]/2);y0+=hs[i];});
+  const lastConn=ps.map((p,i)=>p.gpt!=='none'?i:-1).reduce((a,b)=>Math.max(a,b),-1);
+  if(lastConn>=0)S('line',{x1:xG,x2:xG,y1:nodeY,y2:geo[lastConn],stroke:'var(--ink)','stroke-width':3,'stroke-linecap':'round'},trunk);
+  S('circle',{cx:xG,cy:nodeY,r:11,fill:'var(--ink)'},trunk);
+  S('circle',{cx:xG,cy:nodeY,r:4.5,fill:'var(--bg)'},trunk);
+  S('text',{x:xG+18,y:nodeY+5,'font-weight':700,class:'halo'},trunk,'ChatGPT');
+
+  ps.forEach((p,i)=>{
+    const y=geo[i], h=hs[i], isW=working.includes(p.id), ts=terms(p);
+    const g=S('g',{class:'lane'+(open===p.id?' sel':''),tabindex:0,role:'button','aria-label':p.name+(isW?' '+p.task:''),style:'--c:var(--c-'+p.id+')'},svg);
+    g.appendChild(S('rect',{class:'hit',x:4,y:y-h/2+2,width:W-8,height:h-4,rx:10}));
+    const go=()=>{lastFocus=g;location.hash=scene+':'+p.id;};
+    g.addEventListener('click',go);
+    g.addEventListener('keydown',(e)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go();}});
+
+    // 쉬는 구간: 가는 선
+    S('line',{x1:xOf(180),x2:xNow,y1:y,y2:y,stroke:'var(--c)','stroke-width':2,opacity:.35,'stroke-linecap':'round'},g);
+    // 일한 구간: 굵은 선, 시작이 역
+    const stations=[];
+    p.history.forEach(hh=>{
+      const cur=isW&&hh.to===0;
+      // shortcut: 쉬는 노선의 "지금까지" 구간은 절반에서 끝난 것으로 그림(실제 종료 시각 데이터 없음), 서버가 종료 시각을 주면 제거
+      const x1=xOf(hh.from),x2=xOf(isW||hh.to?hh.to:hh.from/2);
+      S('line',{x1,x2,y1:y,y2:y,stroke:'var(--c)','stroke-width':cur?14:isW?10:6,opacity:isW?1:.55,'stroke-linecap':'round'},g);
+      stations.push({x:x1,cur,hh});
+    });
+    stations.forEach(s=>S('circle',{cx:s.x,cy:y,r:s.cur?8:5.5,fill:'var(--bg)',stroke:'var(--c)','stroke-width':s.cur?4:3},g));
+    // 노선 이름
+    S('text',{x:padL,y:y-(isW?16:12),'font-weight':700,'font-size':isW?16:13,class:'halo'+(isW?'':' muted')},g,p.name);
+    // 지난 역 이름: 겹치면 뺀다
+    let end=-1e9;
+    stations.filter(s=>!s.cur).sort((a,b)=>a.x-b.x).forEach(s=>{
+      const w=mw(s.hh.task,13), x=s.x-5;
+      if(x<end+10||x+w>xG-10)return;
+      end=x+w;
+      S('text',{x,y:y+(isW?28:25),class:'halo muted'},g,s.hh.task);
+    });
+
+    // 환승 지점: 연결됨=이어진 고리, 답변 기다림=움직이는 점선, 연결 안 됨=떨어진 빈 고리
+    if(p.gpt==='linked'){
+      S('line',{x1:xG,x2:xP,y1:y,y2:y,stroke:'var(--ink)','stroke-width':3},g);
+      S('circle',{cx:xP,cy:y,r:9,fill:'var(--bg)',stroke:'var(--ink)','stroke-width':3.5},g);
+      S('circle',{cx:xP,cy:y,r:3.5,fill:'var(--ink)'},g);
+    }else if(p.gpt==='waiting'){
+      S('line',{x1:xG,x2:xP,y1:y,y2:y,stroke:'var(--ink)','stroke-width':3,'stroke-dasharray':'4 6',class:'flow'},g);
+      S('circle',{cx:xP,cy:y,r:9,fill:'var(--bg)',stroke:'var(--ink)','stroke-width':3,'stroke-dasharray':'3 3.5'},g);
+    }else{
+      S('circle',{cx:xP,cy:y,r:7,fill:'var(--bg)',stroke:'var(--muted)','stroke-width':2},g);
+    }
+    if(p.gpt!=='none')S('circle',{cx:xG,cy:y,r:5,fill:'var(--ink)'},g);
+
+    if(!isW)return;
+    // 열차
+    const th=clamp(h*.3,28,64), trainW=Math.min(trainBase,Math.max(58,xNow-xOf(p.minutes)-8));
+    S('text',{x:xNow,y:y-th/2-9,'text-anchor':'end','font-weight':700,'font-size':taskFS,class:'halo'},g,p.task);
+
+    // 갈래: 하위 에이전트가 만지는 파일이 종점
+    const step=clamp(h*.2,30,56), n=ts.length;
+    ts.forEach((a,k)=>{
+      const yy=y+(k-(n-1)/2)*step, kk=(xT-xNow)*.55;
+      const d=n>1?'M'+xNow+' '+y+' C'+(xNow+kk)+' '+y+' '+(xT-kk)+' '+yy+' '+xT+' '+yy:'M'+xNow+' '+y+' H'+xT;
+      S('path',{d,fill:'none',stroke:'var(--c)','stroke-width':8,'stroke-linecap':'round'},g);
+      S('path',{d,fill:'none',stroke:'var(--bg)','stroke-width':2.5,'stroke-dasharray':'3 12',opacity:.8,class:'flow'},g);
+      const m=S('g',{},g);
+      m.appendChild(S('title',{},null,a.target+' '+MAP.kinds[a.kind]));
+      if(a.kind==='edit')S('rect',{x:xT-9,y:yy-9,width:18,height:18,rx:3,fill:'var(--c)'},m);
+      else if(a.kind==='run')S('path',{d:'M'+(xT-8)+' '+(yy-10)+' L'+(xT+11)+' '+yy+' L'+(xT-8)+' '+(yy+10)+' Z',fill:'var(--c)','stroke-linejoin':'round',stroke:'var(--c)','stroke-width':2},m);
+      else S('circle',{cx:xT,cy:yy,r:8,fill:'var(--bg)',stroke:'var(--c)','stroke-width':4},m);
+      S('text',{x:xT+17,y:yy+5,class:'halo'},m,a.target);
+    });
+    const tr=S('g',{},g);
+    S('rect',{x:xNow-trainW,y:y-th/2,width:trainW,height:th,rx:th*.3,fill:'var(--c)'},tr);
+    S('rect',{x:xNow-trainW+8,y:y-th*.3,width:trainW-26,height:th*.46,rx:4,fill:'var(--bg)'},tr);
+    S('text',{x:xNow-trainW+8+(trainW-26)/2,y:y-th*.07+4.5,'text-anchor':'middle','font-weight':700},tr,p.minutes+'분');
+    S('circle',{cx:xNow-7,cy:y+th*.34,r:3,fill:'var(--bg)',class:'pulse'},tr);
+  });
+
+  const b=$('#alertBtn');b.hidden=!MAP.alerts.length;
+}
+
+function renderPanel(){
+  const p=MAP.projects.find(x=>x.id===open);
+  panel.hidden=!p;
+  if(!p)return;
+  const h=$('#pname');h.textContent=p.name;
+  if(MAP.scenes[scene].includes(p.id)){const s=document.createElement('span');s.textContent=p.task;h.appendChild(s);}
+  const log=$('#log');log.replaceChildren();
+  chats[p.id].forEach(m=>{
+    const d=document.createElement('div');d.className='msg '+m.who;
+    const bb=document.createElement('span');bb.className='b';bb.textContent=m.text;
+    const sm=document.createElement('small');sm.textContent=(m.who==='gpt'?'ChatGPT · ':'')+(m.ago?m.ago+'분 전':'방금');
+    d.append(bb,sm);log.appendChild(d);
+  });
+  if(!chats[p.id].length){const n=document.createElement('div');n.id='none';n.textContent='대화 없음';log.appendChild(n);}
+  log.scrollTop=log.scrollHeight;
+}
+
+function sync(){
+  parseHash();
+  document.querySelectorAll('#scenes button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.s===scene)));
+  const a=$('#alertBox');a.replaceChildren();
+  MAP.alerts.forEach(t=>{const d=document.createElement('div');d.textContent=t;a.appendChild(d);});
+  renderPanel();
+  render();
+}
+
+$('#scenes').addEventListener('click',(e)=>{const b=e.target.closest('button');if(b)location.hash=b.dataset.s;});
+$('#close').addEventListener('click',closeP);
+function closeP(){
+  location.hash=scene;
+  if(lastFocus&&lastFocus.isConnected)setTimeout(()=>lastFocus.focus(),0);
+}
+document.addEventListener('keydown',(e)=>{
+  if(e.key!=='Escape')return;
+  const box=$('#alertBox');
+  if(!box.hidden){box.hidden=true;$('#alertBtn').setAttribute('aria-expanded','false');return;}
+  if(open)closeP();
+});
+$('#alertBtn').addEventListener('click',()=>{const box=$('#alertBox');box.hidden=!box.hidden;$('#alertBtn').setAttribute('aria-expanded',String(!box.hidden));});
+$('#send').addEventListener('submit',(e)=>{
+  e.preventDefault();
+  const i=$('#msgIn'), t=i.value.trim();
+  if(!t||!open)return;
+  chats[open].push({who:'me',text:t,ago:0});i.value='';renderPanel();
+});
+window.addEventListener('hashchange',sync);
+new ResizeObserver(render).observe(map);
+sync();
+})();
+</script>
+</body>
+</html>

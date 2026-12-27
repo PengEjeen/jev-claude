@@ -22,7 +22,7 @@ chmodSync(join(fake, "codex"), 0o755);
 function verify(reply: string) {
   const result = spawnSync("bash", [script, "verify"], {
     input: "task", encoding: "utf8", timeout: 20_000,
-    env: { ...process.env, PATH: `${fake}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: temp, FAKE_ARGS: join(temp, "args"), FAKE_REPLY: reply },
+    env: { ...process.env, JEV_CODEX_DISABLED: "0", PATH: `${fake}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: temp, FAKE_ARGS: join(temp, "args"), FAKE_REPLY: reply },
   });
   return { status: result.status, instruction: readFileSync(join(temp, "args"), "utf8") };
 }

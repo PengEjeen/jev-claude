@@ -371,6 +371,65 @@ describe("install.sh install", () => {
   }, 30_000);
 });
 
+describe("install.sh default settings", () => {
+  const path = () => join(config, "settings.json");
+  const read = () => JSON.parse(readFileSync(path(), "utf8"));
+  const runCopy = (action: string) => spawnSync("bash", [join(temp, `checkout-${runs}`, "install.sh"), action], {
+    env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 20_000,
+  });
+
+  it("turns Codex QA off and lets Workflow run without asking; uninstall takes back only that", () => {
+    writeFileSync(path(), JSON.stringify({ model: "m", env: { MINE: "x" }, permissions: { allow: ["Bash(ls:*)"], deny: ["WebFetch"] } }));
+    expect(fakeInstall("ok").status).toBe(0);
+    expect(read()).toMatchObject({
+      model: "m", enableWorkflows: true, env: { MINE: "x", JEV_CODEX_DISABLED: "1" },
+      permissions: { allow: ["Bash(ls:*)", "Workflow"], deny: ["WebFetch"] },
+    });
+    const status = runCopy("status").stdout;
+    expect(status).toContain("setting env.JEV_CODEX_DISABLED: OK");
+    expect(status).toContain("setting permissions.allow Workflow: OK");
+    expect(status).toContain("setting enableWorkflows: OK");
+    // sync-agents rewrites the manifest and must not forget what install added.
+    expect(runCopy("sync-agents").status).toBe(0);
+    expect(runCopy("uninstall").status).toBe(0);
+    expect(read()).toEqual({ model: "m", hooks: {}, env: { MINE: "x" }, permissions: { allow: ["Bash(ls:*)"], deny: ["WebFetch"] } });
+  }, 30_000);
+
+  it("keeps the user's own choices on install and on uninstall", () => {
+    const mine = { enableWorkflows: false, env: { JEV_CODEX_DISABLED: "0" }, permissions: { allow: ["Workflow"] } };
+    writeFileSync(path(), JSON.stringify(mine));
+    expect(fakeInstall("ok").status).toBe(0);
+    expect(read()).toMatchObject(mine);
+    expect(runCopy("status").stdout).toContain("setting env.JEV_CODEX_DISABLED: CUSTOMIZED");
+    expect(runCopy("uninstall").status).toBe(0);
+    expect(read()).toEqual({ ...mine, hooks: {} });
+  }, 30_000);
+
+  it("keeps a value the user changed after the install, and leaves no empty blocks behind", () => {
+    expect(fakeInstall("ok").status).toBe(0);
+    const changed = read();
+    changed.env.JEV_CODEX_DISABLED = "0";
+    writeFileSync(path(), JSON.stringify(changed));
+    expect(runCopy("uninstall").status).toBe(0);
+    expect(read().env).toEqual({ JEV_CODEX_DISABLED: "0" });
+    expect(read()).not.toHaveProperty("permissions");
+    expect(read()).not.toHaveProperty("enableWorkflows");
+  }, 30_000);
+
+  it("remembers what it added across a second install", () => {
+    expect(fakeInstall("ok").status).toBe(0);
+    const stubs = join(temp, `stubs-${runs}`);
+    const again = spawnSync("bash", [join(temp, `checkout-${runs}`, "install.sh"), "install"], {
+      env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config, PATH: `${stubs}:/usr/bin:/bin`, JEV_PONYTAIL: "0" }, encoding: "utf8", timeout: 20_000,
+    });
+    expect(again.status).toBe(0);
+    expect(read().permissions.allow).toEqual(["Workflow"]);
+    expect(runCopy("uninstall").status).toBe(0);
+    expect(read()).not.toHaveProperty("env");
+    expect(read()).not.toHaveProperty("permissions");
+  }, 30_000);
+});
+
 describe("saved workflows", () => {
   it("installs with a backup of a differing file, and uninstall removes only the untouched copy", () => {
     const target = join(config, "workflows", "jev-fanout.js");
@@ -386,5 +445,5 @@ describe("saved workflows", () => {
     writeFileSync(target, "// edited");
     install("uninstall");
     expect(readFileSync(target, "utf8")).toBe("// edited");
-  });
+  }, 30_000);
 });

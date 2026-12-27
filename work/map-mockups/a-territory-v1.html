@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>작업 지도</title>
+<style>
+:root{
+  --bg:#e7eff2;--shoal:rgba(255,255,255,.55);--ink:#1b2430;--mute:#566270;--panel:#f6f9fa;--line:#c5d1d8;
+  --c-shop:#2a78d6;--c-jev:#eb6834;--c-blog:#1baa7a;--c-docs:#8a929b;--warn:#a96a00;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e1820;--shoal:rgba(255,255,255,.05);--ink:#e8eef3;--mute:#9aa8b4;--panel:#15212b;--line:#2b3b48;
+  --c-shop:#3987e5;--c-jev:#d95926;--c-blog:#199e70;--c-docs:#7d8893;--warn:#e0a13a;
+}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+  font:14px/1.4 'Pretendard','Malgun Gothic','Apple SD Gothic Neo',sans-serif}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+#app{height:100dvh;display:flex;flex-direction:column}
+#stage{flex:1;min-height:0;display:flex}
+#mapwrap{flex:1;min-width:0;position:relative}
+#map{position:absolute;inset:0;width:100%;height:100%;display:block}
+svg text{font-family:inherit}
+
+/* 땅 */
+.land{cursor:pointer}
+.land:focus-visible{outline:none}
+.shoal{fill:var(--shoal)}
+.ground{fill:var(--c);fill-opacity:.1;stroke:var(--c);stroke-opacity:.6;stroke-width:1.5}
+.on .ground{fill-opacity:.3;stroke-opacity:1;stroke-width:3}
+.sel .ground{stroke:var(--ink);stroke-opacity:1;stroke-width:4}
+.halo{fill:none;stroke:var(--ink);stroke-width:3;stroke-dasharray:2 7;stroke-linecap:round;opacity:0}
+.land:focus-visible .halo{opacity:1}
+.nm{font-weight:700;fill:var(--ink)}
+.sub{fill:var(--ink)}
+.mute{fill:var(--mute)}
+.fl{fill:var(--ink)}
+
+/* 길 */
+.way{fill:none;stroke:var(--c);stroke-linecap:butt}
+.way.edit{stroke-dasharray:none}
+.way.run{stroke-dasharray:14 8}
+.way.read{stroke-linecap:round}
+.link{fill:none;stroke:var(--ink);stroke-opacity:.45;stroke-width:2.5}
+.dot{fill:#fff;stroke:var(--c);stroke-width:1.5}
+.agent{fill:var(--ink)}
+.ring{fill:none;stroke:var(--ink);stroke-width:2}
+.mk{fill:var(--ink)}
+.mk.read{fill:var(--panel);stroke:var(--ink);stroke-width:3}
+.pulse{fill:none;stroke:var(--c);stroke-width:3;transform-box:fill-box;transform-origin:center;animation:pu 2.4s ease-out infinite}
+@keyframes pu{from{transform:scale(1);opacity:.9}to{transform:scale(2.3);opacity:0}}
+
+/* ChatGPT 허브 */
+.hub{fill:var(--ink);stroke:var(--bg);stroke-width:3}
+.hubin{fill:none;stroke:var(--bg);stroke-width:2}
+.gp{fill:none;stroke:var(--ink);stroke-linecap:round}
+.gp.linked{stroke-width:4;stroke-opacity:.85}
+.gp.waiting{stroke-width:3;stroke-dasharray:1 9;stroke-opacity:.9}
+.dock{fill:var(--ink)}
+.gdot{fill:var(--ink);stroke:var(--bg);stroke-width:2}
+
+/* 아래: 시간 띠 */
+#foot{flex:none;background:var(--panel);border-top:1px solid var(--line);padding:6px 12px 0}
+.tl{display:grid;grid-template-columns:92px 1fr}
+.tl .nm2{font-size:13px;line-height:28px;white-space:nowrap}
+.axis{display:flex;justify-content:space-between;font-size:13px;line-height:18px;color:var(--mute)}
+.trk{position:relative;height:28px;background:linear-gradient(90deg,var(--line) 1px,transparent 1px) 0 0/33.3333% 100%}
+.trk::after{content:"";position:absolute;right:0;top:0;bottom:0;width:2px;background:var(--ink)}
+.seg{position:absolute;top:3px;height:22px;background:color-mix(in srgb,var(--c) 32%,transparent);
+  box-shadow:inset 0 -3px 0 var(--c);font-size:13px;line-height:19px;padding:0 6px;overflow:hidden;white-space:nowrap;border-radius:3px}
+.seg.now{background:color-mix(in srgb,var(--c) 62%,transparent)}
+#bar{display:flex;justify-content:space-between;align-items:center;min-height:50px;position:relative}
+#ab{width:44px;height:44px;border:0;background:none;display:grid;place-items:center;cursor:pointer;border-radius:8px}
+#ab i{width:24px;height:24px;border-radius:50%;background:var(--warn);color:var(--panel);font:700 15px/24px inherit;font-style:normal;text-align:center}
+#ap{position:absolute;left:0;bottom:50px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;box-shadow:0 4px 14px rgba(0,0,0,.18);white-space:nowrap}
+#ap[hidden]{display:none}
+#sw{display:flex}
+#sw button{min-width:68px;min-height:44px;border:1px solid var(--ink);background:none;cursor:pointer;padding:0 10px;margin-left:-1px}
+#sw button:first-child{border-radius:8px 0 0 8px;margin-left:0}
+#sw button:last-child{border-radius:0 8px 8px 0}
+#sw button[aria-pressed=true]{background:var(--ink);color:var(--panel);font-weight:700}
+
+/* 대화 */
+#chat{width:380px;flex:none;display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);min-height:0}
+#chat[hidden]{display:none}
+#chat header{display:flex;align-items:center;justify-content:space-between;padding:4px 8px 4px 16px;border-bottom:1px solid var(--line)}
+#chat h2{margin:0;font-size:17px}
+#cx{min-width:64px;min-height:44px;border:1px solid var(--ink);background:none;border-radius:8px;cursor:pointer}
+#log{flex:1;overflow:auto;padding:12px 16px;min-height:0}
+.msg{margin-bottom:14px}
+.who{font-size:13px;color:var(--mute)}
+.tx{font-size:15px;overflow-wrap:anywhere}
+.none{color:var(--mute);font-size:14px}
+#cf{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line)}
+#ci{flex:1;min-width:0;min-height:44px;padding:0 12px;border:1px solid var(--ink);border-radius:8px;background:var(--bg)}
+#cf button{min-width:68px;min-height:44px;border:0;background:var(--ink);color:var(--panel);border-radius:8px;cursor:pointer;font-weight:700}
+
+@media (max-width:720px){
+  #stage{flex-direction:column}
+  #chat{width:auto;height:42%;border-left:0;border-top:1px solid var(--line)}
+  body.open #rows,body.open #axis{display:none}
+  .tl{grid-template-columns:84px 1fr}
+}
+@media (prefers-reduced-motion:reduce){.pulse{animation:none;opacity:0}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <main id="mapwrap"><svg id="map" role="group" aria-label="작업 지도"></svg></main>
+    <aside id="chat" hidden aria-label="대화">
+      <header><h2 id="ct"></h2><button id="cx" type="button">닫기</button></header>
+      <div id="log"></div>
+      <form id="cf"><input id="ci" aria-label="메시지" autocomplete="off"><button type="submit">보내기</button></form>
+    </aside>
+  </div>
+  <footer id="foot">
+    <div class="tl" id="axis"><span></span><div class="axis"><span>3시간 전</span><span>지금</span></div></div>
+    <div id="rows"></div>
+    <div id="bar">
+      <div><button id="ab" type="button" aria-expanded="false" aria-controls="ap" aria-label="경고"><i>!</i></button><div id="ap" hidden></div></div>
+      <div id="sw" role="group" aria-label="장면"></div>
+    </div>
+  </footer>
+</div>
+<script src="data.js"></script>
+<script>
+(() => {
+const M = window.MAP, $ = (s) => document.querySelector(s), NS = 'http://www.w3.org/2000/svg';
+const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const SCENES = [['busy', '바쁠 때'], ['one', '하나만'], ['idle', '쉬는 중']];
+const el = (t, a, p, tx) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (tx != null) e.textContent = tx; if (p) p.appendChild(e); return e; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const tw = (s, f) => [...s].reduce((n, c) => n + (c.charCodeAt(0) > 255 ? f : f * 0.58), 0);
+const ago = (m) => m <= 0 ? '방금' : m < 60 ? m + '분 전' : Math.floor(m / 60) + '시간 전';
+const byId = Object.fromEntries(M.projects.map((p) => [p.id, p]));
+
+let scene = 'busy', open = null;
+const parse = () => {
+  const m = /^#(busy|one|idle)(?::(\w+))?$/.exec(location.hash);
+  scene = m ? m[1] : 'busy'; open = m && m[2] && byId[m[2]] ? m[2] : null;
+};
+const sync = () => history.replaceState(null, '', '#' + scene + (open ? ':' + open : ''));
+
+/* 윤곽: 초슈퍼타원 + 프로젝트마다 고정된 물결 */
+const seed = (id) => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+function blob(cx, cy, w, h, id, n = 72) {
+  const s = seed(id), ph = [1, 2, 3].map((i) => ((s >> (i * 4)) % 628) / 100), a = w * .46, b = h * .46, pts = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / n * 2 * Math.PI, c = Math.cos(t), sn = Math.sin(t);
+    const r = Math.pow(Math.pow(Math.abs(c) / a, 3) + Math.pow(Math.abs(sn) / b, 3), -1 / 3)
+      * (1 + .045 * Math.sin(2 * t + ph[0]) + .035 * Math.sin(3 * t + ph[1]) + .02 * Math.sin(5 * t + ph[2]));
+    pts.push([cx + r * c, cy + r * sn]);
+  }
+  return pts;
+}
+function smooth(p) {
+  const n = p.length; let d = 'M' + p[0];
+  for (let i = 0; i < n; i++) {
+    const a = p[(i - 1 + n) % n], b = p[i], c = p[(i + 1) % n], e = p[(i + 2) % n];
+    d += `C${b[0] + (c[0] - a[0]) / 6},${b[1] + (c[1] - a[1]) / 6} ${c[0] - (e[0] - b[0]) / 6},${c[1] - (e[1] - b[1]) / 6} ${c}`;
+  }
+  return d + 'Z';
+}
+const scale = (p, cx, cy, k) => p.map(([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
+function hit(pts, o, t) { // o에서 t로 쏜 선이 윤곽과 처음 만나는 점
+  let best = null; const dx = t[0] - o[0], dy = t[1] - o[1];
+  pts.forEach((a, i) => {
+    const b = pts[(i + 1) % pts.length], ex = b[0] - a[0], ey = b[1] - a[1], den = dx * ey - dy * ex;
+    if (!den) return;
+    const u = ((a[0] - o[0]) * ey - (a[1] - o[1]) * ex) / den, v = ((a[0] - o[0]) * dy - (a[1] - o[1]) * dx) / den;
+    if (u > 0 && v >= 0 && v <= 1 && (!best || u < best.u)) best = {u, p: [o[0] + u * dx, o[1] + u * dy]};
+  });
+  return best && best.p;
+}
+
+/* 배치: 장면과 창 크기로 계산 */
+const T = {
+  busy: {hub: [.5, .5], slots: [[.02, .04, .46, .96], [.56, .04, .98, .45], [.56, .66, .82, .97], [.85, .5, .98, .76]]},
+  one: {hub: [.735, .5], slots: [[.04, .05, .66, .95], [.82, .03, .99, .31], [.82, .37, .99, .64], [.82, .7, .99, .97]]},
+  idle: {hub: [.5, .5], slots: [[.07, .08, .37, .42], [.63, .08, .93, .42], [.07, .58, .37, .92], [.63, .58, .93, .92]]},
+};
+function plan(W, H, act, rest, sel) {
+  const order = [...act, ...rest], cells = {};
+  if (W >= 720) {
+    const t = T[act.length === 0 ? 'idle' : act.length === 1 ? 'one' : 'busy'];
+    order.forEach((p, i) => { const f = t.slots[i]; cells[p.id] = {x: f[0] * W, y: f[1] * H, w: (f[2] - f[0]) * W, h: (f[3] - f[1]) * H}; });
+    return {cells, hub: [t.hub[0] * W, t.hub[1] * H], r: 22, narrow: false};
+  }
+  const top = 58, m = 8, gap = 8, wt = (p) => sel ? (p.id === sel ? 6 + (act.includes(p) ? .3 * p.minutes : 0) : 2.3) : act.includes(p) ? 3 + .3 * p.minutes : 1.6;
+  const sum = order.reduce((s, p) => s + wt(p), 0), avail = H - top - m - gap * (order.length - 1);
+  let y = top;
+  order.forEach((p) => { const h = avail * wt(p) / sum; cells[p.id] = {x: m, y, w: W - 66 - m, h}; y += h + gap; });
+  return {cells, hub: [W - 30, 28], r: 18, narrow: true};
+}
+
+/* 땅 하나 */
+function land(root, p, c, working, detail) {
+  const cx = c.x + c.w / 2, cy = c.y + c.h / 2, pts = blob(cx, cy, c.w, c.h, p.id);
+  const g = el('g', {class: 'land ' + (working ? 'on' : 'off') + (open === p.id ? ' sel' : ''), tabindex: 0, role: 'button', 'data-id': p.id,
+    'aria-label': p.name + ' 대화 열기'}, root);
+  g.style.setProperty('--c', 'var(--c-' + p.id + ')');
+  el('title', {}, g, working ? `${p.name} · ${p.task} · ${p.minutes}분` : p.name);
+  el('path', {class: 'halo', d: smooth(scale(pts, cx, cy, 1.12))}, g);
+  el('path', {class: 'shoal', d: smooth(scale(pts, cx, cy, 1.06))}, g);
+  el('path', {class: 'ground', d: smooth(pts)}, g);
+  if (!working || !detail) {
+    const last = p.history.length ? p.history[p.history.length - 1].to : 0;
+    el('text', {class: 'nm', x: cx, y: cy - 2, 'text-anchor': 'middle', 'font-size': 15}, g, p.name);
+    el('text', {class: working ? 'sub' : 'mute', x: cx, y: cy + 15, 'text-anchor': 'middle', 'font-size': 13}, g, working ? `${p.task} · ${p.minutes}분` : ago(last));
+    return {pts, cx, cy};
+  }
+  const k = .74, iw = c.w * k, ih = c.h * k, ix = cx - iw / 2, iy = cy - ih / 2;
+  const s = clamp(Math.min(iw, ih) / 260, 1, 2.2), fs = Math.round(clamp(Math.sqrt(iw * ih) / 17, 16, 30)), f2 = Math.max(13, Math.round(fs * .62));
+  el('text', {class: 'nm', x: cx, y: iy + fs + ih * .03, 'text-anchor': 'middle', 'font-size': fs}, g, p.name);
+  el('text', {class: 'sub', x: cx, y: iy + fs + f2 + 4 + ih * .03, 'text-anchor': 'middle', 'font-size': f2}, g, `${p.task} · ${p.minutes}분`);
+  const lead = p.agents.find((a) => !a.parent), kids = p.agents.filter((a) => a.parent);
+  const owner = (f) => p.agents.find((a) => a.target === f.name) || p.agents.find((a) => a.parent && a.kind === f.kind) || lead;
+  const files = p.files.map((f) => ({f, o: owner(f)})).sort((a, b) => p.agents.indexOf(a.o) - p.agents.indexOf(b.o));
+  const n = Math.max(1, files.length), gy0 = iy + fs + f2 + 12 + 22 * s, gy1 = iy + ih - 4;
+  const gap = Math.min(58 * s, (gy1 - gy0) / n), ym = (gy0 + gy1) / 2, row = (i) => ym + (i - (n - 1) / 2) * gap;
+  const f3 = Math.round(13 + (s - 1) * 3), mk = 8 * s, rL = 12 * s, rK = 9 * s;
+  const fw = Math.max(0, ...files.map((x) => tw(x.f.name, f3)));
+  const xl = ix + 14 * s + rL + 5, xf = ix + iw - fw - 14 - mk, xc = kids.length ? (xl + xf) / 2 : null;
+  const ax = (a) => a === lead ? xl : xc, ar = (a) => a === lead ? rL : rK;
+  const ay = {};
+  p.agents.filter((a) => a !== lead).concat(lead ? [lead] : []).forEach((a) => {
+    const ys = files.map((x, i) => x.o === a ? row(i) : null).filter((v) => v != null);
+    if (a === lead) kids.forEach((kd) => ys.push(ay[kd.id]));
+    ay[a.id] = ys.length ? ys.reduce((q, v) => q + v, 0) / ys.length : ym;
+  });
+  const seg = (x1, y1, x2, y2) => { const m = (x1 + x2) / 2; return `M${x1},${y1}C${m},${y1} ${m},${y2} ${x2},${y2}`; };
+  kids.forEach((kd) => el('path', {class: 'link', d: seg(xl + rL, ay[lead.id], xc - rK, ay[kd.id])}, g));
+  files.forEach(({f, o}, i) => {
+    const x1 = ax(o) + ar(o), y1 = ay[o.id], x2 = xf - mk - 4, y2 = row(i), d = seg(x1, y1, x2, y2);
+    const w = el('path', {class: 'way ' + f.kind, d}, g); w.style.strokeWidth = (f.kind === 'read' ? 6 : 6.5) * Math.min(s, 1.7);
+    if (f.kind === 'read') w.style.strokeDasharray = `0.1 ${12 * Math.min(s, 1.7)}`;
+    if (!reduce) {
+      const len = Math.hypot(x2 - x1, y2 - y1) * 1.05, cnt = clamp(Math.round(len / 130), 1, 4), dur = len / 55;
+      for (let j = 0; j < cnt; j++) {
+        const dot = el('circle', {class: 'dot', r: 3.2 * Math.min(s, 1.7)}, g);
+        el('animateMotion', {dur: dur + 's', repeatCount: 'indefinite', path: d, begin: -(dur * j / cnt) + 's'}, dot);
+      }
+    }
+    const X = xf, Y = y2, t = {class: 'mk ' + f.kind};
+    if (f.kind === 'edit') el('rect', {...t, x: X - mk, y: Y - mk, width: mk * 2, height: mk * 2, rx: 2}, g);
+    else if (f.kind === 'run') el('polygon', {...t, points: `${X - mk},${Y - mk} ${X + mk * 1.1},${Y} ${X - mk},${Y + mk}`}, g);
+    else el('circle', {...t, cx: X, cy: Y, r: mk - 1}, g);
+    el('text', {class: 'fl', x: X + mk + 8, y: Y + f3 * .35, 'font-size': f3}, g, f.name);
+  });
+  p.agents.forEach((a) => {
+    const x = ax(a), y = ay[a.id], r = ar(a), lw = a === lead;
+    if (lw) { el('circle', {class: 'pulse', cx: x, cy: y, r}, g); el('circle', {class: 'ring', cx: x, cy: y, r: r + 5}, g); }
+    el('circle', {class: 'agent', cx: x, cy: y, r}, g);
+    el('text', {class: 'sub', x, y: y - r - (lw ? 12 : 8), 'text-anchor': 'middle', 'font-size': f3}, g, a.name);
+    el('title', {}, g, `${a.name} · ${M.kinds[a.kind]}${a.target ? ' · ' + a.target : ''}`);
+  });
+  return {pts, cx, cy};
+}
+
+/* ChatGPT 길 */
+function gptPath(root, st, hub, L, i) {
+  const gpt = byId[st.id].gpt;
+  if (gpt === 'none') return;
+  let d, end;
+  if (st.narrow) {
+    const x = hub[0], y = L.cy, h = hub[1];
+    end = hit(L.pts, [x, y], [L.cx, L.cy]);
+    d = `M${x},${h + st.r + 4}L${x},${y - 14}Q${x},${y} ${x - 14},${y}L${end[0]},${end[1]}`;
+  } else {
+    end = hit(L.pts, hub, [L.cx, L.cy]);
+    const sx = hub[0] + (end[0] - hub[0]) * st.r / Math.hypot(end[0] - hub[0], end[1] - hub[1]) * 1.3, sy = hub[1] + (end[1] - hub[1]) * st.r / Math.hypot(end[0] - hub[0], end[1] - hub[1]) * 1.3;
+    const mx = (sx + end[0]) / 2, my = (sy + end[1]) / 2, len = Math.hypot(end[0] - sx, end[1] - sy), o = .07 * len * (i % 2 ? 1 : -1);
+    d = `M${sx},${sy}Q${mx - (end[1] - sy) / len * o},${my + (end[0] - sx) / len * o} ${end[0]},${end[1]}`;
+  }
+  el('path', {class: 'gp ' + gpt, d}, root);
+  el('circle', {class: 'dock', cx: end[0], cy: end[1], r: 5}, root);
+  if (gpt === 'waiting') {
+    if (reduce) return;
+    for (let j = 0; j < 2; j++) {
+      const c = el('circle', {class: 'gdot', r: 6}, root);
+      el('animateMotion', {dur: '3.2s', repeatCount: 'indefinite', path: d, keyPoints: '0;1;0', keyTimes: '0;.5;1', calcMode: 'linear', begin: -(j * 1.6) + 's'}, c);
+    }
+  }
+}
+
+function draw() {
+  const svg = $('#map'), W = $('#mapwrap').clientWidth, H = $('#mapwrap').clientHeight;
+  svg.textContent = ''; svg.setAttribute('width', W); svg.setAttribute('height', H);
+  const actIds = M.scenes[scene];
+  const act = actIds.map((id) => byId[id]).sort((a, b) => b.minutes - a.minutes), rest = M.projects.filter((p) => !actIds.includes(p.id));
+  const st = plan(W, H, act, rest, W < 720 && open), L = {};
+  [...act, ...rest].forEach((p) => { st.id = p.id; L[p.id] = land(svg, p, st.cells[p.id], act.includes(p), !(st.narrow && open && open !== p.id)); });
+  [...act, ...rest].forEach((p, i) => { st.id = p.id; gptPath(svg, st, st.hub, L[p.id], i); });
+  const [hx, hy] = st.hub, r = st.r, hex = (q) => [0, 1, 2, 3, 4, 5].map((k) => `${hx + q * Math.cos(k * Math.PI / 3 + Math.PI / 6)},${hy + q * Math.sin(k * Math.PI / 3 + Math.PI / 6)}`).join(' ');
+  const hg = el('g', {}, svg);
+  el('title', {}, hg, 'ChatGPT');
+  el('polygon', {class: 'hub', points: hex(r)}, hg); el('polygon', {class: 'hubin', points: hex(r * .5)}, hg);
+  if (st.narrow) el('text', {class: 'nm', x: hx - r - 10, y: hy + 5, 'text-anchor': 'end', 'font-size': 13}, hg, 'ChatGPT');
+  else {
+    const ang = [...act, ...rest].filter((p) => p.gpt !== 'none').map((p) => Math.atan2(L[p.id].cy - hy, L[p.id].cx - hx));
+    const gapTo = (a) => Math.min(...ang.map((b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)))));
+    const below = gapTo(Math.PI / 2) >= gapTo(-Math.PI / 2);
+    el('text', {class: 'nm', x: hx, y: below ? hy + r + 26 : hy - r - 14, 'text-anchor': 'middle', 'font-size': 14}, hg, 'ChatGPT');
+  }
+}
+
+/* 시간 띠 */
+function time() {
+  const rows = $('#rows'); rows.textContent = '';
+  M.projects.forEach((p) => {
+    const r = document.createElement('div'); r.className = 'tl';
+    const n = document.createElement('div'); n.className = 'nm2'; n.textContent = p.name;
+    const t = document.createElement('div'); t.className = 'trk'; t.style.setProperty('--c', 'var(--c-' + p.id + ')');
+    r.append(n, t); rows.append(r);
+    const tw0 = t.clientWidth;
+    p.history.forEach((h) => {
+      const s = document.createElement('div'), w = (h.from - h.to) / 180 * tw0;
+      s.className = 'seg' + (h.to === 0 && M.scenes[scene].includes(p.id) ? ' now' : '');
+      s.style.left = (180 - h.from) / 180 * 100 + '%'; s.style.width = w + 'px'; s.title = h.task;
+      if (w >= tw(h.task, 13) + 16) s.textContent = h.task;
+      t.append(s);
+    });
+  });
+}
+
+/* 대화 */
+function chat() {
+  const c = $('#chat'), p = open && byId[open];
+  document.body.classList.toggle('open', !!p); c.hidden = !p;
+  if (!p) return;
+  $('#ct').textContent = p.name;
+  const log = $('#log'); log.textContent = '';
+  if (!p.chat.length) { const e = document.createElement('div'); e.className = 'none'; e.textContent = '대화 없음'; log.append(e); }
+  p.chat.forEach((m) => {
+    const d = document.createElement('div'), w = document.createElement('div'), x = document.createElement('div');
+    d.className = 'msg'; w.className = 'who'; x.className = 'tx';
+    w.textContent = (m.who === 'me' ? '나' : 'ChatGPT') + ' · ' + ago(m.ago); x.textContent = m.text;
+    d.append(w, x); log.append(d);
+  });
+  log.scrollTop = log.scrollHeight;
+}
+
+function render() {
+  $('#sw').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.s === scene));
+  chat(); draw(); time();
+}
+function go(s, o) { scene = s; open = o; sync(); render(); }
+function close() { const id = open; go(scene, null); const g = id && document.querySelector(`[data-id="${id}"]`); if (g) g.focus(); }
+
+SCENES.forEach(([k, v]) => { const b = document.createElement('button'); b.type = 'button'; b.dataset.s = k; b.textContent = v; b.onclick = () => go(k, open); $('#sw').append(b); });
+$('#ap').textContent = M.alerts.join(', ');
+$('#ab').onclick = () => { const x = $('#ap').hidden; $('#ap').hidden = !x; $('#ab').setAttribute('aria-expanded', x); };
+$('#cx').onclick = close;
+$('#cf').onsubmit = (e) => {
+  e.preventDefault(); const i = $('#ci'), v = i.value.trim(); if (!v || !open) return;
+  byId[open].chat.push({who: 'me', text: v, ago: 0}); i.value = ''; chat();
+};
+$('#map').addEventListener('click', (e) => { const g = e.target.closest('.land'); if (g) go(scene, g.dataset.id); });
+$('#map').addEventListener('keydown', (e) => {
+  const g = e.target.closest && e.target.closest('.land');
+  if (g && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); go(scene, g.dataset.id); setTimeout(() => $('#ci').focus(), 0); }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('#ap').hidden) { $('#ap').hidden = true; $('#ab').setAttribute('aria-expanded', 'false'); $('#ab').focus(); }
+  else if (open) close();
+});
+addEventListener('hashchange', () => { parse(); render(); });
+new ResizeObserver(() => { draw(); time(); }).observe($('#mapwrap'));
+parse(); render();
+})();
+</script>
+</body>
+</html>

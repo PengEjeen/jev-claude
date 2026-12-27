@@ -93,6 +93,26 @@ transcript(BETA, 'beta', 'beta-run', 'running', 'claude-haiku-5-5', [(5000, 900,
 transcript(DUP, 'dup', 'dup-done', 'complete', 'claude-sonnet-5-5', [(10, 20, 0, 0)])
 transcript(BETA, 'beta', 'beta-done', 'complete', 'some-unpriced-model', [(333, 777, 11, 22)])
 
+# --- what the sessions are doing (session.work): a running task with files and a helper, and one finished a while ago ---
+def work(proj, sid, title, ago, files, parent=None, done=False):
+    base = claude / 'projects' / proj.replace('/', '-')
+    path = base / parent / 'subagents' / (sid + '.jsonl') if parent else base / (sid + '.jsonl')
+    lines = [{'type': 'user', 'cwd': proj, 'timestamp': iso(ago), 'message': {'role': 'user', 'content': title}},
+             {'type': 'ai-title', 'aiTitle': title}]
+    for i, (tool, name) in enumerate(files):
+        lines.append({'type': 'assistant', 'cwd': proj, 'timestamp': iso(20 - i), 'message': {'content': [
+            {'type': 'tool_use', 'name': tool, 'input': {'file_path': proj + '/' + name}}]}})
+    if done:
+        lines.append({'type': 'system', 'subtype': 'turn_duration', 'cwd': proj, 'timestamp': iso(5)})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a', encoding='utf-8') as out:
+        out.write('\n'.join(json.dumps(x, ensure_ascii=False) for x in lines) + '\n')
+
+
+work(ALPHA, 'alpha-run', '결제 오류 고치기', 1080, [('Read', 'cart.ts'), ('Edit', 'Checkout.tsx')])
+work(ALPHA, 'agent-alpha-helper', '테스트 돌리기', 600, [('Read', 'cart.test.ts')], parent='alpha-run')
+work(DUP, 'dup-done', '설치 안내 쓰기', 3000, [('Edit', 'README.md')], done=True)
+
 # --- routing events ---------------------------------------------------------------
 events = []
 

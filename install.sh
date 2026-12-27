@@ -296,6 +296,58 @@ def remove_managed(settings):
 
     return settings
 
+# Settings the integration needs besides its hooks, as (label, path, value); a list value names one entry of
+# a list. Install adds what is absent and never changes a value the user set; the manifest records what it
+# added, and uninstall takes back only that.
+default_settings = [
+    ("env.JEV_CODEX_DISABLED", ("env", "JEV_CODEX_DISABLED"), "1"),   # Codex QA off; "0" turns it on
+    ("permissions.allow Workflow", ("permissions", "allow"), ["Workflow"]),   # jev-fanout runs without asking
+    ("enableWorkflows", ("enableWorkflows",), True),
+]
+added_settings = set(manifest.get("settings", []))
+
+def setting_state(settings, keys, value):
+    """missing, ok or customized"""
+    for key in keys:
+        if not isinstance(settings, dict):
+            return "customized"
+        if key not in settings:
+            return "missing"
+        settings = settings[key]
+    if isinstance(value, list):
+        return "customized" if not isinstance(settings, list) else "ok" if value[0] in settings else "missing"
+    return "ok" if settings == value else "customized"
+
+def add_defaults(settings):
+    for label, keys, value in default_settings:
+        if setting_state(settings, keys, value) != "missing":
+            continue
+        parent = settings
+        for key in keys[:-1]:
+            parent = parent.setdefault(key, {})
+        if isinstance(value, list):
+            parent.setdefault(keys[-1], []).extend(value)
+        else:
+            parent[keys[-1]] = value
+        added_settings.add(label)
+        print(f"Added setting: {label}")
+
+def remove_defaults(settings):
+    for label, keys, value in default_settings:
+        if label not in added_settings or setting_state(settings, keys, value) != "ok":
+            continue
+        parents = [settings]
+        for key in keys[:-1]:
+            parents.append(parents[-1][key])
+        if isinstance(value, list):
+            parents[-1][keys[-1]].remove(value[0])
+        else:
+            del parents[-1][keys[-1]]
+        for parent, key in zip(reversed(parents), reversed(keys)):   # no empty blocks left behind
+            if parent.get(key) in ({}, []):
+                del parent[key]
+        print(f"Removed setting: {label}")
+
 if action == "status":
     print("\n=== JEV Installation Status ===")
     print("Repository:", root)
@@ -314,6 +366,9 @@ if action == "status":
         )
 
         print(f"{event}{f' ({matcher})' if matcher else ''}: {'OK' if installed else 'MISSING'}")
+
+    for label, keys, value in default_settings:
+        print(f"setting {label}: {setting_state(settings, keys, value).upper()}")
 
     for name in agents:
         source = root / ".claude/agents" / f"{name}.md"
@@ -346,7 +401,9 @@ if action == "uninstall":
 
     if settings_path.exists():
         backup(settings_path)
-        save_json(settings_path, remove_managed(settings))
+        settings = remove_managed(settings)
+        remove_defaults(settings)
+        save_json(settings_path, settings)
 
     for name, original_hash in owned.items():
         if name not in agents:
@@ -417,9 +474,11 @@ else:
             words = shlex.split(hook.get("command", ""))
         except ValueError:
             return False
-        return (is_managed(hook) and words[:1] == ["cd"] and len(words) > 1
+        # Install writes `if [ JEV_DISABLED ... ]; then exit 0; fi; cd <checkout> && ...`; older commands start at `cd`.
+        checkout = words[words.index("cd") + 1:][:1] if "cd" in words else []
+        return (is_managed(hook) and bool(checkout)
                 and "bin/board-send-policy.mjs" in words
-                and (Path(words[1]) / "bin/board-send-policy.mjs").is_file())
+                and (Path(checkout[0]) / "bin/board-send-policy.mjs").is_file())
 
     send_guarded = any(
         runs_send_policy(h)
@@ -647,6 +706,8 @@ for event, matcher, script in scripts:
 
     print(f"Registered hook: {event}")
 
+add_defaults(settings)
+
 backup(settings_path)
 save_json(settings_path, settings)
 
@@ -662,6 +723,7 @@ save_json(manifest_path, {
     "agents": owned,
     **({"rule": owned_rule} if owned_rule else {}),
     "skill": owned_skill,
+    "settings": sorted(added_settings),
 })
 
 print("\n=== JEV Global Installation Complete ===")

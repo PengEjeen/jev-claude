@@ -109,8 +109,13 @@ using `bin/codex-task.sh`, passing the requirements and relevant changes on stdi
 `verify` also takes the test commands as `--check` arguments. The `verify` mode uses a
 read-only sandbox. The `fix` mode uses a workspace-write sandbox. After Claude changes code, the prompt hook adds a QA gate: the
 work is done only when `codex-task.sh verify` passes, with at most two fix-and-rerun
-rounds. Turning QA off ("no qa") removes the gate. Set `JEV_CODEX_DISABLED=1` in the
-Claude Code environment to disable this integration.
+rounds. Turning QA off ("no qa") removes the gate.
+
+Codex QA is off by default: `../install.sh` adds `JEV_CODEX_DISABLED=1` to `env` in Claude
+Code's `settings.json`. Set it to `"0"` there to turn QA on; a later install keeps that value.
+The installer also adds `Workflow` to `permissions.allow`, so `jev-fanout` runs without an
+approval prompt, and `enableWorkflows: true`. It never changes a value you already set,
+`status` reports all three, and `uninstall` removes only what the installer added.
 
 Codex's read-only sandbox cannot run tests, so pass them to `verify` as repeatable
 `--check` arguments:

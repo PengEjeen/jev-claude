@@ -23,6 +23,7 @@ export const S = {
   configs: new Map(), // project path -> {ok, data, at}
   render: () => {},   // set by app.js
   refresh: () => {},  // set by app.js: poll status + control state now
+  openControl: () => {},  // set by app.js: show the control key form
 };
 
 export const controllerAvailable = () => Boolean(S.snap?.controller);
