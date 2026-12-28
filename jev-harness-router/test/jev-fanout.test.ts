@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { catalogKey } from "../src/workflow-core.ts";
 
 const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "workflows", "jev-fanout.js"), "utf8").replace("export const", "const");
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
@@ -172,20 +173,30 @@ describe("jev-fanout results and progress", () => {
   });
   it("carries decisions, contract and open as their own fields to the dependent and to the lead, apart from the summary", async () => {
     const calls: Calls = [];
-    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, { calls, reply: l => l === "a" ? okR("a", { summary: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", open: "member view untested" }) : okR(l) }) as { id: string; result?: string; contract?: string; decisions?: string; open?: string }[];
+    const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"], { dependsOn: ["a"] })] }, { calls, reply: l => l === "a" ? okR("a", { summary: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", assumptions: ["Members do not see it"], open: "member view untested" }) : okR(l) }) as { id: string; result?: string; contract?: string; decisions?: string; open?: string }[];
     const row = out.find(o => o.id === "a")!;
-    expect(row).toMatchObject({ result: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", open: "member view untested" });
+    expect(row).toMatchObject({ result: "done", contract: "POST /x {id}", decisions: "Import button is shown to managers only", assumptions: ["Members do not see it"], open: "member view untested" });
     const b = calls.find(c => c.opts.label === "b")!.prompt;
     expect(b).toContain("decisions: Import button is shown to managers only");
+    expect(b).toContain("assumptions: Members do not see it");
     expect(b).toContain("contract: POST /x {id}");
     expect(b).toContain("open: member view untested");
     expect(calls.find(c => c.opts.label === "a")!.prompt).toContain("decisions");
+  });
+  it("tells a writer how to use Bash and to keep assumptions apart from decisions; a reader gets no Bash line", async () => {
+    const calls: Calls = [];
+    await run({ pieces: [w("a", ["a"]), { title: "r", prompt: "read", readOnly: true }] }, { calls });
+    expect(calls[0]!.prompt).toMatch(/one plain command per call.*compound commands, brace expansion and shell variables.*`sleep`.*only your own module/);
+    expect(calls[0]!.prompt).toMatch(/assumptions \(behaviour the request does not state.*keep these apart from decisions/);
+    expect(JSON.stringify(calls[0]!.opts.schema)).toContain('"assumptions":{"type":"array"');
+    expect(calls[1]!.prompt).not.toContain("Bash:");
   });
   it("marks a decisions or open note over 600 characters as cut and omits empty fields from the row", async () => {
     const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"])] }, { reply: l => l === "a" ? okR("a", { decisions: "d".repeat(900) }) : okR(l) }) as { id: string; decisions?: string; open?: string; contract?: string }[];
     expect(out.find(o => o.id === "a")!.decisions).toMatch(/\[decisions cut\]$/);
     expect(out.find(o => o.id === "b")).not.toHaveProperty("decisions");
     expect(out.find(o => o.id === "b")).not.toHaveProperty("open");
+    expect(out.find(o => o.id === "b")).not.toHaveProperty("assumptions");
   });
   it("marks a cut summary instead of cutting silently", async () => {
     const calls: Calls = [];
@@ -482,6 +493,66 @@ describe("jev-fanout requestFile mode", () => {
     expect(b.opts.agentType).toBe("jev-builder");
     expect(b.prompt.startsWith(`Read ${PATH} first: it holds the full request. Carry it out.`)).toBe(true);
     expect(b.prompt).toContain("Edit only these files: .");
+  });
+});
+
+describe("jev-fanout skills and MCP (real core)", () => {
+  const PATH = "/tmp/jev/req-1.md";
+  const tasks = (o: object) => ({ tasks: [{ id: "a", title: "a", requirement: "big", writes: ["a/"], size: "large", kind: "code", ...o }] });
+  it("the one planner call names the catalog file and asks for per-task skills, mcp and kind", async () => {
+    const calls: Calls = [];
+    await runReal({ requestFile: PATH }, tasks({}), calls);
+    expect(calls.map(c => c.opts.label)).toEqual(["plan", "a"]);
+    expect(calls[0]!.prompt).toContain("/tmp/jev/req-1.catalog.json");
+    expect(calls[0]!.prompt).toMatch(/kind[\s\S]*select nothing/);
+    expect(calls[1]!.prompt).not.toContain("catalog.json");
+    expect(calls[0]!.prompt).toMatch(/return tdd only when.*\(money\).*main purpose \(auth\).*\(user-request\).*checks permissions, adds a new table or saves records is not enough/);
+    expect(calls[0]!.prompt).toMatch(/None is the normal answer.*external service or the user names the server.*without a reason it is dropped/);
+    expect(calls[1]!.prompt).toContain("once at the end, again only after a fix");
+    expect(calls[1]!.prompt).not.toContain("test-driven");
+  });
+  it("returns a worker's assumptions in verification.assumptions and starts nothing for them", async () => {
+    const calls: Calls = [];
+    const out = await new AsyncFunction("args", "agent", "parallel", "log", src)({ requestFile: PATH }, async (prompt: string, opts: Opts) => {
+      calls.push({ prompt, opts });
+      return opts.label === "plan" ? tasks({}) : okR("a", { decisions: "reused the csv helper", assumptions: ["Members do not see the button", " "] });
+    }, () => {}, () => {});
+    expect(out.verification).toEqual({ unverified: [], interfaces: [], assumptions: [{ task: "a", assumption: "Members do not see the button" }] });
+    expect(calls).toHaveLength(2);
+  });
+  it("runs a piece with an MCP server on the definition that grants exactly that server and records it", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ requestFile: PATH }, tasks({ skills: [{ key: catalogKey("x:helper"), reason: "why x" }], mcp: { key: catalogKey("mcp__pg"), reason: "why pg" } }), calls);
+    expect(calls[1]!.opts.agentType).toBe("jev-builder-mcp__pg");
+    expect(calls[1]!.prompt).toContain("extra: x:helper | mcp: mcp__pg");
+    expect(out.plan.routing[0]).toMatchObject({ mcp: "mcp__pg", skills: { extra: ["x:helper"] }, reasons: { "x:helper": "why x", mcp__pg: "why pg" } });
+    expect(out.results[0].mcpUnavailable).toBeUndefined();
+  });
+  it("without a selection the base definition runs", async () => {
+    const calls: Calls = [];
+    await runReal({ requestFile: PATH }, tasks({}), calls);
+    expect(calls[1]!.opts.agentType).toBe("jev-builder");
+  });
+  it("falls back to jev-builder, and says so, when that definition is not loaded in the session", async () => {
+    const calls: Calls = [];
+    const out = await new AsyncFunction("args", "agent", "parallel", "log", src)({ requestFile: PATH }, async (prompt: string, opts: Opts) => {
+      calls.push({ prompt, opts });
+      if (opts.label === "plan") return tasks({ mcp: { key: catalogKey("mcp__pg"), reason: "why pg" } });
+      if (opts.agentType !== "jev-builder") throw new Error(`agent type '${opts.agentType}' not found. Available agents: jev-builder`);
+      return okR("a");
+    }, () => {}, () => {});
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder-mcp__pg", "jev-builder"]);
+    expect(calls[2]!.prompt).toContain("mcp__pg is not available");
+    expect(out.results[0]).toMatchObject({ status: "ok", mcpUnavailable: "mcp__pg" });
+  });
+  it("request mode shows the planner the embedded snapshot, without lead-only skills, and never the worker", async () => {
+    const calls: Calls = [];
+    const withCatalog = src.replace("const JEV_CATALOG = {}", 'const JEV_CATALOG = {"skills":{"demo:one":"DEMO-DESC","superpowers:writing-plans":"LEAD-DESC"},"servers":{"mcp__pg":"PG-DESC"}}');
+    await new AsyncFunction("args", "agent", "parallel", "log", withCatalog)({ request: "x" }, async (prompt: string, opts: Opts) => { calls.push({ prompt, opts }); return opts.label === "plan" ? tasks({ skills: [{ key: "demo:one", reason: "why" }] }) : okR("a"); }, () => {}, () => {});
+    expect(calls[0]!.prompt).toMatch(/DEMO-DESC[\s\S]*PG-DESC/);
+    expect(calls[0]!.prompt).not.toContain("LEAD-DESC");
+    expect(calls[1]!.prompt).toContain("extra: demo:one");
+    expect(calls[1]!.prompt).not.toMatch(/DEMO-DESC|PG-DESC|mcp__pg/);
   });
 });
 

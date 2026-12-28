@@ -174,6 +174,42 @@ before anything changes, `uninstall` removes only unchanged files, and `status` 
 sources, so the lead plans from them. `jev-reviewer` reviews a finished change and lists
 "Must fix" findings before the Codex QA gate. `../install.sh` also installs Ponytail (set `JEV_PONYTAIL=0` to skip) and, on a fresh install, sets its default mode to `off`, so its rules are not injected into sessions; it is used by `jev-reviewer` (the review skill) and preloaded into `jev-builder` (the coding rules). After pulling a change that adds agents, run `../install.sh sync-agents`: the hook names agents that exist only once they are installed.
 
+### Routed requests: code work goes to workers
+
+The `jev-gate` mod turns a work request, or a go-ahead reply to a proposal (`ㅇㅇ`, `해`, `1번`),
+into one `jev-fanout` call, with the last few messages saved beside the request as context and
+attached images saved for the workers. The plan is `direct` (the lead does it) only for a trivial
+one-file edit or no file change; otherwise one `jev-builder` runs it, or several when parallel.
+Until the lead has called the workflow, the `PreToolUse` hooks deny its file edits in the project
+and its `jev-builder` calls; subagents are never blocked, and the next prompt resets it. Telling the
+lead to do it itself, naming a direct builder or forbidding agents skips the routing. Not enforced:
+Bash writes, edits made while a background workflow still runs, and sessions without a Workflow tool.
+
+#### Skills and MCP servers of a worker
+
+- **Role and policy skills** are fixed: `jev-builder` preloads `ponytail:ponytail`, and by the delegation rule in
+  `rules/superpowers.md` a bug fix is told to use systematic debugging. Test-driven development is given only when the planner
+  sets the task's `tdd` field: `money`, `auth` (as the main purpose), `security`, `data-deletion`, `data-migration` or
+  `user-request`. Ordinary code work writes its tests and runs the touched module's tests once at the end, again only after a fix.
+- **Extra skills and one MCP server** are picked per task by the planner while it splits the work; none is the normal answer.
+  Each pick is `{key, reason}` and one without a reason is dropped. An MCP server is only for work that needs an external
+  service or when the user names it. The planner reads
+  `.jev/requests/<id>.catalog.json`, which the gate writes from the current project's settings, skills, `.mcp.json` and
+  installed plugins. Names that are not in it are dropped. A worker is told only what was picked for it.
+- **MCP access** comes with the agent definition, because a workflow cannot pass tools: the gate writes
+  `jev-builder-mcp__<server>.md` (jev-builder plus that one server) into the `agents` directory of Claude Code's configuration
+  directory, and only a piece planned with that server runs on it. Read-only pieces get none, permission rules still apply,
+  servers that settings disable or deny are not offered, and a project's or managed `jev-builder` turns this off.
+  `uninstall` removes the files. Connectors from claude.ai are not in any local file, so they are not offered.
+- **Record**: the plan's `routing` lists the selection and its `reasons`, and when a worker stops, a `capabilities` event in the local
+  `events.jsonl` holds what was `selected`, the planner's `reasons` and what it really `used` (calls that failed do not count).
+
+A worker reports behaviour that the request does not state and that it decided itself as `assumptions`, apart from its other
+`decisions`. The result collects them in `verification.assumptions` (`{task, assumption}`), and the routed text has the lead list
+them to the user as choices to confirm. They start no extra check or agent.
+
+`args.request` (a call without the gate) has only the user-level catalog embedded at install time.
+
 ### Session handoff
 
 Subagents cannot message each other and three of them cannot write files, so a hook

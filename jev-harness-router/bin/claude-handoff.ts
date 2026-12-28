@@ -1,7 +1,7 @@
 import { exitAfterFlush } from "./util.ts";
 import { isJevAgent, reportLines, saveReport, startContext } from "../src/claude-handoff.ts";
 import { boardDisabled, boardSize, post, setCursor } from "./board-lib.mjs";
-import { roleOf } from "../src/claude-agent-tools.ts";
+import { capabilityUse, roleOf } from "../src/claude-agent-tools.ts";
 import { takeDispatch } from "../src/claude-dispatch.ts";
 import { record } from "../src/claude-telemetry.ts";
 
@@ -34,6 +34,8 @@ async function main() {
     const { written, bytes, name } = saveReport({ ...common, agentType: type, report: input.last_assistant_message, keep: true });
     share(input.last_assistant_message, name);
     record("handoff", { kind: "stop", agentType: type, written, bytes });
+    const use = isJevAgent(type) ? capabilityUse(input.agent_transcript_path) : undefined;
+    if (use) record("capabilities", { ...common, agentType: type, ...use });
   } else if (event === "SubagentStart") {
     if (type === "web-fetch" || typeof input.session_id !== "string" || !/^[\w-]+$/.test(input.session_id) || input.session_id === "unknown") return;
     // Sampled first: the summary covers the board up to here, and the cursor starts here, so a post in between arrives via PostToolUse.

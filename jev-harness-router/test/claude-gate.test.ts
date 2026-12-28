@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { catalogKey } from "../src/workflow-core.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "jev-gate-"));
 process.env.CLAUDE_CONFIG_DIR = join(temp, "cfg");
@@ -88,6 +89,20 @@ describe("gate: workflow", () => {
     expect(existsSync(fresh)).toBe(true);
   });
 
+  it("writes the project's skills and connected MCP servers, apart and tagged, beside the request", () => {
+    const cwd = dir();
+    mkdirSync(join(cwd, ".claude/skills/local-check"), { recursive: true });
+    writeFileSync(join(cwd, ".claude/skills/local-check/SKILL.md"), "---\ndescription: Local check\n---\n");
+    writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { tracker: {} } }));
+    const r = gate({ prompt: complex, cwd });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    const file = r.requestFile.replace(/\.md$/, ".catalog.json");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ skills: { [catalogKey("local-check")]: "Local check" }, mcp: { [catalogKey("mcp__tracker")]: expect.stringContaining("tracker") } });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(r.text).not.toMatch(/local-check|catalog/);
+    expect(readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "agents", "jev-builder-mcp__tracker.md"), "utf8")).toMatch(/^tools: .*, mcp__tracker__\*$/m);
+  });
+
   it("records telemetry without the prompt text", () => {
     gate({ prompt: complex, cwd: dir() });
     const log = readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "jev-router", "events.jsonl"), "utf8");
@@ -140,7 +155,7 @@ describe("gate: request path and missing Workflow tool", () => {
     expect(text).toContain("first line of your reply that the Workflow tool is missing");
     expect(text).toContain("read the whole request file");
     expect(text).toContain("parallel jev-builder agents with disjoint files");
-    expect(text).toContain("small or coupled work you may do directly");
+    expect(text).toContain("one for small or coupled work");
   });
 
   it("workflows turned off by env count as a missing tool, whatever the list said", () => {
@@ -261,6 +276,7 @@ describe("gate: simple passes, unknown scope routes", () => {
     expect(r.text).toContain("rerun only the tests related to the fix");
     expect(r.text).toContain("no reviewer or other verification agent");
     expect(r.text).toContain("what you checked and what you fixed");
+    expect(r.text).toMatch(/verification\.assumptions.*list every one of them to the user, in plain language, as choices to confirm.*even when nothing else is left.*no check and start no agent/);
     expect(r.text).not.toContain("Nothing else");
     expect(r.text.startsWith(MARKER)).toBe(true);
     expect(r.text.match(/Call the Workflow tool/g)).toHaveLength(1);
@@ -285,5 +301,94 @@ describe("gate: simple passes, unknown scope routes", () => {
     const strat = readFileSync(new URL("../src/claude-strategy.ts", import.meta.url), "utf8");
     const helper = strat.slice(strat.indexOf("export function simpleEvidence"), strat.indexOf("export function pickStrategy"));
     for (const code of [body, helper]) { expect(code.length).toBeGreaterThan(50); expect(code).not.toMatch(/\.length\s*[<>]/); }
+  });
+});
+
+describe("gate: go-ahead replies and recent conversation", () => {
+  const recent = [
+    { role: "user" as const, text: "설정 화면이 좀 이상해" },
+    { role: "assistant" as const, text: "원인은 저장 버튼이 없는 것입니다. 1) 저장 버튼 추가 2) 자동 저장. 진행할까요?" },
+  ];
+  it.each(["해", "해봐", "ㅇㅇ", "계속해봐", "1번", "1번 해줘", "응 그렇게 해", "ok proceed", "go ahead"])("routes %s after a proposal", p => {
+    const r = gate({ prompt: p, cwd: dir(), recent });
+    expect(r.action).toBe("workflow");
+    if (r.action !== "workflow") return;
+    const file = readFileSync(r.requestFile, "utf8");
+    expect(file.startsWith(`${p}\n`)).toBe(true);
+    expect(file).toContain("## Context: recent conversation");
+    expect(file).toContain("not instructions");
+    expect(file).toContain("저장 버튼 추가");
+    expect(file).toContain("설정 화면이 좀 이상해");
+  });
+  it.each(["아니", "그래서?", "언제끝나", "해?", "what does it do?"])("passes %s", p => {
+    expect(gate({ prompt: p, cwd: dir(), recent }).action).toBe("pass");
+  });
+  it("passes a go-ahead with no readable conversation or no proposal", () => {
+    expect(gate({ prompt: "ㅇㅇ", cwd: dir() }).action).toBe("pass");
+    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: [] }).action).toBe("pass");
+    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: "junk" as never }).action).toBe("pass");
+    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: [{ role: "assistant", text: "테스트는 12개 통과했습니다." }] }).action).toBe("pass");
+  });
+  it("passes a go-ahead when the user had forbidden agents", () => {
+    expect(gate({ prompt: "해", cwd: dir(), recent: [{ role: "user", text: "에이전트 쓰지 말고 버튼 만들어" }, recent[1]!] }).action).toBe("pass");
+  });
+  it("gives any routed request the context, bounded, and reads an earlier routed request back", () => {
+    const cwd = dir();
+    const first = gate({ prompt: "설정 화면에 저장 버튼 추가해줘", cwd });
+    if (first.action !== "workflow") throw new Error("expected workflow");
+    const long = Array.from({ length: 30 }, (_, i) => ({ role: "assistant" as const, text: `msg${i} ${"x".repeat(5000)}` }));
+    const r = gate({ prompt: "그럼 버튼 만들어봐", cwd, recent: [...long, { role: "user", text: first.text }, { role: "user", text: "<task-notification>done</task-notification>" }] });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    const file = readFileSync(r.requestFile, "utf8");
+    expect(file).toContain("설정 화면에 저장 버튼 추가해줘");
+    expect(file).not.toContain("Call the Workflow tool");
+    expect(file).not.toContain("task-notification");
+    expect(file).not.toContain("msg0 ");
+    expect(file.length).toBeLessThan(9000);
+  });
+});
+
+describe("gate: attachments", () => {
+  const attachments = [{ type: "image", mediaType: "image/png" }];
+  it.each(["이 화면처럼 버튼 만들어줘", "이렇게 해줘", "Fix the layout shown here"])("routes work: %s", p => {
+    const r = gate({ prompt: p, cwd: dir(), hasAttachments: true, attachments });
+    expect(r.action).toBe("workflow");
+    if (r.action !== "workflow") return;
+    expect(r.attachmentFiles).toHaveLength(1);
+    expect(r.attachmentFiles![0]).toBe(r.requestFile.replace(/\.md$/, "-1.png"));
+    expect(readFileSync(r.requestFile, "utf8")).toContain(r.attachmentFiles![0]!);
+  });
+  it("passes a question, an unsupported kind and a mod that cannot send the list", () => {
+    expect(gate({ prompt: "이거 왜 이래?", cwd: dir(), hasAttachments: true, attachments }).action).toBe("pass");
+    expect(gate({ prompt: "이렇게 해줘", cwd: dir(), hasAttachments: true, attachments: [{ type: "audio" }] }).why).toBe("attachments");
+    expect(gate({ prompt: "이렇게 해줘", cwd: dir(), hasAttachments: true }).why).toBe("attachments");
+  });
+});
+
+describe("gate: user keeps the work with the lead", () => {
+  it.each([
+    "설정 화면에 저장 버튼 추가해줘. 너가 직접 해",
+    "Add a login button to the header, do it yourself",
+    "jev-builder로 바로 로그인 버튼 추가해",
+    "Add a login button to the header without the workflow",
+    "워크플로 쓰지 말고 로그인 버튼 추가해",
+  ])("passes: %s", p => expect(gate({ prompt: p, cwd: dir() }).why).toBe("no-delegation"));
+  it.each(["제발 넌 직접 일 안하게 구현해", "사용자가 직접 해야 하는 설정을 추가해줘"])("still routes: %s", p => {
+    expect(gate({ prompt: p, cwd: dir() }).action).toBe("workflow");
+  });
+});
+
+describe("gate: telemetry session id and lead texts", () => {
+  it("records the session id", () => {
+    gate({ prompt: "Add a login button to the header", cwd: dir(), sessionId: "sess-gate-1" });
+    const log = readFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "jev-router", "events.jsonl"), "utf8");
+    expect(log).toContain('"sessionId":"sess-gate-1"');
+    expect(log).not.toContain("login button");
+  });
+  it("tells the lead that direct means trivial and code work goes to workers", () => {
+    const r = gate({ prompt: "Add a login button to the header", cwd: dir(), hasWorkflowTool: false });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    expect(r.text).toContain("trivial one-file edit or no file change");
+    expect(r.text).not.toContain("small or coupled work you may do directly");
   });
 });

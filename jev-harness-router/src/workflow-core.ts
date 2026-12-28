@@ -3,19 +3,26 @@ import { classifyFailure, routeModel } from "./claude-model-route.ts";
 
 export type Size = "small" | "medium" | "large";
 export type Level = "low" | "medium" | "high";
-export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string; findings?: string; unverified?: string };
-export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[]; criteria?: Criterion[] };
+export type Kind = "code" | "bug" | "other";
+/** Why a task is worth test-driven development; ordinary code has none. */
+const TDD_REASONS = ["money", "auth", "security", "data-deletion", "data-migration", "user-request"] as const;
+/** A catalog key the planner picked and its one-line reason; without a reason the pick is dropped. */
+export type Pick = { key: string; reason?: string };
+export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string; findings?: string; unverified?: string; kind?: Kind; tdd?: (typeof TDD_REASONS)[number]; skills?: Pick[]; mcp?: Pick };
+export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[]; criteria?: Criterion[]; skills?: Skills; mcp?: string };
+/** role: preloaded by the agent definition; policy: from the Superpowers delegation rule; extra: picked by the planner for this work. */
+export type Skills = { role?: string[]; policy?: string[]; extra?: string[] };
 /** One done criterion with a stable id (`<task id>.<n>`); bundles keep their member tasks' ids. */
 export type Criterion = { id: string; text: string };
 export type CheckState = "pass" | "fail" | "not-run" | "env-blocked";
-/** What the lead still has to settle: only criteria that are not "pass", and producer/consumer pairs whose contract is not yet confirmed. */
-export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass"> }[]; interfaces: { from: string; to: string; contract?: string }[] };
+/** What the lead still has to settle: only criteria that are not "pass", and producer/consumer pairs whose contract is not yet confirmed. assumptions: gaps of the request the workers filled, for the user to confirm; nothing to check. */
+export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass"> }[]; interfaces: { from: string; to: string; contract?: string }[]; assumptions: { task: string; assumption: string }[] };
 export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
 export type PlanOptions = { request: string; shared?: string; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
 /** What the lead needs to do a "direct" plan itself: no worker ran. */
-export type Handoff = { text: string; tasks: { id: string; title: string; requirement: string; files: string[]; contract?: string }[] };
-export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string }[]; notes: string[]; handoff?: Handoff };
+export type Handoff = { text: string; tasks: { id: string; title: string; requirement: string; files: string[]; contract?: string; skills?: string[]; mcp?: string }[] };
+export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string; skills?: Skills; mcp?: string; reasons?: Record<string, string> }[]; notes: string[]; handoff?: Handoff };
 
 // Heuristic starting points, none is a hard rule.
 const WEIGHT: Record<Size, number> = { small: 1, medium: 3, large: 8 }; // work units per declared size
@@ -27,15 +34,32 @@ const COORDINATION_COST = 2; // work units each extra worker costs in briefing a
 const INTEGRATION_COST = 1; // work units each cross-bundle coupling (shared file, contract, dependency edge) costs to integrate
 const LARGE_WRITES = 6; // files written suggesting a large task when size is missing
 const SMALL_WRITES = 2; // at or below this many files (no dependencies, not hard) a task is small when size is missing
-const MIN_RANK_SCORE = 2; // distinct shared words needed before a skill or server line is added
-const MAX_SERVERS = 2;
 const SHARED_FINDINGS = 1500; // shared findings given to every worker beside its own task findings, cut at a line end
 const cutAtLine = (s: string, max: number) => { if (s.length <= max) return s; const c = s.slice(0, max); const i = c.lastIndexOf("\n"); return `${(i > max / 2 ? c.slice(0, i) : c).trimEnd()}\n[cut: the full findings are in the request file or the plan]`; };
 const MAX_ID = 40;
-const STOP = new Set("with that this from into when then than have will your should must only also each such does not for and the are use used using add make new file files code task tasks".split(" "));
+const MAX_REASON = 200;
+
+/** The skill jev-builder's definition preloads (`skills:` in its frontmatter). */
+export const ROLE_SKILLS = ["ponytail:ponytail"];
+// rules/superpowers.md, "Every delegation states": bug fixes get DEBUGGING, only tasks the planner marked get TDD.
+const TDD = "superpowers:test-driven-development";
+const DEBUGGING = "superpowers:systematic-debugging";
+// The same rules keep design, planning, dispatch, review requests and worktrees with the lead, and name the skills not to use beside Superpowers.
+const LEAD_ONLY = /^(?:superpowers:(?:brainstorming|writing-plans|executing-plans|dispatching-parallel-agents|subagent-driven-development|requesting-code-review|using-git-worktrees|finishing-a-development-branch|using-superpowers)|ecc:(?:plan|tdd-workflow))$/;
+/** Whether the planner may pick this skill as an extra: not one a worker has anyway, not a lead-only one. */
+export const isExtraSkill = (id: string) => !ROLE_SKILLS.includes(id) && id !== TDD && id !== DEBUGGING && !LEAD_ONLY.test(id);
+/** A catalog key: the name and a checksum of it (FNV-1a). The sandbox cannot read the catalog file, so the checksum is how it tells a copied key from a made-up name. */
+export function catalogKey(id: string): string {
+  let h = 0x811c9dc5;
+  for (const c of id) h = Math.imul(h ^ c.codePointAt(0)!, 0x01000193) >>> 0;
+  return `${id}#${h.toString(36)}`;
+}
+/** The generated definition that is `agent` plus one MCP server (`server` is its tool prefix, "mcp__name"). */
+export const mcpAgentType = (agent: string, server: string) => `${agent}-${server}`;
 
 const LEVEL = { type: "string", enum: ["low", "medium", "high"] };
 const PATHS = { type: "array", items: { type: "string" } };
+const PICK = { type: "object", properties: { key: { type: "string", description: "key from the catalog, copied exactly" }, reason: { type: "string", description: "one line: what in this task needs it; without a reason it is dropped" } }, required: ["key", "reason"] };
 export const CANDIDATE_SCHEMA = {
   type: "object",
   properties: {
@@ -51,6 +75,10 @@ export const CANDIDATE_SCHEMA = {
           feature: { type: "string" }, contract: { type: "string" },
           findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse (name them with their file), conventions, pitfalls; facts only" },
           unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" },
+          kind: { type: "string", enum: ["code", "bug", "other"], description: "bug: fix wrong behaviour; code: any other change of program code; other: documents, configuration, reading" },
+          tdd: { type: "string", enum: [...TDD_REASONS], description: "why this task needs test-driven development; leave out for ordinary code, also when it only checks permissions or adds a new table" },
+          skills: { type: "array", items: PICK, description: "extra skills from the catalog this task clearly needs; normally left out" },
+          mcp: { ...PICK, description: "the one MCP server from the catalog, only when this task needs an external service or the user names the server; normally left out" },
         },
         required: ["id", "title", "requirement"],
       },
@@ -66,6 +94,10 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 // exactOptionalPropertyTypes: drop undefined fields.
 const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Candidate;
+const pick = (v: unknown): Pick | undefined => {
+  const key = str(isObj(v) ? v.key : v), reason = isObj(v) ? str(v.reason) : undefined;
+  return key ? { key, ...(reason && { reason }) } : undefined;
+};
 const oneOf = <T extends string>(v: unknown, set: readonly T[]) => (set as readonly string[]).includes(v as string) ? (v as T) : undefined;
 
 /** Repo-relative normalized path, "." for the whole checkout, null when absolute or escaping. */
@@ -126,6 +158,7 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
       reads: paths("reads"), writes: paths("writes"), shared: paths("shared"),
       size: oneOf(item.size, ["small", "medium", "large"]), difficulty: oneOf(item.difficulty, ["low", "medium", "high"]), risk: oneOf(item.risk, ["low", "medium", "high"]),
       deliverable: str(item.deliverable), done: str(item.done), feature: str(item.feature), contract: str(item.contract), findings: str(item.findings), unverified: str(item.unverified),
+      kind: oneOf(item.kind, ["code", "bug", "other"]), tdd: oneOf(item.tdd, TDD_REASONS), skills: Array.isArray(item.skills) ? item.skills.flatMap(s => pick(s) ?? []) : undefined, mcp: pick(item.mcp),
     }));
   });
   if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -192,17 +225,6 @@ function weightOf(t: Candidate): number {
   if (w >= LARGE_WRITES || (t.difficulty === "high" && t.risk === "high")) return WEIGHT.large;
   if (w <= SMALL_WRITES && !t.dependsOn?.length && t.difficulty !== "high" && t.risk !== "high") return WEIGHT.small;
   return WEIGHT.medium;
-}
-
-const words = (s: string) => new Set((s.toLowerCase().match(/[a-z0-9가-힣]{3,}/g) ?? []).filter(w => !STOP.has(w)));
-// Small word-overlap ranking (same idea as recommendSkills/recommendServers in claude-plugins.ts, which cannot be bundled).
-function rank(cat: Record<string, string> | undefined, query: string): string[] {
-  const q = words(query);
-  return Object.entries(cat ?? {})
-    .map(([id, text]) => ({ id, score: [...words(`${id} ${text}`)].filter(w => q.has(w)).length }))
-    .filter(r => r.score >= MIN_RANK_SCORE)
-    .sort((a, b) => b.score - a.score)
-    .map(r => r.id);
 }
 
 /** Tasks sharing a `feature` become one candidate: weights add, files union, texts concatenated in dependency order. */
@@ -366,10 +388,10 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
   for (;;) {
     if (groups.length === 1) {
       const delegate = w(groups[0]!) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
-      const why = delegate ? `one self-contained unit of weight ${w(groups[0]!)}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
+      const why = delegate ? `one self-contained unit of weight ${w(groups[0]!)}, run by one worker` : `total weight ${total} is small or coupled: one unit`;
       return build(groups, delegate ? "delegate" : "single", last ? `${last}${delegate ? "; one worker" : ""}` : why);
     }
-    if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
+    if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, splitting costs more than one worker`);
     const ev = evaluate(groups);
     const light = groups.filter(g => w(g) < MIN_PARALLEL_WEIGHT);
     if (ev.par < total && !light.length) return build(groups, bundleDeps(groups).some(d => d.length) ? "dag" : "parallel", `${ev.text}: parallel`);
@@ -384,21 +406,59 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
     notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
   }
 
+  /** What the planner selected for these tasks and why; names it made up and picks without a reason are dropped. */
+  function selected(ts: Candidate[]) {
+    const reasons: Record<string, string> = {};
+    const because = (t: Candidate, id: string, reason: string) => {
+      const line = `${ts.length > 1 ? `${t.id}: ` : ""}${reason.replace(/\s+/g, " ").slice(0, MAX_REASON)}`;
+      reasons[id] = reasons[id] ? `${reasons[id]}; ${line}` : line;
+    };
+    const known = (t: Candidate, picks: Pick[], cat: Record<string, string> | undefined, what: string) => picks.flatMap(({ key, reason }) => {
+      const id = key.replace(/#[^#]*$/, "");
+      const real = key === catalogKey(id) || Object.hasOwn(cat ?? {}, id);
+      if (real && reason) { because(t, id, reason); return [id]; }
+      notes.push(`${t.id}: ${real ? "" : "unknown "}${what} ${JSON.stringify(key)} dropped${real ? ": no reason given" : ""}`);
+      return [];
+    });
+    for (const t of ts) if (t.tdd && t.writes?.length) because(t, TDD, t.tdd);
+    return {
+      extra: [...new Set(ts.flatMap(t => known(t, t.skills ?? [], opts.catalog?.skills, "skill")))].filter(isExtraSkill),
+      servers: [...new Set(ts.flatMap(t => known(t, t.mcp ? [t.mcp] : [], opts.catalog?.servers, "MCP server")))],
+      reasons,
+    };
+  }
+  /** The planner's own tasks behind these (feature-merged) ones. */
+  function origins(ids: string[]) { return ids.flatMap(id => members.get(id) ?? [id]).map(id => inputById.get(id)!); }
+
   function handoffFor(ts: Candidate[]): Handoff {
-    const tasks = ts.map(t => ({ id: t.id, title: t.title, requirement: t.requirement, files: [...new Set([...(t.reads ?? []), ...writes(t)])], ...(t.contract && { contract: t.contract }) }));
-    const lines = ["Do this work yourself: the plan found it small or tightly coupled, so no worker was started."];
+    const tasks = ts.map(t => {
+      const { extra, servers, reasons } = selected(origins([t.id]));
+      if (reasons[TDD]) extra.unshift(TDD);
+      return { id: t.id, title: t.title, requirement: t.requirement, files: [...new Set([...(t.reads ?? []), ...writes(t)])], ...(t.contract && { contract: t.contract }), ...(extra.length && { skills: extra }), ...(servers[0] && { mcp: servers[0] }) };
+    });
+    const lines = ["Do this work yourself: the plan is a trivial one-file edit or changes no file, so no worker was started."];
     if (opts.shared) lines.push(`Shared constraints:\n${opts.shared}`);
-    tasks.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks.length}: ${t.id} (${t.title})`, `Requirement (verbatim):\n${t.requirement}`, ...(t.contract ? [`Contract (exact, do not rename anything):\n${t.contract}`] : []), ...(t.files.length ? [`Files: ${t.files.join(", ")}`] : [])].join("\n")));
+    tasks.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks.length}: ${t.id} (${t.title})`, `Requirement (verbatim):\n${t.requirement}`, ...(t.contract ? [`Contract (exact, do not rename anything):\n${t.contract}`] : []), ...(t.files.length ? [`Files: ${t.files.join(", ")}`] : []), ...(t.skills ? [`Skills that fit: ${t.skills.join(", ")}`] : []), ...(t.mcp ? [`MCP server that fits: ${t.mcp}`] : [])].join("\n")));
     if (opts.findings) lines.push(`Findings from reading the repository:\n${opts.findings}`);
     if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape is unclear.`);
     return { text: lines.join("\n\n"), tasks };
   }
 
+  // The only work a lead keeps: no file change, or one small ordinary task writing one plain file.
+  function trivial(g: string[]) {
+    const files = g.flatMap(id => writes(byId.get(id)!));
+    if (!files.length) return w(g) < DELEGATE_MIN_WEIGHT;
+    const t = byId.get(g[0]!)!;
+    return g.length === 1 && !members.has(t.id) && w(g) <= SMALL_WEIGHT && t.difficulty !== "high" && t.risk !== "high"
+      && files.length === 1 && /[^/]\.[^/.]+$/.test(files[0]!) && !/[*?[{]/.test(files[0]!);
+  }
+
   function build(gs: string[][], given: Strategy, why: string): PlanResult {
-    // one bundle: worth a worker only when heavy; otherwise the lead does it itself
-    const direct = gs.length === 1 && w(gs[0]!) < DELEGATE_MIN_WEIGHT;
+    // one bundle goes to one worker unless it is trivial
+    const direct = gs.length === 1 && trivial(gs[0]!);
     const strategy: Strategy = direct ? "direct" : gs.length === 1 ? "delegate" : given;
-    if (direct) why = `${why}; total ${total} is small or coupled: the lead does it itself, no worker adds value`;
+    if (direct) why = `${why}; trivial edit or no file change: the lead does it itself`;
+    else if (gs.length === 1) why = `${why}; run by one worker`;
     const bd = bundleDeps(gs);
     const usedIds = new Set(allIds);
     let n = 0;
@@ -431,15 +491,31 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
           ...(unverified ? [`Not verified by the planner (check before relying on it):\n${unverified}`] : []),
         ].join("\n"));
       }
-      const criteria = topo(g).flatMap(id => members.get(id) ?? [id]).flatMap(id => criteriaOf(inputById.get(id)!));
+      const sources = origins(topo(g));
+      const criteria = sources.flatMap(criteriaOf);
       if (criteria.length) lines.push(`Done when: ${criteria.map(c => `${c.text} [${c.id}]`).join("; ")}\nFor each check you run set checks[].criterion to that [id], checks[].state to pass, fail, not-run or env-blocked, and checks[].note to the reason when it is not pass.`);
       else if (done) lines.push(`Done when: ${done}`);
       lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
-      const query = `${body} ${files.join(" ")}`;
-      const skill = rank(opts.catalog?.skills, query)[0];
-      const servers = rank(opts.catalog?.servers, query).slice(0, MAX_SERVERS);
-      if (skill) lines.push(`Skill to use: ${skill}`);
-      if (servers.length) lines.push(`MCP servers: ${servers.join(", ")}`);
+      const { extra, servers, reasons: why } = selected(sources);
+      const writing = sources.filter(t => t.writes?.length);
+      const strict = writing.filter(t => t.tdd);
+      const policy = [...(writing.some(t => t.kind === "bug") ? [DEBUGGING] : []), ...(strict.length ? [TDD] : [])];
+      if (writing.some(t => !t.tdd && (t.kind ?? "code") === "code")) lines.push(`Tests: ${strict.length ? `test-driven development is only for ${strict.map(t => `"${t.title}"`).join(", ")}; for the rest, ` : ""}write the tests the change needs and run the tests of the touched module once at the end, again only after a fix.`);
+      // shortcut: one MCP server per piece, because each needs its own agent definition; generate definitions for pairs if real plans need two
+      const mcp = readOnly ? undefined : servers[0];
+      if (readOnly && servers.length) notes.push(`${ids[i]}: read-only work gets no MCP server, ${servers.join(", ")} not granted`);
+      else if (servers.length > 1) notes.push(`${ids[i]}: one MCP server per worker, ${servers.slice(1).join(", ")} not granted`);
+      const reasons = Object.fromEntries([...policy, ...extra, ...(mcp ? [mcp] : [])].flatMap(id => (why[id] ? [[id, why[id]]] : [])));
+      const skills: Skills = { ...(!readOnly && { role: ROLE_SKILLS }), ...(policy.length && { policy }), ...(extra.length && { extra }) };
+      if (policy.length || extra.length || mcp) {
+        // capabilityUse in claude-agent-tools.ts reads the first two lines back from the transcript
+        lines.push([
+          `[JEV skills] ${[...Object.entries(skills), ...(mcp ? [["mcp", [mcp]] as const] : [])].map(([k, v]) => `${k}: ${v.join(", ")}`).join(" | ")}`,
+          ...(Object.keys(reasons).length ? [`[JEV reasons] ${JSON.stringify(reasons)}`] : []),
+          ...(policy.length || extra.length ? [`Before you start, call the Skill tool once for each ${[policy.length && "policy", extra.length && "extra"].filter(Boolean).join(" and ")} skill that is not in your context yet; skip one that is not installed.${readOnly ? "" : " The role skill is already loaded: do not call it."}`] : []),
+          ...(mcp ? [`The tools of the MCP server are named ${mcp}__*: use them where this work needs them. You have no other MCP server.`] : []),
+        ].join("\n"));
+      }
       if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
       const agentType = readOnly ? "jev-explorer" : "jev-builder";
       const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
@@ -452,9 +528,9 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       pieces.push({
         id: ids[i]!, title: ts.map(t => t.title).join(" + "), prompt: lines.join("\n\n"), agentType,
         ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }),
-        readOnly, files, dependsOn: bd[i]!.map(j => ids[j]!), ...(criteria.length && { criteria }),
+        readOnly, files, dependsOn: bd[i]!.map(j => ids[j]!), ...(criteria.length && { criteria }), ...(Object.keys(skills).length && { skills }), ...(mcp && { mcp }),
       });
-      routing.push({ id: ids[i]!, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: r.reason });
+      routing.push({ id: ids[i]!, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: r.reason, ...(Object.keys(skills).length && { skills }), ...(mcp && { mcp }), ...(Object.keys(reasons).length && { reasons }) });
     });
     const handoff = direct ? handoffFor(topo(gs[0]!).map(id => byId.get(id)!)) : undefined;
     return { strategy, candidateStrategy, reason: why, ...(handoff && { handoff }), bundles: gs.map((g, i) => ({ id: ids[i]!, taskIds: topo(g).flatMap(id => members.get(id) ?? [id]), weight: w(g), ...(difficulty[i] && { difficulty: difficulty[i] }), ...(risk[i] && { risk: risk[i] }) })), pieces, routing, notes };
@@ -471,7 +547,7 @@ export function recoveryFor(input: { text: string; agentType: string; attempts: 
   return { retry: true, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
 }
 
-type Row = { id: string; status: string; checks?: unknown[]; result?: string; reason?: string; contract?: string };
+type Row = { id: string; status: string; checks?: unknown[]; result?: string; reason?: string; contract?: string; assumptions?: string[] };
 const STATES: CheckState[] = ["pass", "fail", "not-run", "env-blocked"];
 /** Joins each piece's criteria to the checks its worker reported (checks[].criterion). Pure: runs nothing, asks no agent. */
 export function summarizeVerification(pieces: Piece[], rows: Row[]): Verification {
@@ -500,5 +576,5 @@ export function summarizeVerification(pieces: Piece[], rows: Row[]): Verificatio
     const contract = rows.find(r => r.id === d)?.contract;
     if (contract && !(clean.has(d) && clean.has(q.id))) interfaces.push({ from: d, to: q.id, contract });
   }
-  return { unverified, interfaces };
+  return { unverified, interfaces, assumptions: rows.flatMap(r => (r.assumptions ?? []).map(assumption => ({ task: r.id, assumption }))) };
 }

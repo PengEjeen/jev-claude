@@ -47,6 +47,8 @@ export interface Plan {
 export interface PlanState {
   sessionId: string;
   cwd: string;
+  /** This user turn: where the transcript stood at the prompt, and the worker call the lead still owes. */
+  turn?: { transcript: string; since: number; await?: "workflow" | "plan"; requestFile?: string };
   /** A complex request is waiting for a confirmed plan before the first edit. */
   needsPlan: boolean;
   /** How many times the first-edit checkpoint has asked for a plan. It asks once, then lets work continue. */

@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SkillCard, ToolCard } from "./catalog/index.ts";
@@ -126,11 +126,23 @@ function pluginInstall(entriesFromRegistry: unknown, cwd: string) {
   }
 }
 
-/** Names only of the MCP servers set up outside plugins: user scope (.claude.json) and each project's .mcp.json. Values are never read out. */
-function configuredServerNames(ancestors: string[], configDir: string): string[] {
-  const home = [join(dirname(configDir), ".claude.json"), join(configDir, ".claude.json")];
-  const files = [...home, ...ancestors.map(dir => join(dir, ".mcp.json"))];
-  return [...new Set(files.flatMap(file => Object.keys(object(readJson(file).mcpServers))))].filter(name => COMPONENT_NAME.test(name));
+const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter(v => typeof v === "string") : [];
+
+/**
+ * Names only of the MCP servers set up outside plugins: user scope and this project's local scope (.claude.json), and each
+ * project's .mcp.json, without the .mcp.json ones the settings reject. `disabled` is what /mcp turned off for this project.
+ */
+function configuredServers(ancestors: string[], configDir: string, settings: JsonObject[]) {
+  const home = [join(dirname(configDir), ".claude.json"), join(configDir, ".claude.json")].map(readJson);
+  // Local scope is kept under the folder the session starts in or its repository root.
+  const folders = [ancestors.at(-1)!, [...ancestors].reverse().find(dir => existsSync(join(dir, ".git")))].filter(dir => dir !== undefined);
+  const local = home.flatMap(state => folders.map(dir => object(object(state.projects)[dir])));
+  const rejected = new Set([...settings, ...local].flatMap(s => strings(s.disabledMcpjsonServers)));
+  const names = [
+    ...[...home, ...local].flatMap(state => Object.keys(object(state.mcpServers))),
+    ...ancestors.flatMap(dir => Object.keys(object(readJson(join(dir, ".mcp.json")).mcpServers))).filter(name => !rejected.has(name)),
+  ];
+  return { names: [...new Set(names)].filter(name => COMPONENT_NAME.test(name)), disabled: new Set(local.flatMap(s => strings(s.disabledMcpServers))) };
 }
 
 export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfigDir()) {
@@ -140,8 +152,8 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
   const servers = new Map<string, SkillCard>();
   const enabled: JsonObject = {};
   const plugins: string[] = [];
-  const settings = [join(configDir, "settings.json"), ...ancestors.flatMap(dir => [join(dir, ".claude/settings.json"), join(dir, ".claude/settings.local.json")]), "/etc/claude-code/managed-settings.json"];
-  for (const file of settings) Object.assign(enabled, object(readJson(file).enabledPlugins));
+  const settings = [join(configDir, "settings.json"), ...ancestors.flatMap(dir => [join(dir, ".claude/settings.json"), join(dir, ".claude/settings.local.json")]), "/etc/claude-code/managed-settings.json"].map(readJson);
+  for (const file of settings) Object.assign(enabled, object(file.enabledPlugins));
   for (const root of [configDir, ...ancestors.map(path => join(path, ".claude"))]) {
     const folder = join(root, "skills");
     for (const name of entries(folder)) {
@@ -172,8 +184,14 @@ export function discoverClaudeCapabilities(cwd: string, configDir = claudeConfig
       servers.set(`${name}:${server}`, { description: typeof description === "string" ? description.slice(0, 300) : `The ${server} MCP server provided by the ${name} plugin.${browser}` });
     }
   }
-  for (const name of configuredServerNames(ancestors, configDir)) {
+  const { names, disabled } = configuredServers(ancestors, configDir, settings);
+  for (const name of names) {
     servers.set(`${USER_SERVER}${name}`, { description: `The ${name} MCP server; its tools are named mcp__${name}__*.` });
+  }
+  const denied = new Set(settings.flatMap(file => strings(object(file.permissions).deny)));
+  for (const id of servers.keys()) {
+    const prefix = mcpPrefix(id);
+    if (disabled.has(id.startsWith(USER_SERVER) ? id.slice(USER_SERVER.length) : `plugin:${id}`) || denied.has(prefix) || denied.has(prefix.slice(0, -3))) servers.delete(id);
   }
   return { skills, agents, servers, plugins };
 }
@@ -192,6 +210,15 @@ export function cachedCapabilities(cwd: string, configDir = claudeConfigDir()) {
   return found;
 }
 export function clearCapabilityCache() { discovered.clear(); }
+
+const DESCRIPTION_CHARS = 160;
+/** What the fanout planner chooses from: every installed skill and MCP server, apart, each with a short description. Servers go by tool prefix ("mcp__name"). */
+export function catalogSnapshot(cwd: string, configDir = claudeConfigDir()): { skills: Record<string, string>; servers: Record<string, string> } {
+  const { skills, servers } = cachedCapabilities(cwd, configDir);
+  const cards = (map: Map<string, SkillCard>, key: (id: string) => string) =>
+    Object.fromEntries([...map].map(([id, card]) => [key(id), card.description.replace(/\s+/g, " ").trim().slice(0, DESCRIPTION_CHARS)]));
+  return { skills: cards(skills, id => id), servers: cards(servers, id => mcpPrefix(id).slice(0, -3)) };
+}
 
 const HEAD_CHARS = 600;
 const CLOSING_CHARS = 300;

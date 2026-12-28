@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { connectServers } from "../src/claude-agent-tools.ts";
 
 /** install.sh writes into the Claude config directory only, never through a symlink out of it. */
 
@@ -74,6 +75,18 @@ describe("install.sh superpowers rule", () => {
     const { status } = install("sync-agents");
     expect(status).toBe(0);
     expect(readFileSync(join(config, "rules/superpowers.md"), "utf8")).toContain("Superpowers");
+  }, 30_000);
+
+  it("uninstall removes the generated MCP builder definitions and keeps one the user wrote", () => {
+    expect(install("sync-agents").status).toBe(0);
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try { expect(connectServers(outside, ["mcp__pg"])).toEqual(["mcp__pg"]); }
+    finally { delete process.env.CLAUDE_CONFIG_DIR; }
+    const own = join(config, "agents/jev-builder-mcp__own.md");
+    writeFileSync(own, "---\nname: jev-builder-mcp__own\n---\n");
+    expect(install("uninstall").status).toBe(0);
+    expect(existsSync(join(config, "agents/jev-builder-mcp__pg.md"))).toBe(false);
+    expect(existsSync(own)).toBe(true);
   }, 30_000);
 
   it("refuses a rules directory that is a symlink, and changes nothing", () => {

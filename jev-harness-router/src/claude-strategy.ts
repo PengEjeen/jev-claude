@@ -193,18 +193,16 @@ export function strategyLine(r: StrategyResult): string | undefined {
   if (r.strategy === "parallel" && r.confidence === "low") {
     const short = (t: string) => (t.length <= 36 ? t : `${t.slice(0, 36).replace(/\s+\S*$/, "")}…`);
     const named = r.pieces.slice(0, 4).map(short).join("; ");
-    return `Strategy: parallel candidate, ${r.pieces.length} areas (${named}). Read each area's code first: if their files are disjoint and none needs another's output, run one jev-builder per area in one message${r.pieces.length >= 3 ? ' (or Workflow({name:"jev-fanout"}))' : ""} and write shared files last yourself; if they share code or one worker is faster, do it directly.${r.shared?.length ? ` Shared: ${r.shared.join(", ")}.` : ""}`;
+    return `Strategy: parallel candidate, ${r.pieces.length} areas (${named}). Read each area's code first: if their files are disjoint and none needs another's output, run them through Workflow({name:"jev-fanout"}) and write shared files last yourself; if they share code, it runs one worker.${r.shared?.length ? ` Shared: ${r.shared.join(", ")}.` : ""}`;
   }
   if (r.confidence === "low" || r.strategy === "undecided") return;
   const shown = r.pieces.slice(0, 4).map(p => p.slice(0, 40)).join("; ");
   const n = r.pieces.length;
-  if (r.strategy === "direct") return "Strategy: direct, do not call agents.";
-  if (r.strategy === "delegate") return "Strategy: delegate, one jev-explorer or jev-researcher for the read-heavy part; use its report.";
-  const mode = r.strategy;
-  if (r.workflow || n >= 3) {
-    return `Strategy: ${mode} via workflow${n ? `, ${n} pieces (${shown})` : ""}: Workflow({name:"jev-fanout", args:{mode:"${mode}", pieces:[{title,prompt,files}]}}).`;
+  // Only a small or question-like ask stays with the lead; other code work has one path.
+  if (r.strategy === "direct") {
+    return r.reason === "short and small" || r.reason === "question" ? "Strategy: direct, do not call agents."
+      : 'Strategy: one worker: give the whole change to Workflow({name:"jev-fanout", args:{request}}), not the lead.';
   }
-  return mode === "parallel"
-    ? `Strategy: parallel, ${n} pieces (${shown}): one jev-builder each in one message, disjoint files, you write shared files last.`
-    : `Strategy: pipeline${n ? ` (${shown})` : ""}: run in order, pass each report on.`;
+  if (r.strategy === "delegate") return "Strategy: delegate, one jev-explorer or jev-researcher for the read-heavy part; use its report.";
+  return `Strategy: ${r.strategy} via workflow${n ? `, ${n} pieces (${shown})` : ""}: Workflow({name:"jev-fanout", args:{mode:"${r.strategy}", pieces:[{title,prompt,files}]}}).`;
 }

@@ -9,7 +9,7 @@ import { claimFork, ROUTING_MARKER } from "../src/claude-fork-claim.ts";
 import { routeModel, type ModelRoute } from "../src/claude-model-route.ts";
 import { claimDispatch, recordDispatch } from "../src/claude-dispatch.ts";
 import { parsePlanMarker } from "../src/claude-plan-types.ts";
-import { planTask } from "../src/claude-plan-state.ts";
+import { pendingHandover, planTask } from "../src/claude-plan-state.ts";
 
 loadEnv();
 
@@ -70,6 +70,12 @@ async function main() {
   // Auto mode rejects a call whose input a hook changed after its review, so here the hook
   // never returns updatedInput: it adds context, or denies and says what to send instead.
   const auto = input.permission_mode === "auto";
+
+  // A routed turn has one path for code work: the lead may not start a builder before jev-fanout.
+  if (!input.agent_id && roleOf(previousAgent) === "jev-builder") {
+    const owed = pendingHandover(ownSession);
+    if (owed?.kind === "workflow") return deny(owed.reason);
+  }
 
   // A ban on changes is enforced by the worker's tool list, not by asking it nicely. The
   // user's message counts as the prompt hook's classifier answered it, else by the regex. The

@@ -33,6 +33,10 @@ var JEV = (() => {
   var workflow_core_exports = {};
   __export(workflow_core_exports, {
     CANDIDATE_SCHEMA: () => CANDIDATE_SCHEMA,
+    ROLE_SKILLS: () => ROLE_SKILLS,
+    catalogKey: () => catalogKey,
+    isExtraSkill: () => isExtraSkill,
+    mcpAgentType: () => mcpAgentType,
     normalizeCandidates: () => normalizeCandidates,
     planRequest: () => planRequest,
     recoveryFor: () => recoveryFor,
@@ -110,6 +114,7 @@ var JEV = (() => {
   }
 
   // src/workflow-core.ts
+  var TDD_REASONS = ["money", "auth", "security", "data-deletion", "data-migration", "user-request"];
   var WEIGHT = { small: 1, medium: 3, large: 8 };
   var SMALL_WEIGHT = 1;
   var MIN_PARALLEL_WEIGHT = 3;
@@ -119,8 +124,6 @@ var JEV = (() => {
   var INTEGRATION_COST = 1;
   var LARGE_WRITES = 6;
   var SMALL_WRITES = 2;
-  var MIN_RANK_SCORE = 2;
-  var MAX_SERVERS = 2;
   var SHARED_FINDINGS = 1500;
   var cutAtLine = (s, max) => {
     if (s.length <= max) return s;
@@ -130,9 +133,21 @@ var JEV = (() => {
 [cut: the full findings are in the request file or the plan]`;
   };
   var MAX_ID = 40;
-  var STOP = new Set("with that this from into when then than have will your should must only also each such does not for and the are use used using add make new file files code task tasks".split(" "));
+  var MAX_REASON = 200;
+  var ROLE_SKILLS = ["ponytail:ponytail"];
+  var TDD = "superpowers:test-driven-development";
+  var DEBUGGING = "superpowers:systematic-debugging";
+  var LEAD_ONLY = /^(?:superpowers:(?:brainstorming|writing-plans|executing-plans|dispatching-parallel-agents|subagent-driven-development|requesting-code-review|using-git-worktrees|finishing-a-development-branch|using-superpowers)|ecc:(?:plan|tdd-workflow))$/;
+  var isExtraSkill = (id) => !ROLE_SKILLS.includes(id) && id !== TDD && id !== DEBUGGING && !LEAD_ONLY.test(id);
+  function catalogKey(id) {
+    let h = 2166136261;
+    for (const c of id) h = Math.imul(h ^ c.codePointAt(0), 16777619) >>> 0;
+    return `${id}#${h.toString(36)}`;
+  }
+  var mcpAgentType = (agent, server) => `${agent}-${server}`;
   var LEVEL = { type: "string", enum: ["low", "medium", "high"] };
   var PATHS = { type: "array", items: { type: "string" } };
+  var PICK = { type: "object", properties: { key: { type: "string", description: "key from the catalog, copied exactly" }, reason: { type: "string", description: "one line: what in this task needs it; without a reason it is dropped" } }, required: ["key", "reason"] };
   var CANDIDATE_SCHEMA = {
     type: "object",
     properties: {
@@ -156,7 +171,11 @@ var JEV = (() => {
             feature: { type: "string" },
             contract: { type: "string" },
             findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse (name them with their file), conventions, pitfalls; facts only" },
-            unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" }
+            unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" },
+            kind: { type: "string", enum: ["code", "bug", "other"], description: "bug: fix wrong behaviour; code: any other change of program code; other: documents, configuration, reading" },
+            tdd: { type: "string", enum: [...TDD_REASONS], description: "why this task needs test-driven development; leave out for ordinary code, also when it only checks permissions or adds a new table" },
+            skills: { type: "array", items: PICK, description: "extra skills from the catalog this task clearly needs; normally left out" },
+            mcp: { ...PICK, description: "the one MCP server from the catalog, only when this task needs an external service or the user names the server; normally left out" }
           },
           required: ["id", "title", "requirement"]
         }
@@ -172,6 +191,10 @@ var JEV = (() => {
   var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
   var str = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
   var clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== void 0));
+  var pick = (v) => {
+    const key = str(isObj(v) ? v.key : v), reason = isObj(v) ? str(v.reason) : void 0;
+    return key ? { key, ...reason && { reason } } : void 0;
+  };
   var oneOf = (v, set) => set.includes(v) ? v : void 0;
   function normPath(p) {
     const s = p.trim().replace(/\\/g, "/");
@@ -239,7 +262,11 @@ var JEV = (() => {
         feature: str(item.feature),
         contract: str(item.contract),
         findings: str(item.findings),
-        unverified: str(item.unverified)
+        unverified: str(item.unverified),
+        kind: oneOf(item.kind, ["code", "bug", "other"]),
+        tdd: oneOf(item.tdd, TDD_REASONS),
+        skills: Array.isArray(item.skills) ? item.skills.flatMap((s) => pick(s) ?? []) : void 0,
+        mcp: pick(item.mcp)
       }));
     });
     if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -306,11 +333,6 @@ var JEV = (() => {
     if (w >= LARGE_WRITES || t.difficulty === "high" && t.risk === "high") return WEIGHT.large;
     if (w <= SMALL_WRITES && !t.dependsOn?.length && t.difficulty !== "high" && t.risk !== "high") return WEIGHT.small;
     return WEIGHT.medium;
-  }
-  var words = (s) => new Set((s.toLowerCase().match(/[a-z0-9가-힣]{3,}/g) ?? []).filter((w) => !STOP.has(w)));
-  function rank(cat, query) {
-    const q = words(query);
-    return Object.entries(cat ?? {}).map(([id, text]) => ({ id, score: [...words(`${id} ${text}`)].filter((w) => q.has(w)).length })).filter((r) => r.score >= MIN_RANK_SCORE).sort((a, b) => b.score - a.score).map((r) => r.id);
   }
   function mergeFeatures(input) {
     const weights = /* @__PURE__ */ new Map();
@@ -469,10 +491,10 @@ var JEV = (() => {
     for (; ; ) {
       if (groups.length === 1) {
         const delegate = w(groups[0]) >= DELEGATE_MIN_WEIGHT && total > SINGLE_TOTAL_MAX;
-        const why = delegate ? `one self-contained unit of weight ${w(groups[0])}, run by one worker` : `total weight ${total} is small or coupled, delegating costs more than doing it`;
+        const why = delegate ? `one self-contained unit of weight ${w(groups[0])}, run by one worker` : `total weight ${total} is small or coupled: one unit`;
         return build(groups, delegate ? "delegate" : "single", last ? `${last}${delegate ? "; one worker" : ""}` : why);
       }
-      if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, delegating costs more than doing it`);
+      if (total <= SINGLE_TOTAL_MAX) return build([allIds], "single", `total weight ${total} is at most ${SINGLE_TOTAL_MAX}, splitting costs more than one worker`);
       const ev = evaluate(groups);
       const light = groups.filter((g) => w(g) < MIN_PARALLEL_WEIGHT);
       if (ev.par < total && !light.length) return build(groups, bundleDeps(groups).some((d) => d.length) ? "dag" : "parallel", `${ev.text}: parallel`);
@@ -485,23 +507,60 @@ var JEV = (() => {
       groups = [...groups.filter((g) => g !== x && g !== y), [...x, ...y]];
       notes.push(`${x.join("+")} and ${y.join("+")} merged into one worker: ${light.length ? "bundle too light" : "parallel finish not clearly below single"}`);
     }
+    function selected(ts) {
+      const reasons = {};
+      const because = (t, id, reason) => {
+        const line = `${ts.length > 1 ? `${t.id}: ` : ""}${reason.replace(/\s+/g, " ").slice(0, MAX_REASON)}`;
+        reasons[id] = reasons[id] ? `${reasons[id]}; ${line}` : line;
+      };
+      const known = (t, picks, cat, what) => picks.flatMap(({ key, reason }) => {
+        const id = key.replace(/#[^#]*$/, "");
+        const real = key === catalogKey(id) || Object.hasOwn(cat ?? {}, id);
+        if (real && reason) {
+          because(t, id, reason);
+          return [id];
+        }
+        notes.push(`${t.id}: ${real ? "" : "unknown "}${what} ${JSON.stringify(key)} dropped${real ? ": no reason given" : ""}`);
+        return [];
+      });
+      for (const t of ts) if (t.tdd && t.writes?.length) because(t, TDD, t.tdd);
+      return {
+        extra: [...new Set(ts.flatMap((t) => known(t, t.skills ?? [], opts.catalog?.skills, "skill")))].filter(isExtraSkill),
+        servers: [...new Set(ts.flatMap((t) => known(t, t.mcp ? [t.mcp] : [], opts.catalog?.servers, "MCP server")))],
+        reasons
+      };
+    }
+    function origins(ids) {
+      return ids.flatMap((id) => members.get(id) ?? [id]).map((id) => inputById.get(id));
+    }
     function handoffFor(ts) {
-      const tasks2 = ts.map((t) => ({ id: t.id, title: t.title, requirement: t.requirement, files: [.../* @__PURE__ */ new Set([...t.reads ?? [], ...writes(t)])], ...t.contract && { contract: t.contract } }));
-      const lines = ["Do this work yourself: the plan found it small or tightly coupled, so no worker was started."];
+      const tasks2 = ts.map((t) => {
+        const { extra, servers, reasons } = selected(origins([t.id]));
+        if (reasons[TDD]) extra.unshift(TDD);
+        return { id: t.id, title: t.title, requirement: t.requirement, files: [.../* @__PURE__ */ new Set([...t.reads ?? [], ...writes(t)])], ...t.contract && { contract: t.contract }, ...extra.length && { skills: extra }, ...servers[0] && { mcp: servers[0] } };
+      });
+      const lines = ["Do this work yourself: the plan is a trivial one-file edit or changes no file, so no worker was started."];
       if (opts.shared) lines.push(`Shared constraints:
 ${opts.shared}`);
       tasks2.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks2.length}: ${t.id} (${t.title})`, `Requirement (verbatim):
 ${t.requirement}`, ...t.contract ? [`Contract (exact, do not rename anything):
-${t.contract}`] : [], ...t.files.length ? [`Files: ${t.files.join(", ")}`] : []].join("\n")));
+${t.contract}`] : [], ...t.files.length ? [`Files: ${t.files.join(", ")}`] : [], ...t.skills ? [`Skills that fit: ${t.skills.join(", ")}`] : [], ...t.mcp ? [`MCP server that fits: ${t.mcp}`] : []].join("\n")));
       if (opts.findings) lines.push(`Findings from reading the repository:
 ${opts.findings}`);
       if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape is unclear.`);
       return { text: lines.join("\n\n"), tasks: tasks2 };
     }
+    function trivial(g) {
+      const files = g.flatMap((id) => writes(byId.get(id)));
+      if (!files.length) return w(g) < DELEGATE_MIN_WEIGHT;
+      const t = byId.get(g[0]);
+      return g.length === 1 && !members.has(t.id) && w(g) <= SMALL_WEIGHT && t.difficulty !== "high" && t.risk !== "high" && files.length === 1 && /[^/]\.[^/.]+$/.test(files[0]) && !/[*?[{]/.test(files[0]);
+    }
     function build(gs, given, why) {
-      const direct = gs.length === 1 && w(gs[0]) < DELEGATE_MIN_WEIGHT;
+      const direct = gs.length === 1 && trivial(gs[0]);
       const strategy = direct ? "direct" : gs.length === 1 ? "delegate" : given;
-      if (direct) why = `${why}; total ${total} is small or coupled: the lead does it itself, no worker adds value`;
+      if (direct) why = `${why}; trivial edit or no file change: the lead does it itself`;
+      else if (gs.length === 1) why = `${why}; run by one worker`;
       const bd = bundleDeps(gs);
       const usedIds = new Set(allIds);
       let n = 0;
@@ -545,16 +604,30 @@ ${own}`] : [],
 ${unverified}`] : []
           ].join("\n"));
         }
-        const criteria = topo(g).flatMap((id) => members.get(id) ?? [id]).flatMap((id) => criteriaOf(inputById.get(id)));
+        const sources = origins(topo(g));
+        const criteria = sources.flatMap(criteriaOf);
         if (criteria.length) lines.push(`Done when: ${criteria.map((c) => `${c.text} [${c.id}]`).join("; ")}
 For each check you run set checks[].criterion to that [id], checks[].state to pass, fail, not-run or env-blocked, and checks[].note to the reason when it is not pass.`);
         else if (done) lines.push(`Done when: ${done}`);
         lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
-        const query = `${body} ${files.join(" ")}`;
-        const skill = rank(opts.catalog?.skills, query)[0];
-        const servers = rank(opts.catalog?.servers, query).slice(0, MAX_SERVERS);
-        if (skill) lines.push(`Skill to use: ${skill}`);
-        if (servers.length) lines.push(`MCP servers: ${servers.join(", ")}`);
+        const { extra, servers, reasons: why2 } = selected(sources);
+        const writing = sources.filter((t) => t.writes?.length);
+        const strict = writing.filter((t) => t.tdd);
+        const policy = [...writing.some((t) => t.kind === "bug") ? [DEBUGGING] : [], ...strict.length ? [TDD] : []];
+        if (writing.some((t) => !t.tdd && (t.kind ?? "code") === "code")) lines.push(`Tests: ${strict.length ? `test-driven development is only for ${strict.map((t) => `"${t.title}"`).join(", ")}; for the rest, ` : ""}write the tests the change needs and run the tests of the touched module once at the end, again only after a fix.`);
+        const mcp = readOnly ? void 0 : servers[0];
+        if (readOnly && servers.length) notes.push(`${ids[i]}: read-only work gets no MCP server, ${servers.join(", ")} not granted`);
+        else if (servers.length > 1) notes.push(`${ids[i]}: one MCP server per worker, ${servers.slice(1).join(", ")} not granted`);
+        const reasons = Object.fromEntries([...policy, ...extra, ...mcp ? [mcp] : []].flatMap((id) => why2[id] ? [[id, why2[id]]] : []));
+        const skills = { ...!readOnly && { role: ROLE_SKILLS }, ...policy.length && { policy }, ...extra.length && { extra } };
+        if (policy.length || extra.length || mcp) {
+          lines.push([
+            `[JEV skills] ${[...Object.entries(skills), ...mcp ? [["mcp", [mcp]]] : []].map(([k, v]) => `${k}: ${v.join(", ")}`).join(" | ")}`,
+            ...Object.keys(reasons).length ? [`[JEV reasons] ${JSON.stringify(reasons)}`] : [],
+            ...policy.length || extra.length ? [`Before you start, call the Skill tool once for each ${[policy.length && "policy", extra.length && "extra"].filter(Boolean).join(" and ")} skill that is not in your context yet; skip one that is not installed.${readOnly ? "" : " The role skill is already loaded: do not call it."}`] : [],
+            ...mcp ? [`The tools of the MCP server are named ${mcp}__*: use them where this work needs them. You have no other MCP server.`] : []
+          ].join("\n"));
+        }
         if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
         const agentType = readOnly ? "jev-explorer" : "jev-builder";
         const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
@@ -573,9 +646,11 @@ For each check you run set checks[].criterion to that [id], checks[].state to pa
           readOnly,
           files,
           dependsOn: bd[i].map((j) => ids[j]),
-          ...criteria.length && { criteria }
+          ...criteria.length && { criteria },
+          ...Object.keys(skills).length && { skills },
+          ...mcp && { mcp }
         });
-        routing.push({ id: ids[i], ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: r.reason });
+        routing.push({ id: ids[i], ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: r.reason, ...Object.keys(skills).length && { skills }, ...mcp && { mcp }, ...Object.keys(reasons).length && { reasons } });
       });
       const handoff = direct ? handoffFor(topo(gs[0]).map((id) => byId.get(id))) : void 0;
       return { strategy, candidateStrategy, reason: why, ...handoff && { handoff }, bundles: gs.map((g, i) => ({ id: ids[i], taskIds: topo(g).flatMap((id) => members.get(id) ?? [id]), weight: w(g), ...difficulty[i] && { difficulty: difficulty[i] }, ...risk[i] && { risk: risk[i] } })), pieces, routing, notes };
@@ -620,12 +695,12 @@ For each check you run set checks[].criterion to that [id], checks[].state to pa
       const contract = rows.find((r) => r.id === d)?.contract;
       if (contract && !(clean2.has(d) && clean2.has(q.id))) interfaces.push({ from: d, to: q.id, contract });
     }
-    return { unverified, interfaces };
+    return { unverified, interfaces, assumptions: rows.flatMap((r) => (r.assumptions ?? []).map((assumption) => ({ task: r.id, assumption }))) };
   }
   return __toCommonJS(workflow_core_exports);
 })();
 // <jev-core:end>
-// Skill and MCP snapshot; the installer fills it per config dir, the repo keeps {}.
+// Skill and MCP snapshot for args.request; the installer fills it per config dir, the repo keeps {}.
 // <jev-catalog:begin>
 const JEV_CATALOG = {}
 // <jev-catalog:end>
@@ -650,17 +725,24 @@ if (a.effort) locks.effort = a.effort
 let plan = null
 if (request) {
   let found = null, errors = null, attempts = 1
+  // The gate writes the project's catalog beside the request file; args.request has only the snapshot embedded at install time.
+  const catalogFile = requestFile && /\.md$/.test(requestFile) ? requestFile.replace(/\.md$/, '.catalog.json') : null
+  const embedded = { skills: Object.fromEntries(Object.entries(JEV_CATALOG.skills || {}).filter(([id]) => JEV.isExtraSkill(id))), mcp: JEV_CATALOG.servers || {} }
+  const catalogRule = catalogFile ? `Also read ${catalogFile} with the request (if it is missing, select nothing). It lists` : !requestFile && (Object.keys(embedded.skills).length || Object.keys(embedded.mcp).length) ? `The catalog at the end lists` : ''
   const rules = `Rules for this exploration:
 - Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task. Read only as far as the decomposition and the dependency judgment need; leave implementation details to the workers.
 - Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
 - Per task return: id, title, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, deliverable, done, feature, contract, findings (what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse named with their file, conventions, pitfalls; the worker will not explore again), unverified (what you did not check or could not confirm; omit when nothing).${requestFile ? `
 - Return root: the repository root as an absolute path (your working directory). Every path you return must be repository-relative to it.` : ''}
+- Per task return kind: bug (fix wrong behaviour), code (any other change of program code) or other (documents, configuration, reading).
+- Per task return tdd only when the task touches money (money), has authentication or permissions as its main purpose (auth), is security work (security), deletes existing data (data-deletion) or migrates existing data so that it changes (data-migration), or when the user asks for TDD or test-first work (user-request). An ordinary feature that checks permissions, adds a new table or saves records is not enough. Most tasks have none: then leave the field out.${catalogRule ? `
+- ${catalogRule} the extra skills and, separately, the MCP servers installed here, as key: description. None is the normal answer: leave skills and mcp out. Select a skill (at most 2 per task) only when the task's own work clearly needs its purpose; a shared word is not a reason. Select mcp (at most one server, only for a task that writes files) only when the task needs an external service or the user names the server, never when reading files is enough. Give each as {key, reason}: the key copied exactly, with any #suffix, and one line saying what in this task needs it; without a reason it is dropped. Workers already get their role skill, and test-driven development or systematic debugging from tdd and kind.` : ''}
 - Also return findings: what applies to every task (where the code lives, conventions to follow, pitfalls); short, facts only. Put what applies to one task in that task's findings.
 - Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).
 - Rule: copy requirements and contracts verbatim, never paraphrase. contract holds the exact API or data contract (paths, field names, status codes) the task implements or consumes.
 - dependsOn holds only ids from your own list (exact ids, nothing else).
 - Never decide the execution strategy.
-- Report findings only; leave every file as it is.`
+- Report findings only; leave every file as it is.${catalogRule && !catalogFile ? `\n\nCatalog (JSON):\n${JSON.stringify(embedded)}` : ''}`
   const head = requestFile ? `The user's request is stored in the file ${requestFile}. Read that whole file first (Read tool); it is the only source of the request.` : request
   const first = `${head}\n\n${rules}`
   // The planner's judgment drives everything, so it runs on sonnet/medium unless args.model or args.effort lock it (a Haiku planner produced coupled, mismatched splits).
@@ -771,8 +853,9 @@ const SCHEMA = {
     checks: { type: 'array', items: { type: 'object', properties: { cmd: { type: 'string' }, pass: { type: 'boolean' }, criterion: { type: 'string', description: 'the [id] of the Done-when criterion this check proves' }, state: { type: 'string', enum: ['pass', 'fail', 'not-run', 'env-blocked'] }, note: { type: 'string', description: 'why, when the state is not pass' } }, required: ['cmd', 'pass'] } },
     followups: { type: 'array', items: { type: 'string' } },
     contract: { type: 'string', description: 'the exact endpoints, field names and response shapes you implemented that dependent steps rely on' },
-    decisions: { type: 'string', description: 'choices you made where the request or contract left it open (behaviour, visibility, naming, defaults), one short line each; leave out when there were none' },
-    open: { type: 'string', description: 'what is unresolved, untested or assumed: anything the next step or the lead must check; leave out when there is nothing' },
+    decisions: { type: 'string', description: 'implementation choices the next step or the lead should know, one short line each; leave out when there were none' },
+    assumptions: { type: 'array', items: { type: 'string' }, description: 'gaps of the request you filled yourself: behaviour a user would notice that it does not state (who sees or may do something, limits, defaults). One plain sentence each, understandable without the code; no implementation details; leave out when there were none' },
+    open: { type: 'string', description: 'what is unresolved or untested: anything the next step or the lead must check; leave out when there is nothing' },
   },
   required: ['ok', 'summary'],
 }
@@ -782,11 +865,11 @@ const short = e => String((e && e.message) || e).slice(0, 200)
 const now = () => { try { return Date.now() } catch { return null } }
 // -> {status, summary, files, checks, followups, reason?}; a plain string is "unknown": we cannot confirm it.
 const judge = r => {
-  const base = { summary: '', contract: '', decisions: '', open: '', files: [], checks: [], followups: [] }
+  const base = { summary: '', contract: '', decisions: '', open: '', assumptions: [], files: [], checks: [], followups: [] }
   if (r == null) return { ...base, status: 'failed', reason: 'no result' }
   if (typeof r === 'string') return r.trim() ? { ...base, status: 'unknown', summary: cap(r.trim(), MAX_DEP, 'summary'), reason: 'result carries no success signal' } : { ...base, status: 'failed', reason: 'empty result' }
   if (typeof r !== 'object') return { ...base, status: 'unknown', reason: 'result carries no success signal' }
-  const n = { ...base, summary: typeof r.summary === 'string' ? cap(r.summary, MAX_DEP, 'summary') : '', contract: typeof r.contract === 'string' ? cap(r.contract, MAX_CONTRACT, 'contract') : '', decisions: typeof r.decisions === 'string' ? cap(r.decisions.trim(), MAX_NOTE, 'decisions') : '', open: typeof r.open === 'string' ? cap(r.open.trim(), MAX_NOTE, 'open') : '', files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
+  const n = { ...base, summary: typeof r.summary === 'string' ? cap(r.summary, MAX_DEP, 'summary') : '', contract: typeof r.contract === 'string' ? cap(r.contract, MAX_CONTRACT, 'contract') : '', decisions: typeof r.decisions === 'string' ? cap(r.decisions.trim(), MAX_NOTE, 'decisions') : '', open: typeof r.open === 'string' ? cap(r.open.trim(), MAX_NOTE, 'open') : '', assumptions: arr(r.assumptions).map(x => cap(String(x).trim(), MAX_NOTE, 'assumption')).filter(Boolean), files: arr(r.files).map(String), checks: arr(r.checks), followups: arr(r.followups).map(String) }
   if (r.ok === false || r.error || r.failed) return { ...n, status: 'failed', reason: (n.summary || short(r.error) || 'worker reported failure').slice(0, 200) }
   if (r.ok === true) return { ...n, status: 'ok' }
   return { ...n, status: 'unknown', reason: 'result carries no success signal' }
@@ -806,7 +889,7 @@ const inject = p => {
     const head = `- ${d} (${byId.get(d).title}): `
     const room = share - head.length - 1 - MIN_SUMMARY
     // files and checks are short and kept whole; the contract takes the rest of the room and is the only part that can be cut here (marked)
-    const small = `${s.decisions ? `\n  decisions: ${s.decisions}` : ''}${s.open ? `\n  open: ${s.open}` : ''}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}`
+    const small = `${s.decisions ? `\n  decisions: ${s.decisions}` : ''}${s.assumptions.length ? `\n  assumptions: ${cap(s.assumptions.join('; '), MAX_NOTE, 'assumptions')}` : ''}${s.open ? `\n  open: ${s.open}` : ''}${s.files.length ? `\n  files: ${s.files.join(', ')}` : ''}${s.checks.length ? `\n  checks: ${checksText(s.checks)}` : ''}`
     const cRoom = Math.max(0, room - small.length)
     const contract = !s.contract ? '' : s.contract.length + 13 <= cRoom ? `\n  contract: ${s.contract}` : (cutAny = true, `\n  contract: ${s.contract.slice(0, Math.max(0, cRoom - 30)).trimEnd()} [contract cut]`)
     const tail = contract + small
@@ -822,8 +905,8 @@ const inject = p => {
 // The plan marker is the prompt's first line, so p.prompt goes first, untouched.
 const prompt = p =>
   p.prompt + '\n\n' + inject(p) +
-  (p.readOnly ? 'Read-only: do not edit any file. Report what you found.' : `${p.prompt.includes('Edit only these files') ? '' : `Edit only these files: ${p.files.join(', ')}. `}Report commands run, results, files changed.`) +
-  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (choices the request left open), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.'
+  (p.readOnly ? 'Read-only: do not edit any file. Report what you found.' : `${p.prompt.includes('Edit only these files') ? '' : `Edit only these files: ${p.files.join(', ')}. `}Report commands run, results, files changed.\nBash: one plain command per call; avoid compound commands, brace expansion and shell variables. Never \`sleep\` to wait for other workers, and test only your own module unless your task says otherwise.`) +
+  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (implementation choices), assumptions (behaviour the request does not state and you decided, for the user to confirm; keep these apart from decisions), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.'
 
 let active = 0
 const waiters = []
@@ -833,16 +916,27 @@ const release = () => { const w = waiters.shift(); if (w) w(); else active-- }
 const agentOf = p => p.agentType || (p.readOnly ? 'jev-explorer' : 'jev-builder')
 // retry = {model?, effort?, why} for the single recovery run of a failed piece
 const run = async (p, retry) => {
-  const o = { label: p.title, phase: 'Run', agentType: agentOf(p), schema: SCHEMA }
+  // agent() takes no tool list, so the server a piece was planned with comes with its agent definition
+  const o = { label: p.title, phase: 'Run', agentType: request && p.mcp ? JEV.mcpAgentType(agentOf(p), p.mcp) : agentOf(p), schema: SCHEMA }
   const model = (retry && retry.model) || p.model, effort = (retry && retry.effort) || p.effort
   if (model) o.model = model
   if (effort) o.effort = effort
   await acquire()
   const startedAt = now()
-  log(`jev-fanout: start "${p.id}" (${p.title}) as ${agentOf(p)}${model ? ` ${model}` : ''}${retry ? ' [retry]' : ''}`)
+  log(`jev-fanout: start "${p.id}" (${p.title}) as ${o.agentType}${model ? ` ${model}` : ''}${retry ? ' [retry]' : ''}`)
+  let mcpUnavailable
+  // A definition Claude Code has not loaded (yet) stops the call before it starts: run the base agent without the server instead.
+  const start = async text => {
+    try { return await agent(text, o) } catch (e) {
+      if (o.agentType === agentOf(p) || !/not found|available agents/i.test(String((e && e.message) || e)) || !String((e && e.message) || e).includes(o.agentType)) throw e
+      mcpUnavailable = p.mcp
+      log(`jev-fanout: "${p.id}" runs without ${p.mcp}: the agent definition ${o.agentType} is not loaded in this session`)
+      return agent(`${text}\n${p.mcp} is not available in this run: do what you can without it and name what is missing in open.`, { ...o, agentType: agentOf(p) })
+    }
+  }
   try {
     // null = skipped or terminal API error; a throw = schema failure or budget
-    const r = { ...judge(await agent(prompt(p) + (retry ? `\nA previous attempt failed: ${retry.why}` : ''), o)), startedAt, endedAt: now() }
+    const r = { ...judge(await start(prompt(p) + (retry ? `\nA previous attempt failed: ${retry.why}` : ''))), startedAt, endedAt: now(), ...(mcpUnavailable && { mcpUnavailable }) }
     log(`jev-fanout: done "${p.id}" ${r.status}${r.startedAt != null && r.endedAt != null ? ` in ${Math.round((r.endedAt - r.startedAt) / 1000)}s` : ''}${r.reason ? ` (${r.reason.slice(0, 100)})` : ''}`)
     return r
   } catch (e) {
@@ -879,8 +973,10 @@ const out = ps.map(p => {
   if (s.summary) r.result = s.summary
   if (s.contract) r.contract = s.contract
   if (s.decisions) r.decisions = s.decisions
+  if (s.assumptions.length) r.assumptions = s.assumptions
   if (s.open) r.open = s.open
   if (s.reason) r.reason = s.reason
+  if (s.mcpUnavailable) r.mcpUnavailable = s.mcpUnavailable
   if (p.serializedBy) r.serializedBy = p.serializedBy
   if (s.retried) { r.retried = true; r.retryReason = s.retryReason }
   if (s.startedAt != null) r.startedAt = s.startedAt

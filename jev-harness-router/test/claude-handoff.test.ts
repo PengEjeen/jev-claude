@@ -320,3 +320,19 @@ describe("JEV_BOARD_DISABLED", () => {
     expect(startContext("s1", "none").text).not.toContain("secret fact");
   });
 });
+
+describe("selected and used capabilities", () => {
+  it("records both when a jev agent stops, without any prompt text", () => {
+    const path = join(config, "agent-a1.jsonl");
+    writeFileSync(path, [
+      { type: "user", message: { content: "SECRET task\n[JEV skills] role: ponytail:ponytail | extra: a:b | mcp: mcp__pg" } },
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "1", name: "mcp__pg__query", input: {} }] } },
+    ].map(r => JSON.stringify(r)).join("\n"));
+    stop({ agent_type: "jev-builder-mcp__pg", agent_transcript_path: path });
+    stop({ agent_id: "a2" });
+    const log = readFileSync(join(config, "jev-router", "events.jsonl"), "utf8");
+    const rows = log.trim().split("\n").map(l => JSON.parse(l)).filter(r => r.event === "capabilities");
+    expect(rows).toEqual([expect.objectContaining({ sessionId: "s1", agentId: "a1", agentType: "jev-builder-mcp__pg", selected: { role: ["ponytail:ponytail"], extra: ["a:b"], mcp: ["mcp__pg"] }, used: { skills: [], mcp: { mcp__pg__query: 1 } } })]);
+    expect(log).not.toContain("SECRET");
+  });
+});

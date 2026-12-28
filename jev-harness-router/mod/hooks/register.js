@@ -48,11 +48,36 @@ export function register(on) {
       } catch {
         // the gate then words the fallback as conditional
       }
-      const payload = JSON.stringify({ hasWorkflowTool, prompt: text, origin: e.origin, command: e.command, hasAttachments: Boolean(e.attachments && e.attachments.length) })  // cwd: the gate process starts in the session's working directory
+      let sessionId, recent // left out when unreadable: the gate then behaves as without them
+      try {
+        sessionId = await $.session.id()
+      } catch {}
+      try {
+        recent = (await $.session.messages({ last: 80 }))
+          .filter((m) => m.text && m.text.trim())
+          .slice(-8)
+          .map((m) => ({ role: m.role, text: m.role === 'assistant' ? m.text.slice(-2000) : m.text.slice(0, 2000) }))
+      } catch {}
+      const attachments = e.attachments && e.attachments.map((a) => ({ type: a.type, mediaType: a.mediaType }))
+      const payload = JSON.stringify({ hasWorkflowTool, sessionId, recent, attachments, prompt: text, origin: e.origin, command: e.command, hasAttachments: Boolean(e.attachments && e.attachments.length) })  // cwd: the gate process starts in the session's working directory
       const out = await $.process.run([...argv, payload])
       if (out.exitCode !== 0) return next(e)
       const result = JSON.parse(out.stdout.trim().split('\n').pop())
-      if (result && result.action === 'workflow' && typeof result.text === 'string') return next({ ...e, text: result.text })
+      if (result && result.action === 'workflow' && typeof result.text === 'string') {
+        // the workers cannot see the prompt's attachments: save each where the request file names it
+        for (const [i, path] of (result.attachmentFiles || []).entries()) {
+          let base64 = ''
+          let offset
+          do {
+            const part = await $.prompt.media({ id: e.attachments[i].id, ...(offset && { offset }) })
+            if (!part || !part.base64) return next(e)
+            base64 += part.base64
+            offset = part.next
+          } while (offset !== undefined)
+          await $.fs.write(path, { base64 })
+        }
+        return next({ ...e, text: result.text })
+      }
     } catch {
       // spawn error, timeout or parse error: the prompt goes through unchanged
     }

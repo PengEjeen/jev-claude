@@ -20,6 +20,13 @@ const configWith = (name: string) => {
   writeFileSync(join(temp, name, ".claude.json"), JSON.stringify({ mcpServers: { demoserver: {} } }));
   return dir;
 };
+const manySkills = (dir: string) => {
+  for (let i = 0; i < 120; i++) {
+    mkdirSync(join(dir, "skills", `z-skill-${i}`), { recursive: true });
+    writeFileSync(join(dir, "skills", `z-skill-${i}`, "SKILL.md"), `---\nname: z-skill-${i}\ndescription: Demo skill ${i} for tests of the catalog size\n---\n`);
+  }
+  return dir;
+};
 
 describe("build-workflow", () => {
   it("bundles the core between the markers with no forbidden tokens, meta still first", () => {
@@ -49,14 +56,16 @@ describe("build-workflow", () => {
   it("the committed workflow is current", () => {
     expect(build("--check").status).toBe(0);
   });
-  it("--catalog embeds a capped skill and server snapshot into the output only", () => {
+  it("--catalog embeds every skill and server, apart, into the output only", () => {
     const out = join(temp, "with-catalog.js");
-    expect(build("--out", out, "--catalog", configWith("c1")).status).toBe(0);
+    expect(build("--out", out, "--catalog", manySkills(configWith("c1"))).status).toBe(0);
     const m = /const JEV_CATALOG = (\{.*\})\n/.exec(readFileSync(out, "utf8"));
     const catalog = JSON.parse(m![1]!);
     expect(catalog.skills["demo-skill"].length).toBeLessThanOrEqual(160);
     expect(catalog.skills["demo-skill"]).toContain("Demo skill");
-    expect(Object.keys(catalog.servers)).toContain("mcp:demoserver");
+    expect(Object.keys(catalog.skills)).toHaveLength(121); // well over 6000 characters, and z- names survive
+    expect(catalog.skills["z-skill-119"]).toContain("Demo skill");
+    expect(Object.keys(catalog.servers)).toEqual(["mcp__demoserver"]);
     expect(readFileSync(join(repo, "workflows/jev-fanout.js"), "utf8")).toContain("const JEV_CATALOG = {}\n");
   });
   it("an unreadable config dir gives an empty catalog and exit 0", () => {

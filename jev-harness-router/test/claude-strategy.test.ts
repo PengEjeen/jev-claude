@@ -116,7 +116,7 @@ describe("hook", () => {
     expect(ctx.length).toBeLessThanOrEqual(1350);
     expect(ctx).toContain("ask the user before using worktree isolation");
     const two = hook("Do these:\n- add a login form in login.tsx\n- add a logout button in logout.tsx", "h2");
-    expect(two).toContain("Strategy: parallel, 2 pieces");
+    expect(two).toContain("Strategy: parallel via workflow, 2 pieces");
     expect(hook("먼저 스키마를 정리하고 그다음 마이그레이션을 작성해줘", "h3")).toContain("Strategy: pipeline");
     expect(hook("Rename the variable foo to bar in utils.ts", "h4")).toContain("Strategy: direct, do not call agents.");
     expect(hook("What does the retry option do?", "h5").length).toBeLessThanOrEqual(450);
@@ -176,9 +176,9 @@ describe("structured specs", () => {
     const line = strategyLine(r) ?? "";
     expect(line).toContain("parallel candidate, 3 areas");
     expect(line).toContain("Read each area's code first");
-    expect(line).toContain("do it directly");
+    expect(line).toContain("it runs one worker");
     expect(line).toContain("jev-fanout");
-    expect(strategyLine(pickStrategy(intro + ticket("A", "edms") + ticket("B", "schedule") + tail))).not.toContain("jev-fanout");
+    expect(strategyLine(pickStrategy(intro + ticket("A", "edms") + ticket("B", "schedule") + tail))).toContain("jev-fanout");
   });
 
   it("generic sections are not work areas", () => {

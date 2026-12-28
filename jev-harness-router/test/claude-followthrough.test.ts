@@ -185,9 +185,9 @@ describe("skill follow-through", () => {
 
   it("records a Skill call as skill_use", () => {
     run("bin/claude-result.ts", {
-      hook_event_name: "PostToolUse", session_id: "s1", tool_name: "Skill", tool_input: { skill: SKILL },
+      hook_event_name: "PostToolUse", session_id: "s1", agent_id: "a1", agent_type: "jev-builder", tool_name: "Skill", tool_input: { skill: SKILL },
     });
-    expect(events()).toEqual([expect.objectContaining({ event: "skill_use", sessionId: "s1", skill: SKILL })]);
+    expect(events()).toEqual([expect.objectContaining({ event: "skill_use", sessionId: "s1", agentId: "a1", agentType: "jev-builder", skill: SKILL })]);
   }, 15_000);
 
   it("prints recommended and invoked counts per skill", () => {

@@ -84,7 +84,7 @@ async function main() {
   // Which skills are actually invoked, to set against the ones the router recommends.
   if (input.tool_name === "Skill") {
     const skill = typeof tool.skill === "string" ? tool.skill.trim() : "";
-    if (event === "PostToolUse" && skill) record("skill_use", { sessionId: input.session_id, skill });
+    if (event === "PostToolUse" && skill) record("skill_use", { sessionId: input.session_id, agentId: input.agent_id, agentType: input.agent_type, skill });
     return;
   }
 

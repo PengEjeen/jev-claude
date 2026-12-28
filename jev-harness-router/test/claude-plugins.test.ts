@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createClaudeCatalog } from "../src/claude-catalog.ts";
-import { clearCapabilityCache, discoverClaudeCapabilities } from "../src/claude-plugins.ts";
+import { catalogSnapshot, clearCapabilityCache, discoverClaudeCapabilities } from "../src/claude-plugins.ts";
 import { routeClaudeTask } from "../src/claude-routing.ts";
 
 vi.mock("../src/claude-telemetry.ts", () => ({ record: vi.fn() }));
@@ -165,5 +165,35 @@ describe("installed Claude plugin capabilities", () => {
       mcpServers: ["ecc:chrome-devtools (mcp__plugin_ecc_chrome-devtools__*)"],
       tools: [],
     });
+  });
+});
+
+describe("the current project's MCP settings", () => {
+  const servers = (cwd = project) => [...discoverClaudeCapabilities(cwd).servers.keys()];
+  it("adds the servers this project has in local scope, not another project's", () => {
+    json(join(config, ".claude.json"), { mcpServers: { everywhere: {} }, projects: { [project]: { mcpServers: { mine: {} } }, [join(root, "other")]: { mcpServers: { theirs: {} } } } });
+    expect(servers()).toEqual(expect.arrayContaining(["mcp:everywhere", "mcp:mine"]));
+    expect(servers()).not.toContain("mcp:theirs");
+  });
+  it("finds them from a subfolder of the repository", () => {
+    mkdirSync(join(project, ".git"), { recursive: true });
+    json(join(config, ".claude.json"), { projects: { [project]: { mcpServers: { mine: {} } } } });
+    expect(servers(join(project, "src"))).toContain("mcp:mine");
+  });
+  it("leaves out servers that are disabled, rejected or denied", () => {
+    json(join(project, ".mcp.json"), { mcpServers: { rejected: {}, denied: {}, "denied-all": {}, kept: {} } });
+    json(join(project, ".claude/settings.json"), { disabledMcpjsonServers: ["rejected"], permissions: { deny: ["mcp__denied", "mcp__denied-all__*", "mcp__kept__one_tool"] } });
+    json(join(config, ".claude.json"), { mcpServers: { off: {} }, projects: { [project]: { disabledMcpServers: ["off", "plugin:ecc:chrome-devtools"] } } });
+    expect(servers()).toEqual(["mcp:kept"]);
+  });
+});
+
+describe("catalogSnapshot", () => {
+  it("keeps skills and servers apart, with the project's own, servers under their tool prefix", () => {
+    clearCapabilityCache();
+    json(join(project, ".mcp.json"), { mcpServers: { tracker: {} } });
+    const { skills, servers } = catalogSnapshot(project, config);
+    expect(skills).toMatchObject({ "local-check": "Local check", "ecc:review": "Review TypeScript changes and identify regressions." });
+    expect(Object.keys(servers).sort()).toEqual(["mcp__plugin_ecc_chrome-devtools", "mcp__tracker"]);
   });
 });

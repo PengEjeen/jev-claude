@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentTools, readOnlyAgent } from "../src/claude-agent-tools.ts";
+import { ROLE_SKILLS } from "../src/workflow-core.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "jev-agents-"));
 const cwd = join(temp, "work"); // no .claude/agents above it, so the packaged definitions are read
@@ -35,6 +36,7 @@ describe("packaged agent definitions", () => {
   it("jev-builder preloads the Ponytail coding skill and keeps its tools", () => {
     const text = readFileSync(new URL("../.claude/agents/jev-builder.md", import.meta.url), "utf8");
     expect(text).toMatch(/^skills:\n {2}- ponytail:ponytail$/m);
+    expect(ROLE_SKILLS).toEqual(["ponytail:ponytail"]); // what the fanout treats as already loaded
     expect(text).toMatch(/not installed/i);
     expect(agentTools(cwd, "jev-builder").has("Edit")).toBe(true);
   });
@@ -82,6 +84,10 @@ describe("lean rules and unchanged tiers", () => {
     expect(text).toContain("Codex QA only when the policy block shows 'QA GATE'");
     expect(text).toContain("When a skill names general-purpose or another agent, use these jev-* agents instead");
     expect(text).toMatch(/jev-architect if the user forbids changes.*diff/);
+  });
+
+  it("asks for TDD only for risky work or on request", () => {
+    expect(text).toMatch(/systematic-debugging \(bug\); superpowers:test-driven-development only if mainly about money, auth, security, .*the user asks/);
   });
 
   it("keeps the safety limits", () => {

@@ -74,3 +74,44 @@ describe('marker parity', () => {
     expect(src).toContain(`const MARKER = '${MARKER}'`)
   })
 })
+
+describe("mod register: conversation, session and attachments", () => {
+  function setupWith(result: unknown, extra: { messages?: () => Promise<unknown>; media?: (a: { id: string; offset?: number }) => Promise<unknown> } = {}) {
+    let handler!: Handler;
+    register((_event: string, h: Handler) => { handler = h; });
+    const calls: string[][] = [];
+    const writes: [string, unknown][] = [];
+    const api = {
+      env: { get: async () => "fake-gate" },
+      fs: { exists: async () => true, write: async (p: string, d: unknown) => { writes.push([p, d]); } },
+      tool: { list: async () => [{ name: "Workflow" }] },
+      session: { id: async () => "sess-1", messages: extra.messages ?? (async () => [{ role: "user", text: "hi" }, { role: "assistant", text: "" }, { role: "assistant", text: "proceed?" }]) },
+      prompt: { media: extra.media ?? (async ({ offset }: { offset?: number }) => offset ? { base64: "BBBB" } : { base64: "AAAA", next: 3 }) },
+      process: { run: async (argv: string[]) => { calls.push(argv); return { exitCode: 0, stdout: JSON.stringify(result) }; } },
+    };
+    return { fire: (e: Record<string, unknown>) => handler(api, e, (x) => x), calls, writes, payload: () => JSON.parse(calls[0]!.at(-1)!) };
+  }
+  const attachments = [{ type: "image", mediaType: "image/png", id: "m1" }];
+
+  it("sends the session id and the recent non-empty messages", async () => {
+    const m = setupWith({ action: "pass", why: "x" });
+    await m.fire({ text: "ㅇㅇ" });
+    expect(m.payload()).toMatchObject({ sessionId: "sess-1", recent: [{ role: "user", text: "hi" }, { role: "assistant", text: "proceed?" }] });
+  });
+  it("still calls the gate when the conversation cannot be read", async () => {
+    const m = setupWith({ action: "pass", why: "x" }, { messages: async () => { throw new Error("no"); } });
+    await m.fire({ text: "ㅇㅇ" });
+    expect(m.payload().recent).toBeUndefined();
+  });
+  it("saves attachment bytes where the gate asks and keeps the attachments on the event", async () => {
+    const m = setupWith({ action: "workflow", text: "[JEV-WF] go", attachmentFiles: ["/r/a-1.png"] });
+    expect(await m.fire({ text: "do", attachments })).toEqual({ text: "[JEV-WF] go", attachments });
+    expect(m.payload().attachments).toEqual([{ type: "image", mediaType: "image/png" }]);
+    expect(m.writes).toEqual([["/r/a-1.png", { base64: "AAAABBBB" }]]);
+  });
+  it("passes the prompt unchanged when an attachment cannot be read", async () => {
+    const m = setupWith({ action: "workflow", text: "[JEV-WF] go", attachmentFiles: ["/r/a-1.png"] }, { media: async () => ({ unreadable: "no" }) });
+    const e = { text: "do", attachments };
+    expect(await m.fire(e)).toBe(e);
+  });
+});

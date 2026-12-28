@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeConfigDir } from "./claude-plugins.ts";
 import { checkoutOf } from "./claude-telemetry.ts";
@@ -44,8 +44,9 @@ export function readPlanState(sessionId: string): PlanState | undefined {
  * true: a complex request starts, so a new plan is wanted (the old plan and the denial count reset).
  * false: a small, read-only or no-delegation request: nothing is wanted now, a confirmed plan stays.
  * null: unclear (for example "ok, go on"): the state stays as it was.
+ * `turn` describes this prompt alone; whatever the last one still awaited is dropped.
  */
-export function beginPlanTurn(sessionId: string, cwd: string, needsPlan: boolean | null): PlanState | undefined {
+export function beginPlanTurn(sessionId: string, cwd: string, needsPlan: boolean | null, turn: { transcript?: string | undefined; routed?: boolean; requestFile?: string | undefined } = {}): PlanState | undefined {
   if (!validId(sessionId)) return;
   try {
     const before = readPlanState(sessionId);
@@ -53,6 +54,12 @@ export function beginPlanTurn(sessionId: string, cwd: string, needsPlan: boolean
     const next: PlanState = needsPlan === true
       ? { sessionId, cwd, needsPlan: true, denials: 0, history: [base.plan, ...(base.history ?? [])].filter((p): p is Plan => !!p).slice(0, 3), updatedAt: Date.now() }
       : { ...base, cwd, needsPlan: needsPlan === false ? false : base.needsPlan, updatedAt: Date.now() };
+    delete next.turn;
+    if (turn.transcript) {
+      let since = 0;
+      try { since = statSync(turn.transcript).size; } catch { /* no transcript yet */ }
+      next.turn = { transcript: turn.transcript, since, ...(turn.routed && { await: "workflow" as const }), ...(turn.requestFile && { requestFile: turn.requestFile }) };
+    }
     write(stateFile(sessionId), next);
     write(latestFile(cwd), { sessionId, cwd, at: Date.now() });
     prune(dir());
@@ -73,7 +80,11 @@ export function savePlan(sessionId: string, cwd: string, plan: Plan): PlanState 
   if (!validId(sessionId)) return;
   try {
     const before = readPlanState(sessionId);
-    const next: PlanState = { sessionId, cwd, needsPlan: false, denials: before?.denials ?? 0, plan, ...(before?.history ? { history: before.history } : {}), updatedAt: Date.now() };
+    // A plan with writing workers and no lead writer is dispatched before the lead edits anything.
+    const writers = plan.tasks.filter(t => !t.readOnly);
+    const toWorker = plan.strategy !== "direct" && writers.length > 0 && writers.every(t => t.owner !== "lead");
+    const turn = before?.turn && (before.turn.await === "workflow" || !toWorker ? before.turn : { ...before.turn, await: "plan" as const });
+    const next: PlanState = { sessionId, cwd, needsPlan: false, denials: before?.denials ?? 0, plan, ...(before?.history ? { history: before.history } : {}), ...(turn && { turn }), updatedAt: Date.now() };
     write(stateFile(sessionId), next);
     return next;
   } catch { return; }
@@ -97,6 +108,40 @@ export function checkpoint(sessionId: string): CheckpointResult {
     write(stateFile(sessionId), { ...state, denials: state.denials + 1, updatedAt: Date.now() });
     return { action: "deny", why: "denied" };
   } catch { return { action: "allow", why: "error" }; }
+}
+
+/** A lead tool_use since the prompt that hands the work over. Called is enough: a declined or failed call counts too. */
+function handedOver(turn: NonNullable<PlanState["turn"]>): boolean {
+  const fd = openSync(turn.transcript, "r");
+  try {
+    const buffer = Buffer.alloc(Math.max(0, fstatSync(fd).size - turn.since));
+    readSync(fd, buffer, 0, buffer.length, turn.since);
+    return buffer.toString("utf8").split("\n").some(line => {
+      if (!line.includes('"tool_use"')) return false;
+      let row;
+      try { row = JSON.parse(line); } catch { return false; }
+      if (row?.type !== "assistant" || row.isSidechain || !Array.isArray(row.message?.content)) return false;
+      return row.message.content.some((b: { type?: string; name?: string; input?: { subagent_type?: string } }) => b?.type === "tool_use" && (turn.await === "workflow"
+        ? b.name === "Workflow" && JSON.stringify(b.input ?? {}).includes("jev-fanout")
+        : b.name === "Workflow" || (/^(?:Agent|Task)$/.test(b.name ?? "") && /(?:^|:)jev-builder$/.test(b.input?.subagent_type ?? ""))));
+    });
+  } finally { closeSync(fd); }
+}
+
+/**
+ * Why the lead may not edit (or, on a routed turn, start a builder) yet; undefined when it may.
+ * The caller excludes subagents. Any error answers undefined: a broken guard must never stop work.
+ * shortcut: the first call lifts it, so edits while a background workflow still runs pass, and Bash writes are not seen.
+ */
+export function pendingHandover(sessionId: string): { kind: "workflow" | "plan"; reason: string } | undefined {
+  try {
+    const turn = readPlanState(sessionId)?.turn;
+    if (!turn?.await || handedOver(turn)) return;
+    const args = turn.requestFile ? ` and args ${JSON.stringify({ requestFile: turn.requestFile })}` : "";
+    return { kind: turn.await, reason: turn.await === "workflow"
+      ? `This turn is routed to jev-fanout, and the lead neither edits files nor starts jev-builder before that. Call the Workflow tool with name "jev-fanout"${args}. After that call, or after the user's next message, this is allowed.`
+      : "The registered plan gives this work to a worker. Run the jev-fanout Workflow call that jev-plan printed, then fix only what it leaves." };
+  } catch { return; }
 }
 
 export function planTask(sessionId: string, planId: string, taskId: string): PlanTask | undefined {

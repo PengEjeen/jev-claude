@@ -1,7 +1,7 @@
 # Superpowers + JEV Rules
 
 ## Priority
-User instructions > these and other global rules > JEV policy > Superpowers skills. On a conflict follow the higher and say in one line what conflicted.
+User instructions > these and other global rules > JEV policy > Superpowers skills. On a conflict follow the higher and name it in one line.
 
 ## Lead (main session only)
 Only the lead designs, plans, dispatches.
@@ -11,10 +11,11 @@ Only the lead designs, plans, dispatches.
 - A report's `Needs: <agent> — ...` line is a request: act on it when it helps the task, never automatically.
 
 ## Strategy: probe first
-Parallel helps only independent work; it hurts when sequential or coupled. Unclear: probe the needed scope first.
-- Direct: small, coupled, sequential or script-able work, incl. one edit repeated in many places.
+Parallel helps only independent work, not sequential or coupled. Unclear: probe the scope.
+- Code changes: Workflow jev-fanout, not the lead (none there, or user asks: jev-builder).
+- Direct: trivial one-file edit, no file change, or worker defects.
 - Delegate: one self-contained, read-heavy piece (read-only or not) to one worker.
-- Parallel: 2+ independent, sizeable pieces with disjoint files when it really saves time; one message, one jev-builder per piece. Shared files (exports, indexes, manifests): the lead writes them once, last.
+- Parallel: 2+ independent, sizeable pieces with disjoint files when it really saves time; one jev-builder per piece. Shared files (exports, indexes, manifests): the lead writes them once, last.
 - Pipeline: B needs A's output; run in order.
 - Concurrent workers never edit one file. Start next steps as each piece finishes.
 
@@ -36,8 +37,8 @@ When a skill names general-purpose or another agent, use these jev-* agents inst
 - Goal and done criteria as a requirement list
 - Files that may be edited (no overlap)
 - Verification command
-- Skill: superpowers:test-driven-development (code), superpowers:systematic-debugging (bug)
-- Report: commands run and results, files changed. Reports are saved per session; cite an earlier one by agent name, do not paste it
+- Skill: superpowers:systematic-debugging (bug); superpowers:test-driven-development only if mainly about money, auth, security, data deletion or migration, or the user asks
+- Report: commands run and results, files changed. Cite earlier saved reports by agent name, do not paste
 
 ## Verification gate (lead only)
 - Verify per unit, only checks covering changed files; full suite once before commit or merge.
@@ -47,11 +48,11 @@ When a skill names general-purpose or another agent, use these jev-* agents inst
 ## Failure recovery
 - Check each requirement with its proving check, scoped by change and risk: existing tests of touched modules; the full suite only for shared/public interfaces or high risk.
 - On failure fix only the failing part and rerun at most twice; report failing checks and attempts.
-- A worker returning without commands run and results is sent back once, naming the missing evidence.
+- A worker returning without commands run and results is sent back once, naming the gap.
 - A trivial change needs no plan, outside research, review or second verification.
 
 ## Limits
 - Do not commit unless asked, even if a skill says to.
-- Never create a git worktree or clean up branches without asking the user first.
+- Never create a git worktree or clean up branches without asking the user.
 - Without commits (subagent-driven-development), review the working-tree `git diff`.
 - No overlapping ECC skill (ecc:plan, ecc:tdd-workflow) alongside the Superpowers one.

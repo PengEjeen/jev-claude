@@ -11,8 +11,6 @@ const target = join(root, "workflows", "jev-fanout.js");
 const CORE = ["// <jev-core:begin>", "// <jev-core:end>"] as const;
 const CATALOG = ["// <jev-catalog:begin>", "// <jev-catalog:end>"] as const;
 const FORBIDDEN = ["node:", "require(", "process.", "import ", "Date.now"];
-const DESCRIPTION_CHARS = 160;
-const CATALOG_CHARS = 6000;
 
 const between = (text: string, [begin, end]: readonly [string, string], body: string) => {
   const i = text.indexOf(begin), j = text.indexOf(end);
@@ -31,23 +29,13 @@ function bundleCore(): string {
   return code;
 }
 
-/** Skill and MCP descriptions of one config dir; any failure gives an empty catalog. shortcut: sorted by name, the tail is cut at the size cap. */
+/** Skills and MCP servers of one config dir, for args.request; a request file has its own per-project catalog beside it. Any failure gives an empty catalog. */
 async function snapshot(configDir: string): Promise<string> {
-  const out: { skills: Record<string, string>; servers: Record<string, string> } = { skills: {}, servers: {} };
   try {
-    const { cachedCapabilities } = await import("../src/claude-plugins.ts");
-    const found = cachedCapabilities(configDir, configDir);
-    let size = 0;
-    for (const [kind, map] of [["skills", found.skills], ["servers", found.servers]] as const) {
-      for (const [name, card] of [...map].sort(([x], [y]) => x.localeCompare(y))) {
-        const description = String(card.description ?? "").replace(/\s+/g, " ").trim().slice(0, DESCRIPTION_CHARS);
-        size += name.length + description.length + 8;
-        if (size > CATALOG_CHARS) break;
-        out[kind][name] = description;
-      }
-    }
+    const { catalogSnapshot } = await import("../src/claude-plugins.ts");
+    const out = catalogSnapshot(configDir, configDir);
+    return Object.keys(out.skills).length || Object.keys(out.servers).length ? JSON.stringify(out) : "{}";
   } catch { return "{}"; }
-  return Object.keys(out.skills).length || Object.keys(out.servers).length ? JSON.stringify(out) : "{}";
 }
 
 export async function build(source: string, catalogDir?: string): Promise<string> {

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CANDIDATE_SCHEMA, normalizeCandidates, planRequest, recoveryFor, summarizeVerification, type Candidate } from "../src/workflow-core.ts";
+import { CANDIDATE_SCHEMA, catalogKey, normalizeCandidates, planRequest, recoveryFor, summarizeVerification, type Candidate } from "../src/workflow-core.ts";
 
 const norm = (raw: unknown) => {
   const r = normalizeCandidates(raw);
@@ -19,9 +19,10 @@ describe("planRequest strategy", () => {
   });
   it("bundles four small tickets into one worker", () => {
     const p = plan(four("small"));
-    expect(p.strategy).toBe("direct");
-    expect(p.pieces).toEqual([]);
-    for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.handoff!.text).toContain(`Implement the ${n} module behaviour`);
+    expect(p.strategy).toBe("delegate");
+    expect(p.pieces).toHaveLength(1);
+    expect(p.pieces[0]!.agentType).toBe("jev-builder");
+    for (const n of ["alpha", "beta", "gamma", "delta"]) expect(p.pieces[0]!.prompt).toContain(`Implement the ${n} module behaviour`);
   });
   it("gives each worker the shared findings and the findings of its own task, the shared ones cut at a line end", () => {
     const own = plan([
@@ -130,13 +131,13 @@ describe("planRequest finish-time decision", () => {
   });
   it("a pure chain gains nothing from workers and collapses to one", () => {
     const p = plan([t("A", "medium"), t("B", "medium", { dependsOn: ["A"] })]);
-    expect(p.strategy).toBe("direct");
-    expect(p.pieces).toEqual([]);
+    expect(p.strategy).toBe("delegate");
+    expect(p.pieces).toHaveLength(1);
     expect(p.reason).toContain("critical path 6");
   });
   it("shared files add integration cost: light bundles merge, heavy ones stay parallel", () => {
     const light = plan([t("A", "medium", { shared: ["src/types.ts"] }), t("B", "medium", { shared: ["src/types.ts"] })]);
-    expect(light.strategy).toBe("direct");
+    expect(light.strategy).toBe("delegate");
     expect(light.reason).toContain("1 couplings");
     const heavy = plan([t("A", "large", { shared: ["src/types.ts"] }), t("B", "large", { shared: ["src/types.ts"] })]);
     expect(heavy.strategy).toBe("parallel");
@@ -166,21 +167,21 @@ describe("planRequest direct handoff", () => {
     expect(p.strategy).toBe("direct");
     expect(p.pieces).toEqual([]);
     expect(p.routing).toEqual([]);
-    expect(p.reason).toContain("is small or coupled: the lead does it itself, no worker adds value");
+    expect(p.reason).toContain("trivial edit or no file change: the lead does it itself");
     expect(p.handoff!.tasks).toEqual([{ id: "a", title: "Add flag", requirement: "Add the --dry flag to cli.ts", files: ["src/cli.ts"], contract: "flag --dry:boolean" }]);
     const t = p.handoff!.text;
     for (const x of ["SHARED RULE", "Add the --dry flag to cli.ts", "flag --dry:boolean", "cli.ts parses argv in main()", "src/cli.ts"]) expect(t).toContain(x);
     expect(t).not.toContain("```");
     expect(t).not.toContain("complete original request");
   });
-  it("lists tasks in dependency order with reads and writes as files", () => {
+  it("two coupled edits go to one worker, in dependency order", () => {
     const p = plan([
       { id: "B", title: "B", requirement: "use A", dependsOn: ["A"], reads: ["src/a.ts"], writes: ["src/b.ts"], size: "small" },
       { id: "A", title: "A", requirement: "make A", writes: ["src/a.ts"], size: "small" },
     ]);
-    expect(p.strategy).toBe("direct");
-    expect(p.handoff!.tasks.map(x => x.id)).toEqual(["A", "B"]);
-    expect(p.handoff!.tasks[1]!.files).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(p.strategy).toBe("delegate");
+    expect(p.bundles[0]!.taskIds).toEqual(["A", "B"]);
+    expect(p.pieces[0]!.files).toEqual(["src/a.ts", "src/b.ts"]);
   });
   it("padding the requirement changes neither strategy nor handoff content", () => {
     const base = plan(small(), { findings: "F" }), padded = plan(small(" ".repeat(3000)), { findings: "F" });
@@ -248,7 +249,7 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "reads", "requirement", "risk", "shared", "size", "title", "unverified", "writes"],
+      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "kind", "mcp", "reads", "requirement", "risk", "shared", "size", "skills", "tdd", "title", "unverified", "writes"],
     );
   });
 });
@@ -300,13 +301,98 @@ describe("routing and catalog", () => {
     expect(locked.pieces[0]!.effort).toBeUndefined();
     expect(locked.routing[0]!.reason).toMatch(/fixed/);
   });
-  it("adds a skill line only when the catalog scores", () => {
-    const task = [{ id: "s", title: "s", requirement: "write the postgres migration for the invoices table", writes: ["db/"], size: "large" }];
-    const hit = plan(task, { catalog: { skills: { "postgres-patterns": "postgres migration and schema design" }, servers: { pg: "postgres database invoices queries" } } });
-    expect(hit.pieces[0]!.prompt).toContain("Skill to use: postgres-patterns");
-    expect(hit.pieces[0]!.prompt).toContain("MCP servers: pg");
-    const miss = plan(task, { catalog: { skills: { "css-art": "paint gradients" }, servers: { cal: "calendar events" } } });
-    expect(miss.pieces[0]!.prompt).not.toMatch(/Skill to use|MCP servers/);
+});
+
+describe("per-task skills and MCP", () => {
+  const big = (o: object = {}) => ({ id: "s", title: "s", requirement: "write the postgres migration for the invoices table", writes: ["db/x.ts"], size: "large", ...o });
+  const catalog = { skills: { "postgres-patterns": "postgres migration and schema design" }, servers: { mcp__pg: "postgres database invoices queries" } };
+  const marker = (p: { prompt: string }) => /^\[JEV skills\] (.+)$/m.exec(p.prompt)?.[1];
+
+  const pg = { key: "postgres-patterns", reason: "adds a partial index" };
+  const db = { key: "mcp__pg", reason: "reads the live schema" };
+  const TDD = "superpowers:test-driven-development", DEBUG = "superpowers:systematic-debugging";
+
+  it("a catalog entry whose words match the task is not picked unless the planner selected it", () => {
+    const p = plan([big()], { catalog }).pieces[0]!;
+    expect(p.prompt).not.toMatch(/postgres-patterns|mcp__pg/);
+    expect(p.skills?.extra).toBeUndefined();
+    expect(p.mcp).toBeUndefined();
+  });
+  it("keeps role, policy and extra skills apart and names only the selected ones", () => {
+    const r = plan([big({ kind: "code", tdd: "data-migration", skills: [pg], mcp: db })], { catalog: { ...catalog, skills: { ...catalog.skills, "css-art": "paint gradients" } } });
+    const p = r.pieces[0]!;
+    expect(p).toMatchObject({ agentType: "jev-builder", mcp: "mcp__pg", skills: { role: ["ponytail:ponytail"], policy: ["superpowers:test-driven-development"], extra: ["postgres-patterns"] } });
+    expect(marker(p)).toBe("role: ponytail:ponytail | policy: superpowers:test-driven-development | extra: postgres-patterns | mcp: mcp__pg");
+    expect(p.prompt).toContain("mcp__pg__*");
+    const reasons = { [TDD]: "data-migration", "postgres-patterns": "adds a partial index", mcp__pg: "reads the live schema" };
+    expect(p.prompt).toContain(`\n[JEV reasons] ${JSON.stringify(reasons)}\n`);
+    expect(r.routing[0]!.reasons).toEqual(reasons);
+    expect(p.prompt).not.toMatch(/css-art|paint gradients|schema design/);
+    expect(r.routing[0]).toMatchObject({ skills: p.skills, mcp: "mcp__pg" });
+  });
+  it("gives systematic debugging to a bug and TDD only to a task the planner marked", () => {
+    const policy = (o: object) => plan([big(o)]).pieces[0]!.skills!.policy;
+    expect(policy({ kind: "bug" })).toEqual([DEBUG]);
+    for (const tdd of ["money", "auth", "security", "data-deletion", "data-migration", "user-request"]) expect(policy({ kind: "code", tdd }), tdd).toEqual([TDD]);
+    expect(policy({ kind: "bug", tdd: "user-request" })).toEqual([DEBUG, TDD]);
+    // neither the words of the request, nor risk, nor an unknown mark decides it
+    for (const o of [{}, { kind: "code", risk: "high" }, { requirement: "managers only: 403 for a member; migration adds a table; delete, payment, TDD" }, { tdd: "yes" }]) expect(policy(o), JSON.stringify(o)).toBeUndefined();
+    const docs = plan([big({ kind: "other" })]).pieces[0]!;
+    expect(docs.skills?.policy).toBeUndefined();
+    expect(marker(docs)).toBeUndefined();
+  });
+  it("tells ordinary code work to test once at the end, and scopes TDD to the marked tasks of a bundle", () => {
+    const line = (tasks: object[]) => /^Tests: .*$/m.exec(plan(tasks).pieces[0]!.prompt)?.[0];
+    expect(line([big()])).toMatch(/^Tests: write the tests the change needs.*once at the end, again only after a fix/);
+    for (const o of [{ tdd: "money" }, { kind: "bug" }, { kind: "other" }, { writes: undefined, reads: ["src/"] }]) expect(line([big(o)]), JSON.stringify(o)).toBeUndefined();
+    const t = (id: string, o: object = {}) => ({ id, title: `Do ${id}`, requirement: id, writes: [`${id}.ts`], size: "small", ...o });
+    expect(line([t("a", { tdd: "money" }), t("b")])).toContain('test-driven development is only for "Do a"; for the rest, write');
+  });
+  it("drops a skill or server without a reason, with a note", () => {
+    const r = plan([big({ skills: ["postgres-patterns", { key: "postgres-patterns", reason: " " }], mcp: { key: "mcp__pg" } })], { catalog });
+    expect(r.pieces[0]!.skills!.extra).toBeUndefined();
+    expect(r.pieces[0]!.mcp).toBeUndefined();
+    expect(r.routing[0]!.reasons).toBeUndefined();
+    expect(r.notes.filter(n => n.includes("no reason given"))).toHaveLength(3);
+  });
+  it("does not ask again for a preloaded, policy or lead-only skill", () => {
+    const skills = ["ponytail:ponytail", "superpowers:test-driven-development", "superpowers:writing-plans"].map(id => ({ key: catalogKey(id), reason: "r" }));
+    const p = plan([big({ kind: "code", skills })]).pieces[0]!;
+    expect(p.skills).toEqual({ role: ["ponytail:ponytail"] });
+    expect(p.prompt.match(/ponytail:ponytail/g)).toBeNull();
+    expect(p.prompt).not.toContain("writing-plans");
+  });
+  it("accepts a key with its catalog tag and drops unknown names with a note", () => {
+    const r = plan([big({ skills: [catalogKey("local-check"), "made-up", "other#zzzz"].map(key => ({ key, reason: "r" })), mcp: { key: "mcp__ghost", reason: "r" } })], { catalog });
+    expect(r.pieces[0]!.skills!.extra).toEqual(["local-check"]);
+    expect(r.pieces[0]!.mcp).toBeUndefined();
+    expect(r.notes.filter(n => n.includes("dropped"))).toHaveLength(3);
+    expect(r.pieces[0]!.prompt).not.toMatch(/made-up|ghost/);
+  });
+  it("a read-only piece gets its skills but no MCP server", () => {
+    const tasks = [big({ id: "r", writes: undefined, reads: ["src/"], skills: [pg], mcp: db })];
+    const r = plan(tasks, { catalog });
+    expect(r.pieces[0]).toMatchObject({ readOnly: true, agentType: "jev-explorer", skills: { extra: ["postgres-patterns"] } });
+    expect(r.pieces[0]!.mcp).toBeUndefined();
+    expect(r.pieces[0]!.skills!.policy).toBeUndefined();
+    expect(r.notes.join()).toMatch(/read-only.*mcp__pg/);
+  });
+  it("a bundle unions its members' selections; a second MCP server is dropped with a note", () => {
+    const t = (id: string, o: object) => ({ id, title: id, requirement: id, writes: [`${id}.ts`], size: "small", ...o });
+    const r = plan([t("a", { kind: "bug", skills: [pg], mcp: db }), t("b", { kind: "code", tdd: "money", skills: [{ ...pg, reason: "tunes\na query" }], mcp: { key: catalogKey("mcp__two"), reason: "r" } })], { catalog });
+    expect(r.pieces).toHaveLength(1);
+    expect(r.pieces[0]).toMatchObject({ mcp: "mcp__pg", skills: { policy: ["superpowers:systematic-debugging", "superpowers:test-driven-development"], extra: ["postgres-patterns"] } });
+    expect(r.notes.join()).toContain("mcp__two");
+    expect(r.routing[0]!.reasons).toEqual({ [TDD]: "b: money", "postgres-patterns": "a: adds a partial index; b: tunes a query", mcp__pg: "a: reads the live schema" });
+  });
+  it("tasks merged by feature keep their selections", () => {
+    const r = plan([big({ id: "a", feature: "f", skills: [pg] }), big({ id: "b", feature: "f", tdd: "money", mcp: db })], { catalog });
+    expect(r.pieces[0]).toMatchObject({ mcp: "mcp__pg", skills: { policy: [TDD], extra: ["postgres-patterns"] } });
+  });
+  it("a direct plan hands the selections to the lead", () => {
+    const h = plan([big({ size: "small", tdd: "user-request", skills: [pg], mcp: db })], { catalog }).handoff!;
+    expect(h.tasks[0]).toMatchObject({ skills: [TDD, "postgres-patterns"], mcp: "mcp__pg" });
+    expect(h.text).toMatch(/postgres-patterns[\s\S]*mcp__pg/);
   });
 });
 
@@ -353,11 +439,6 @@ describe("normalizeCandidates root", () => {
     expect(CANDIDATE_SCHEMA.properties.shared).toEqual({ type: "string" });
     expect(CANDIDATE_SCHEMA.required).toEqual(["tasks"]);
   });
-  it("short or pointer request text still plans with skill/MCP from the requirement texts", () => {
-    const p = planRequest(norm([{ id: "a", title: "a", requirement: "build deploy pipeline automation", writes: ["ci/"], size: "large" }]).tasks,
-      { request: "(request stored in /t/r.md)", catalog: { skills: { "deploy-pipeline": "deploy pipeline automation" } } });
-    expect(p.pieces[0]!.prompt).toContain("Skill to use: deploy-pipeline");
-  });
 });
 
 describe("done criteria ids and verification summary", () => {
@@ -372,20 +453,41 @@ describe("done criteria ids and verification summary", () => {
   });
   it("lists only non-pass criteria and unconfirmed interfaces, empty when all passed", () => {
     const all = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: true, criterion: "a.1" }, { cmd: "t", pass: true, criterion: "a.2" }], { contract: "GET /a" }), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
-    expect(all).toEqual({ unverified: [], interfaces: [] });
+    expect(all).toEqual({ unverified: [], interfaces: [], assumptions: [] });
     const some = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: false, criterion: "a.1", state: "env-blocked" }], { contract: "GET /a" }), { id: "b", status: "failed", result: "boom", checks: [] }]);
     expect(some.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }, { task: "a", id: "a.2", criterion: "y works", state: "not-run" }, { task: "b", id: "b.1", criterion: "z works", state: "fail" }]);
     expect(some.interfaces).toEqual([{ from: "a", to: "b", contract: "GET /a" }]);
   });
   it("lists the task itself when a row without criteria did not finish ok", () => {
     const bare = [{ id: "a", title: "A", prompt: "", agentType: "jev-builder" as const, readOnly: false, files: [], dependsOn: [] }];
-    expect(summarizeVerification(bare, [ok("a", [])])).toEqual({ unverified: [], interfaces: [] });
+    expect(summarizeVerification(bare, [ok("a", [])])).toEqual({ unverified: [], interfaces: [], assumptions: [] });
     const failed = summarizeVerification(bare, [{ id: "a", status: "failed", reason: "permission denied: npx vitest", checks: [] }]);
     expect(failed.unverified).toEqual([{ task: "a", id: "a", criterion: "A: permission denied: npx vitest", state: "env-blocked" }]);
     expect(summarizeVerification(bare, [{ id: "a", status: "held", reason: "held: dependency x failed", checks: [] }]).unverified[0]).toMatchObject({ task: "a", state: "not-run" });
   });
+  it("collects the workers' assumptions without making them something to verify", () => {
+    const bare = ["a", "b"].map(id => ({ ...piece(id, []) }));
+    expect(summarizeVerification(bare, [ok("a", [], { assumptions: ["Members do not see the import button"] }), ok("b", [])])).toEqual({ unverified: [], interfaces: [], assumptions: [{ task: "a", assumption: "Members do not see the import button" }] });
+  });
   it("treats a failed check whose note shows a denied command as env-blocked", () => {
     const v = summarizeVerification(ps, [ok("a", [{ cmd: "npx vitest", pass: false, criterion: "a.1", note: "permission denied" }, { cmd: "t", pass: true, criterion: "a.2" }]), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
     expect(v.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }]);
+  });
+});
+
+describe("planRequest: a file change goes to a worker", () => {
+  const one = (extra: object) => plan([{ id: "a", title: "a", requirement: "r", ...extra }]);
+  it.each([["small", ["src/a.ts", "src/b.ts"]], ["medium", ["src/a.ts"]], ["small", ["src/dir"]], ["small", ["src/*.ts"]]])("%s %j gets one builder", (size, writes) => {
+    const p = one({ size, writes });
+    expect(p.strategy).toBe("delegate");
+    expect(p.pieces.map(x => x.agentType)).toEqual(["jev-builder"]);
+    expect(p.handoff).toBeUndefined();
+  });
+  it("a risky one-file change gets a builder", () => {
+    expect(one({ size: "small", writes: ["src/a.ts"], risk: "high" }).strategy).toBe("delegate");
+  });
+  it("one small one-file edit, or no file change, stays with the lead", () => {
+    expect(one({ size: "small", writes: ["src/a.ts"] }).strategy).toBe("direct");
+    expect(one({ size: "medium", reads: ["src/"] }).strategy).toBe("direct");
   });
 });

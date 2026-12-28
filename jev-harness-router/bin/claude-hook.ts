@@ -6,7 +6,7 @@ import { banKey } from "../src/claude-ban.ts";
 import { writeTurn } from "../src/claude-turn.ts";
 import { beginPlanTurn } from "../src/claude-plan-state.ts";
 import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
-import { isRouted, needsPlanFor } from "../src/claude-gate.ts";
+import { isRouted, needsPlanFor, NO_WORKFLOW } from "../src/claude-gate.ts";
 import { statSync } from "node:fs";
 import { boardDisabled, formatEntries, openItems } from "./board-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -51,6 +51,9 @@ async function main() {
 
   // A notification or another agent's report is not a task: nothing to route or record.
   if (!prompt || isHarnessPrompt(prompt)) return;
+  const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
+  // First, so that whatever happens below, a new user prompt drops what the last one still awaited.
+  try { beginPlanTurn(sessionId, input.cwd ?? process.cwd(), null, { transcript }); } catch { /* never fails on plan state */ }
   if (prompt.startsWith("/")) {
     // Typed by the user, so it is the latest turn even though it is not routed.
     const path = typeof input.transcript_path === "string" ? input.transcript_path : undefined;
@@ -64,7 +67,10 @@ async function main() {
 
   // The mod already routed this prompt to the workflow: no plan, no policy text.
   if (isRouted(prompt)) {
-    try { beginPlanTurn(sessionId, cwd, false); } catch { /* never fails on plan state */ }
+    let requestFile: string | undefined;
+    try { requestFile = JSON.parse(/"requestFile":("(?:[^"\\]|\\.)*")/.exec(prompt)![1]!); } catch { /* the reason then names no file */ }
+    // Without a Workflow tool there is nothing to wait for.
+    try { beginPlanTurn(sessionId, cwd, false, { transcript, routed: !prompt.includes(NO_WORKFLOW), requestFile }); } catch { /* never fails on plan state */ }
     record("route_context", { sessionId, injectedChars: 0, routed: true, complex: false, needsPlan: false });
     return;
   }
@@ -90,14 +96,14 @@ async function main() {
 
   const decision = pickStrategy(prompt, { readOnly });
   const needsPlan = needsPlanFor({ prompt, readOnly, banned, complex: decision.complex, decision });
-  try { beginPlanTurn(sessionId, cwd, needsPlan); } catch { /* the prompt hook never fails on plan state */ }
+  try { beginPlanTurn(sessionId, cwd, needsPlan, { transcript }); } catch { /* the prompt hook never fails on plan state */ }
   const decided = strategyLine(decision);
-  const direct = decided !== undefined && decision.strategy === "direct";
+  const direct = decided === "Strategy: direct, do not call agents.";
   const context = [
     "[JEV ORCHESTRATION POLICY]",
     `Source: ${route.source}${codexMode ? ` | Primary runner: Codex (${codexMode})` : ""} | Agent: ${direct ? "lead" : pluginAgent ?? agent} | Model: ${route.model} | Effort: ${route.effort} | Skill: ${route.skill ?? "none"}${selfRouting ? "" : ` | Tools: ${route.tools.join(", ") || "default"}`}`,
     ...(selfRouting && !direct ? [
-      `${classifierOff() ? "Classifier off" : `JEV routing unavailable${reason ? ` (${reason})` : ""}`}. SELF-ROUTING by task: explore jev-explorer; implement, debug, test jev-builder; research before planning jev-researcher; design, root cause jev-architect; review jev-reviewer.`,
+      `${classifierOff() ? "Classifier off" : `JEV routing unavailable${reason ? ` (${reason})` : ""}`}. SELF-ROUTING by task: explore jev-explorer; implement, debug, test Workflow jev-fanout (it runs jev-builder); research before planning jev-researcher; design, root cause jev-architect; review jev-reviewer.`,
     ] : reason && !classifierOff() && !selfRouting ? [
       `JEV routing fell back (${reason}).`,
     ] : []),
@@ -124,7 +130,7 @@ async function main() {
     ...(readOnly ? [
       `This turn is read-only: do not modify files. ${decision.strategy === "delegate" || direct ? decided : "Answer directly, with local read-only tools when needed; for several independent searches dispatch one read-only agent per piece in one message."}`,
     ] : [
-      decided ?? "Strategy undecided. Probe first: read only the scope you need (files, independent pieces, dependencies), then pick. Direct: small, coupled or script-able work. Delegate: one read-heavy piece to one worker. Parallel: 2+ independent, sizeable pieces with disjoint files, one message, one jev-builder each. Pipeline: B needs A's output.",
+      decided ?? "Strategy undecided. Probe first: read only the scope you need, then pick. Direct: trivial one-file edit or no file change. Delegate: one read-heavy piece to one worker. Parallel: 2+ independent, sizeable pieces with disjoint files, one jev-builder each. Pipeline: B needs A's output. Code changes: Workflow jev-fanout {request}, not the lead.",
       ...(needsPlan === true ? [
         `The first edit needs a plan. Direct: ${planCommand} direct "<why>" --session ${sessionId}. Else Write .jev-plan.json {"strategy":"delegate|parallel|pipeline","reason","tasks":[{id,title,requirement,files,readOnly,dependsOn}]}, then ${planCommand} register --file .jev-plan.json --session ${sessionId}; it prints the call to run.`,
       ] : []),
