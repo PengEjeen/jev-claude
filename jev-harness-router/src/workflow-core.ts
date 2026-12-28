@@ -18,6 +18,8 @@ export type CheckState = "pass" | "fail" | "not-run" | "env-blocked";
 /** What the lead still has to settle: only criteria that are not "pass", and producer/consumer pairs whose contract is not yet confirmed. assumptions: gaps of the request the workers filled, for the user to confirm; nothing to check. */
 export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass"> }[]; interfaces: { from: string; to: string; contract?: string }[]; assumptions: { task: string; assumption: string }[] };
 export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
+/** One full-suite command of the repository; cwd is repo-relative, left out for the root. */
+export type SuiteCommand = { cmd: string; cwd?: string };
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
 export type PlanOptions = { request: string; shared?: string; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
 /** What the lead needs to do a "direct" plan itself: no worker ran. */
@@ -84,6 +86,7 @@ export const CANDIDATE_SCHEMA = {
       },
     },
     findings: { type: "string", description: "what you learned reading the repository that the person doing the work needs: where the code lives, conventions to follow, interfaces to reuse, pitfalls; short, facts only" },
+    fullSuite: { type: "array", description: "the repository's full-suite commands (tests, plus type check and build where the project has them), each confirmed in the repository; [] when there is none", items: { type: "object", properties: { cmd: { type: "string", description: "one plain command" }, cwd: { type: "string", description: "repository-relative directory it runs in; leave out for the root" } }, required: ["cmd"] } },
     shared: { type: "string" }, // cross-cutting constraints copied verbatim from the request
     root: { type: "string" }, // repository root as an absolute path, so absolute task paths can be made relative
   },
@@ -111,7 +114,7 @@ function normPath(p: string): string | null {
 const overlaps = (a: string, b: string) => a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const anyOverlap = (xs: string[], ys: string[]) => xs.some(x => ys.some(y => overlaps(x, y)));
 
-export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string; findings?: string } | { ok: false; error: string[] } {
+export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string; findings?: string; fullSuite?: SuiteCommand[] } | { ok: false; error: string[] } {
   const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
   if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
   const notes: string[] = [];
@@ -213,7 +216,17 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
   for (const t of tasks) for (const k of ["reads", "writes", "shared"] as const) if (t[k] && !t[k]!.length) delete t[k];
   const shared = isObj(raw) ? str(raw.shared) : undefined;
   const findings = isObj(raw) ? str(raw.findings) : undefined;
-  return { ok: true, tasks, notes, ...(shared && { shared }), ...(findings && { findings }) };
+  // the lead runs these, so only a single plain command in a directory inside the repository gets through
+  const given = isObj(raw) && Array.isArray(raw.fullSuite) ? raw.fullSuite : undefined;
+  const fullSuite = given?.flatMap((c): SuiteCommand[] => {
+    const cmd = isObj(c) ? str(c.cmd) : undefined;
+    const dir = isObj(c) ? str(c.cwd) : undefined;
+    const cwd = dir ? normPath(rel(dir)) : ".";
+    if (!cmd || cwd === null || /[;&|<>`${}\r\n]/.test(cmd)) { notes.push(`full-suite command ${JSON.stringify(c)} rejected`); return []; }
+    return [{ cmd, ...(cwd !== "." && { cwd }) }];
+  });
+  // all rejected: leave the field out, so the lead looks for the suite instead of reporting that there is none
+  return { ok: true, tasks, notes, ...(shared && { shared }), ...(findings && { findings }), ...(fullSuite && (fullSuite.length || !given!.length) && { fullSuite }) };
 }
 
 const LV = ["low", "medium", "high"] as const;

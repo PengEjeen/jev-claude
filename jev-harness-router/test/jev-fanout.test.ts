@@ -278,7 +278,7 @@ describe("jev-fanout source", () => {
 // Request mode runs against a stub of the bundled core, so these tests do not depend on src/workflow-core.ts.
 const STUB = `var JEV = {
   CANDIDATE_SCHEMA: { type: 'object', title: 'stub' },
-  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], shared: raw.shared } : { ok: false, error: ['bad', 'worse'] },
+  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], shared: raw.shared, fullSuite: raw.fullSuite } : { ok: false, error: ['bad', 'worse'] },
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
     pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.shared ? ' [shared:' + o.shared + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
   summarizeVerification: (ps, rows) => ({ unverified: [], interfaces: [], seen: rows.map(r => r.id) }),
@@ -302,6 +302,17 @@ describe("jev-fanout request mode", () => {
     const out = await runReq({ request: "build X" }, { calls }) as Req & { verification: { unverified: unknown[]; interfaces: unknown[]; seen: string[] } };
     expect(out.verification).toMatchObject({ unverified: [], interfaces: [], seen: ["a", "b"] });
     expect(JSON.stringify(calls[2]!.opts.schema)).toMatch(/criterion[\s\S]*env-blocked/);
+  });
+  it("returns the planner's full-suite commands only when a writer changed files, with no extra agent", async () => {
+    const fullSuite = [{ cmd: "npm test" }];
+    const calls: Calls = [];
+    const run = async (files: string[], tasks = [task("a")], c?: Calls) => (await runReq({ request: "x" }, { ...(c && { calls: c }), plan: { tasks, fullSuite }, reply: l => okR(l, { files }) }) as { verification: { fullSuite?: unknown } }).verification;
+    expect((await run(["a.ts"], [task("a")], calls)).fullSuite).toEqual(fullSuite);
+    expect(calls.map(c => c.opts.label)).toEqual(["plan", "a"]);
+    expect(calls[0]!.prompt).toMatch(/return fullSuite[\s\S]*confirmed[\s\S]*empty list[\s\S]*No compound commands/);
+    expect(await run([])).not.toHaveProperty("fullSuite");
+    const failed = await runReq({ request: "x" }, { plan: null, reply: l => okR(l, { files: ["a.ts"] }) }) as { verification: object };
+    expect(failed.verification).not.toHaveProperty("fullSuite");
   });
   it("plans with one read-only explorer, then runs a parallel plan concurrently", async () => {
     const calls: Calls = [], events: string[] = [];
@@ -456,6 +467,14 @@ describe("jev-fanout direct outcome (real core)", () => {
     expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder"]);
     expect(out.plan.strategy).toBe("delegate");
     expect(out.plan.handoff).toBeUndefined();
+  });
+  it("a direct or read-only plan carries no full suite", async () => {
+    const fullSuite = [{ cmd: "npm test" }];
+    const direct = await runReal({ request: "x" }, { ...small(), fullSuite });
+    expect(JSON.stringify(direct)).not.toContain("npm test");
+    const read = await runReal({ request: "x" }, { fullSuite, tasks: [{ id: "a", title: "a", requirement: "read", reads: ["a/"], size: "large" }] });
+    expect(read.results).toHaveLength(1);
+    expect(read.verification).not.toHaveProperty("fullSuite");
   });
   it("independent heavy tasks still run in parallel, one builder each", async () => {
     const calls: Calls = [];

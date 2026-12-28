@@ -181,6 +181,7 @@ var JEV = (() => {
         }
       },
       findings: { type: "string", description: "what you learned reading the repository that the person doing the work needs: where the code lives, conventions to follow, interfaces to reuse, pitfalls; short, facts only" },
+      fullSuite: { type: "array", description: "the repository's full-suite commands (tests, plus type check and build where the project has them), each confirmed in the repository; [] when there is none", items: { type: "object", properties: { cmd: { type: "string", description: "one plain command" }, cwd: { type: "string", description: "repository-relative directory it runs in; leave out for the root" } }, required: ["cmd"] } },
       shared: { type: "string" },
       // cross-cutting constraints copied verbatim from the request
       root: { type: "string" }
@@ -225,16 +226,16 @@ var JEV = (() => {
     list.forEach((item, i) => {
       const requirement = isObj(item) ? str(item.requirement) : void 0;
       if (!isObj(item) || !requirement) return void notes.push(`dropped candidate ${i + 1}: no requirement text`);
-      const given = str(item.id);
-      if (given && used.has(given)) errors.push(`duplicate task id ${JSON.stringify(given)}`);
-      let id = given && new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_ID}}$`).test(given) && !used.has(given) ? given : "";
+      const given2 = str(item.id);
+      if (given2 && used.has(given2)) errors.push(`duplicate task id ${JSON.stringify(given2)}`);
+      let id = given2 && new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_ID}}$`).test(given2) && !used.has(given2) ? given2 : "";
       if (!id) {
         id = `t${i + 1}`;
         for (let n = 2; used.has(id); n++) id = `t${i + 1}_${n}`;
-        notes.push(`candidate ${i + 1}: id ${given ? JSON.stringify(given) : "missing"} replaced by ${id}`);
+        notes.push(`candidate ${i + 1}: id ${given2 ? JSON.stringify(given2) : "missing"} replaced by ${id}`);
       }
       used.add(id);
-      if (given && !idMap.has(given)) idMap.set(given, id);
+      if (given2 && !idMap.has(given2)) idMap.set(given2, id);
       const paths = (key) => {
         const v = item[key];
         if (!Array.isArray(v)) return void 0;
@@ -323,7 +324,18 @@ var JEV = (() => {
     for (const t of tasks) for (const k of ["reads", "writes", "shared"]) if (t[k] && !t[k].length) delete t[k];
     const shared = isObj(raw) ? str(raw.shared) : void 0;
     const findings = isObj(raw) ? str(raw.findings) : void 0;
-    return { ok: true, tasks, notes, ...shared && { shared }, ...findings && { findings } };
+    const given = isObj(raw) && Array.isArray(raw.fullSuite) ? raw.fullSuite : void 0;
+    const fullSuite = given?.flatMap((c) => {
+      const cmd = isObj(c) ? str(c.cmd) : void 0;
+      const dir = isObj(c) ? str(c.cwd) : void 0;
+      const cwd = dir ? normPath(rel(dir)) : ".";
+      if (!cmd || cwd === null || /[;&|<>`${}\r\n]/.test(cmd)) {
+        notes.push(`full-suite command ${JSON.stringify(c)} rejected`);
+        return [];
+      }
+      return [{ cmd, ...cwd !== "." && { cwd } }];
+    });
+    return { ok: true, tasks, notes, ...shared && { shared }, ...findings && { findings }, ...fullSuite && (fullSuite.length || !given.length) && { fullSuite } };
   }
   var LV = ["low", "medium", "high"];
   var top = (xs) => LV[Math.max(-1, ...xs.map((x) => x ? LV.indexOf(x) : -1))];
@@ -722,7 +734,7 @@ const request = requestFile ? `(request stored in ${requestFile})` : typeof a.re
 const locks = {}
 if (a.model) locks.model = a.model
 if (a.effort) locks.effort = a.effort
-let plan = null
+let plan = null, fullSuite
 if (request) {
   let found = null, errors = null, attempts = 1
   // The gate writes the project's catalog beside the request file; args.request has only the snapshot embedded at install time.
@@ -738,6 +750,7 @@ if (request) {
 - Per task return tdd only when the task touches money (money), has authentication or permissions as its main purpose (auth), is security work (security), deletes existing data (data-deletion) or migrates existing data so that it changes (data-migration), or when the user asks for TDD or test-first work (user-request). An ordinary feature that checks permissions, adds a new table or saves records is not enough. Most tasks have none: then leave the field out.${catalogRule ? `
 - ${catalogRule} the extra skills and, separately, the MCP servers installed here, as key: description. None is the normal answer: leave skills and mcp out. Select a skill (at most 2 per task) only when the task's own work clearly needs its purpose; a shared word is not a reason. Select mcp (at most one server, only for a task that writes files) only when the task needs an external service or the user names the server, never when reading files is enough. Give each as {key, reason}: the key copied exactly, with any #suffix, and one line saying what in this task needs it; without a reason it is dropped. Workers already get their role skill, and test-driven development or systematic debugging from tdd and kind.` : ''}
 - Also return findings: what applies to every task (where the code lives, conventions to follow, pitfalls); short, facts only. Put what applies to one task in that task's findings.
+- Also return fullSuite: the commands that run the whole repository's tests and, where the project has them, its type check and build. Only commands you confirmed in the repository (package.json scripts, pytest config, Makefile, CI config, README); an empty list when there is none. Each is {cmd, cwd}: one plain command that works from the repository root, or cwd names the repository-relative directory it runs in. No compound commands, shell variables or brace expansion, no watch mode, no deploy, publish or install, nothing that writes to a shared service.
 - Also return shared: the cross-cutting constraints of the request, copied verbatim (omit when there are none).
 - Rule: copy requirements and contracts verbatim, never paraphrase. contract holds the exact API or data contract (paths, field names, status codes) the task implements or consumes.
 - dependsOn holds only ids from your own list (exact ids, nothing else).
@@ -761,6 +774,7 @@ if (request) {
     if (n && !n.ok) errors = n.error
   }
   if (n && n.ok) { found = n; errors = null }
+  fullSuite = found ? found.fullSuite : undefined
   // an invalid list never runs: the single builder gets the whole request instead
   plan = found ? JEV.planRequest(found.tasks, { request, shared: found.shared, findings: found.findings, ...(requestFile && { requestFile }), locks, catalog: JEV_CATALOG }) : {
     strategy: 'single', candidateStrategy: 'single', reason: errors ? `candidates invalid after ${attempts} planner call${attempts > 1 ? 's' : ''}: ${errors.join('; ')}` : 'planner returned no usable candidates', bundles: [], routing: [], notes: [],
@@ -990,4 +1004,6 @@ if (a.reviewer) {
   out.push({ id: 'review', title: 'review', status: j.status, ...(j.summary ? { result: j.summary } : {}), ...(j.reason ? { reason: j.reason } : {}) })
 }
 if (!request) return out
-return { plan: planOut(), results: out, verification: JEV.summarizeVerification(plan ? plan.pieces : [], out) }
+// the lead runs the full suite on the combined tree, so it is listed only when some writer changed files
+const changed = ps.some((p, i) => !p.readOnly && out[i].files.length)
+return { plan: planOut(), results: out, verification: { ...JEV.summarizeVerification(plan ? plan.pieces : [], out), ...(changed && fullSuite && { fullSuite }) } }

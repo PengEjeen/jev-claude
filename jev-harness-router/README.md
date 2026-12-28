@@ -208,6 +208,15 @@ A worker reports behaviour that the request does not state and that it decided i
 `decisions`. The result collects them in `verification.assumptions` (`{task, assumption}`), and the routed text has the lead list
 them to the user as choices to confirm. They start no extra check or agent.
 
+#### Full suite after a code change
+
+Workers test only their own module, on a tree the others are still editing. So the planner also returns
+`fullSuite`: the repository's test commands and, where it has them, type check and build, each `{cmd, cwd?}`,
+confirmed in the repository, `[]` when there is none. Compound commands and `cwd`s outside the repository are dropped.
+When at least one worker changed files the result carries them as `verification.fullSuite`, and the routed text has the
+lead run each once after all rows are back, rerun a failure it caused at most twice, and report the results. No agent
+runs them. A `direct` or read-only plan has none; after a failed planner the lead looks for the suite itself.
+
 `args.request` (a call without the gate) has only the user-level catalog embedded at install time.
 
 ### Session handoff

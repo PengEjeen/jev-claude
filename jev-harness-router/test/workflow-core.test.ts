@@ -203,6 +203,16 @@ describe("planRequest direct handoff", () => {
     expect(CANDIDATE_SCHEMA.required).toEqual(["tasks"]);
     expect(norm({ findings: " where things live ", tasks: [{ id: "a", title: "a", requirement: "r" }] }).findings).toBe("where things live");
   });
+  it("the schema and normalizer carry the full-suite commands, plain ones only", () => {
+    expect(CANDIDATE_SCHEMA.properties.fullSuite).toMatchObject({ type: "array", items: { required: ["cmd"] } });
+    const tasks = [{ id: "a", title: "a", requirement: "r" }];
+    const r = norm({ root: "/repo", tasks, fullSuite: [{ cmd: " npm test " }, { cmd: "pytest", cwd: "/repo/api" }, { cmd: "cd x && npm test" }, { cmd: "npm run $T" }, { cmd: "npm test", cwd: "../up" }] });
+    expect(r.fullSuite).toEqual([{ cmd: "npm test" }, { cmd: "pytest", cwd: "api" }]);
+    expect(r.notes.filter(n => n.includes("full-suite"))).toHaveLength(3);
+    expect(norm({ tasks, fullSuite: [] }).fullSuite).toEqual([]);
+    expect(norm({ tasks })).not.toHaveProperty("fullSuite");
+    expect(norm({ tasks, fullSuite: [{ cmd: "a; b" }] })).not.toHaveProperty("fullSuite");
+  });
 });
 
 describe("normalizeCandidates", () => {
