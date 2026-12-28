@@ -39,5 +39,9 @@ if [[ -n $JEV_WSL_DISTRO ]]; then
     export JEV_WSL_DISTRO
     wslenv+=:JEV_WSL_DISTRO
 fi
+# Lets the launcher ask before it closes an open ChatGPT: Windows sees some WSL terminals as a plain pipe.
+export JEV_WSL_TTY=0
+if [[ -t 0 && -t 1 ]]; then JEV_WSL_TTY=1; fi
+wslenv+=:JEV_WSL_TTY
 export WSLENV=${WSLENV:+$WSLENV:}$wslenv
 exec "$powershell" -NoProfile -STA -ExecutionPolicy Bypass -File "$launcher" "$@"

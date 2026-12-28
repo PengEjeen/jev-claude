@@ -21,6 +21,7 @@ FAKE_POWERSHELL = '''#!/usr/bin/env bash
 printf 'DISTRO=%s\\n' "${JEV_WSL_DISTRO-<unset>}"
 printf 'REPO=%s\\n' "${JEV_WSL_REPO-<unset>}"
 printf 'WSLENV=%s\\n' "${WSLENV-<unset>}"
+printf 'TTY=%s\\n' "${JEV_WSL_TTY-<unset>}"
 printf 'REPO_HEX=%s\\n' "$(printf %s "${JEV_WSL_REPO-}" | od -An -tx1 | tr -d ' \\n')"
 for a in "$@"; do printf 'ARG=%s\\n' "$a"; done
 '''
@@ -58,6 +59,11 @@ class ShellLauncherTest(unittest.TestCase):
     def test_keeps_existing_wslenv(self):
         out = self.run_launcher({'WSL_DISTRO_NAME': 'Debian-test', 'WSLENV': 'FOO/p'})
         self.assertEqual(out['WSLENV'].split(':')[0], 'FOO/p')
+
+    def test_tells_windows_whether_there_is_a_terminal(self):
+        out = self.run_launcher({'WSL_DISTRO_NAME': 'Debian-test'})   # stdout is a pipe here
+        self.assertIn('JEV_WSL_TTY', out['WSLENV'].split(':'))
+        self.assertEqual(out['TTY'], '0')
 
     def test_passes_arguments_through(self):
         out = self.run_launcher({'WSL_DISTRO_NAME': 'Debian-test'}, '-NoDashboard', '-Repo', '/srv/other', '-Port', '8766')
@@ -104,10 +110,23 @@ class StaticLauncherTest(unittest.TestCase):
     def test_dashboard_open_is_behind_no_dashboard_switch(self):
         text = PS1.read_text()
         self.assertRegex(text, r'\[switch\]\$NoDashboard')
-        opens = [m.start() for m in re.finditer(r'Start-Process\s+"\$url/#control', text)]
+        opens = [m.start() for m in re.finditer(r'Start-Process\s+"\$url/open/', text)]
         self.assertEqual(len(opens), 1)
-        before = text[:opens[0]].rsplit('\n', 2)[-2:]
-        self.assertTrue(any('if (-not $NoDashboard)' in line for line in before), before)
+        self.assertEqual(re.findall(r'^ *if \(.*', text[:opens[0]], re.M)[-1].strip(), 'if (-not $NoDashboard) {')
+
+    def test_app_and_bridge_start_only_on_the_hidden_desktop(self):
+        text = PS1.read_text()
+        self.assertRegex(text, r'\[switch\]\$NoBridge')
+        self.assertRegex(text, r'if \(-not \$NoBridge\) \{\s+try \{\s+Start-HiddenChat')
+        # The dashboard is the only thing started on the user's desktop.
+        self.assertEqual(re.findall(r'Start-Process\s+(\S+)', text), ['"$url/open/$ticket"'])
+        self.assertNotRegex(text, r"AppsFolder|explorer\.exe|&\s*\(?.*windows-bridge")
+        self.assertNotIn('SwitchDesktop', text)
+
+    def test_control_key_only_goes_to_stdin_and_request_headers(self):
+        for line in PS1.read_text().splitlines():
+            if '$token' in line and not line.startswith('$token = '):
+                self.assertRegex(line, r"StandardInput\.WriteLine\(\$token\)|'X-JEV-Control' = \$token|^\s+Start-HiddenChat .* \$token$")
 
 
 PS_SCRIPT = r'''
@@ -180,21 +199,140 @@ $a = Get-MonitorArguments -Distribution 'Debian' -Repo '/r' -Port 1 -Projects 'o
 Check 'extra projects' $a '--distribution Debian --exec python3 "/r/agent-monitor/server.py" --port 1 --control --control-key-stdin --project "one=/p/one" --project "two=/p/two"'
 Throws 'bad project entry' { Get-MonitorArguments -Distribution 'D' -Repo '/r' -Port 1 -Projects 'nopath' }
 
+__MORE__
 if ($script:failures.Count) { Write-Output ('FAILED: ' + ($script:failures -join '; ')); exit 1 }
 Write-Output 'OK'
 '''
 
 
+HIDDEN = r'''
+foreach ($function in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { Invoke-Expression $function.Extent.Text }
+function Reason([scriptblock]$block) { try { & $block; return 'no error' } catch { return $_.Exception.Message } }
+
+# Path of the app: the running process first, then whatever version is installed.
+$script:running = @(); $script:log = @()
+function Get-Process { param($Name, $ErrorAction) $script:running }
+function Get-AppxPackage { param($Name) @([PSCustomObject]@{ Version = '9.0.0.0'; InstallLocation = 'C:\old' }, [PSCustomObject]@{ Version = '26.10.1.0'; InstallLocation = 'C:\new' }) }
+function Get-AppxPackageManifest($package) {
+    $apps = @([PSCustomObject]@{ Executable = 'app/helper.exe' }, [PSCustomObject]@{ Executable = 'app/ChatGPT.exe' })
+    [PSCustomObject]@{ Package = [PSCustomObject]@{ Applications = [PSCustomObject]@{ Application = $apps } } }
+}
+Check 'path: newest installed package' (Get-ChatGptPath) 'C:\new\app\ChatGPT.exe'
+$app = [PSCustomObject]@{ Path = 'D:\run\ChatGPT.exe'; MainWindowHandle = [IntPtr]5 }
+$app | Add-Member ScriptMethod CloseMainWindow { $script:log += 'close'; return $true }
+$script:running = @($app)
+Check 'path: running process' (Get-ChatGptPath) 'D:\run\ChatGPT.exe'
+
+# An open ChatGPT is never ended without a yes.
+function Start-Sleep { }
+function Write-Host { }
+function Read-Host { $script:log += 'ask'; if ($null -eq $script:answer) { throw 'non-interactive' }; return $script:answer }
+function Stop-Process { process { $script:log += 'end'; $script:running = @() } }
+Check 'open: non-interactive says why' ((Reason { Close-UserChatGpt $false }) -like '*already open*cannot ask*') $true
+Check 'open: non-interactive touches nothing' ($script:log -join ',') ''
+foreach ($answer in 'n', '', 'yep', $null) {
+    $script:log = @(); $script:answer = $answer
+    Check "open: answer [$answer] says why" ((Reason { Close-UserChatGpt $true }) -like '*left open*') $true
+    Check "open: answer [$answer] touches nothing" ($script:log -join ',') 'ask'
+}
+$script:log = @(); $script:answer = 'Y'
+Check 'open: yes proceeds' (Reason { Close-UserChatGpt $true }) 'no error'
+Check 'open: yes asks, closes, then ends' ($script:log -join ',') 'ask,close,end'
+$script:log = @()
+Check 'closed: proceeds without asking' ((Reason { Close-UserChatGpt $false }) + ($script:log -join ',')) 'no error'
+
+$command = Get-BridgeCommand '\\wsl.localhost\D\my repo\windows-bridge.ps1' 'http://127.0.0.1:1' 'C:\in box\' '' 'send' $false
+Check 'bridge command' $command 'powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "\\wsl.localhost\D\my repo\windows-bridge.ps1" "-Url" "http://127.0.0.1:1" "-Inbox" "C:\in box" "-SendId" "send" -KeyFromStdin'
+Throws 'bridge command: quote' { Get-BridgeCommand 'b.ps1' 'u' '' 'a" -Command "x' '' $false }
+
+# Order and safety with a fake desktop.
+Add-Type -TypeDefinition @"
+using System.Collections.Generic; using System.IO; using System.Text; using System.Threading.Tasks;
+public class FakeOutput { public Queue<string> Lines = new Queue<string>(); public bool Open;
+  public Task<string> ReadLineAsync() { return Lines.Count > 0 ? Task.FromResult(Lines.Dequeue()) : Open ? new TaskCompletionSource<string>().Task : Task.FromResult<string>(null); } }
+public static class JevHiddenDesktop { public static List<string> Log = new List<string>(); public static bool Shown, Running = true;
+  public static StringWriter Input = new StringWriter(); public static FakeOutput Output = new FakeOutput();
+  public static void Open(string n) { Log.Add("open"); } public static int Start(string c, bool p) { Log.Add((p ? "bridge " : "app ") + c); return 1; }
+  public static bool IsAppRunning() { return Running; } public static void Stop() { Log.Add("stop"); } }
+"@
+$script:running = @()
+$log = [JevHiddenDesktop]::Log
+Start-HiddenChat $false 'BRIDGE' 'the-secret-key'
+Check 'start: app before bridge, no key in a command' ($log -join '|') 'open|app "C:\new\app\ChatGPT.exe"|bridge BRIDGE'
+Check 'start: key on stdin' ([JevHiddenDesktop]::Input.ToString().Trim()) 'the-secret-key'
+$log.Clear(); [JevHiddenDesktop]::Running = $false
+Check 'start: app handed over' (Reason { Start-HiddenChat $false 'BRIDGE' 'k' }) 'ChatGPT ended right after it was started'
+Check 'start: no bridge without our app' (($log -join '|') -like '*bridge*') $false
+[JevHiddenDesktop]::Running = $true; [JevHiddenDesktop]::Shown = $true; $log.Clear()
+Check 'start: visible window' ((Reason { Start-HiddenChat $false 'BRIDGE' 'k' }) -like '*appeared on your desktop*') $true
+Check 'start: no bridge when visible' (($log -join '|') -like '*bridge*') $false
+[JevHiddenDesktop]::Output.Open = $true
+Check 'watch: visible window is reported' (Watch-HiddenChat { $false }) 'a ChatGPT window appeared on your desktop'
+[JevHiddenDesktop]::Shown = $false; [JevHiddenDesktop]::Running = $false; $log.Clear()
+Check 'watch: app ended' (Watch-HiddenChat { $false }) 'the hidden ChatGPT ended'
+Check 'watch: bridge is stopped with the app' ($log -join '|') 'stop'
+[JevHiddenDesktop]::Running = $true; [JevHiddenDesktop]::Output.Open = $false; [JevHiddenDesktop]::Output.Lines.Enqueue('line')
+Check 'watch: bridge ended' (Watch-HiddenChat { $false }) 'the bridge ended'
+'''
+
+# The real helper with harmless windowless processes. In the second half its file name to look for is
+# explorer.exe, which always has a visible window, so nothing has to be shown to test the watch.
+DESKTOP = r'''
+$source = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -like '*class JevHiddenDesktop*' }, $true))[0].Value
+Add-Type -TypeDefinition $source
+Add-Type -TypeDefinition $source.Replace('JevHiddenDesktop', 'JevSeen').Replace('\ChatGPT.exe', '\explorer.exe')
+$idle = 'conhost.exe --headless powershell.exe -NoProfile -Command "Start-Sleep 60"'
+[JevHiddenDesktop]::Open("JevTest$PID")
+$app = [JevHiddenDesktop]::Start($idle, $false)
+$echo = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(@"
+`$t = Add-Type -PassThru -Name D -Namespace T -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr GetThreadDesktop(uint t); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(System.IntPtr h, int i, System.Text.StringBuilder s, int n, out int o);'
+`$b = New-Object Text.StringBuilder 256; `$n = 0
+[void]`$t::GetUserObjectInformation(`$t::GetThreadDesktop(`$t::GetCurrentThreadId()), 2, `$b, 512, [ref]`$n)
+[Console]::Out.WriteLine(`$b.ToString() + [Console]::In.ReadLine())
+"@))
+[void][JevHiddenDesktop]::Start("powershell.exe -NoProfile -NonInteractive -EncodedCommand $echo", $true)
+[JevHiddenDesktop]::Input.WriteLine(':key'); [JevHiddenDesktop]::Input.Flush()
+do { $line = [JevHiddenDesktop]::Output.ReadLine() } while ($line -like '*CLIXML*' -or $line -like '<Objs*')   # PowerShell's own progress noise
+Check 'desktop: child runs hidden and reads stdin' $line "JevTest${PID}:key"
+Check 'desktop: app running' ([JevHiddenDesktop]::IsAppRunning()) $true
+Check 'desktop: nothing shown' ([JevHiddenDesktop]::IsShown() -or [JevHiddenDesktop]::Shown) $false
+[JevHiddenDesktop]::Stop(); Start-Sleep -Milliseconds 500
+Check 'desktop: stop ends what it started' ([JevHiddenDesktop]::IsAppRunning() -or [bool](Get-Process -Id $app -ErrorAction SilentlyContinue)) $false
+if (Get-Process explorer -ErrorAction SilentlyContinue) {
+    [JevSeen]::Open("JevSeen$PID"); [void][JevSeen]::Start($idle, $false)
+    for ($i = 0; $i -lt 40 -and [JevSeen]::IsAppRunning(); $i++) { Start-Sleep -Milliseconds 50 }
+    Check 'watch: visible window stops the app at once' ([JevSeen]::Shown -and -not [JevSeen]::IsAppRunning()) $true
+}
+'''
+
+
+BOOTSTRAP = r'''
+$stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))
+. ([scriptblock]::Create($stdin.ReadToEnd()))
+'''
+
+
 @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('wslpath'), 'needs powershell.exe from WSL')
 class PowerShellLauncherTest(unittest.TestCase):
-    def test_target_resolution_and_arguments(self):
+    def run_script(self, more=''):
         path = subprocess.run(['wslpath', '-w', str(PS1)], capture_output=True, text=True, check=True).stdout.strip()
-        script = PS_SCRIPT.replace('__PS1__', path.replace("'", "''"))
-        encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+        script = PS_SCRIPT.replace('__PS1__', path.replace("'", "''")).replace('__MORE__', more)
+        # Longer than a Windows command line allows, so a short bootstrap reads it from stdin.
+        encoded = base64.b64encode(BOOTSTRAP.encode('utf-16-le')).decode('ascii')
         result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                                capture_output=True, text=True, errors='replace', timeout=60)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.strip(), 'OK')
+                                input=script.encode(), capture_output=True, timeout=60)
+        output = result.stdout.decode('utf-8', 'replace')
+        self.assertEqual(result.returncode, 0, output + result.stderr.decode('utf-8', 'replace'))
+        self.assertEqual(output.strip(), 'OK')
+
+    def test_target_resolution_and_arguments(self):
+        self.run_script()
+
+    def test_hidden_start_consent_and_watch(self):
+        self.run_script(HIDDEN)
+
+    def test_hidden_desktop_helper(self):
+        self.run_script(DESKTOP)
 
 
 if __name__ == '__main__':

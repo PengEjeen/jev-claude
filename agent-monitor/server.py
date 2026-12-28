@@ -190,12 +190,19 @@ def event_time(record, fallback):
         return fallback
 
 
+def subagents_dir(path):
+    """The nearest 'subagents' folder above a transcript (workflow workers sit deeper than direct sub-agents), or None."""
+    return next((p for p in path.parents if p.name == 'subagents'), None)
+
+
 def claude_session(path, updated, now):
-    child = path.parent.name == 'subagents'
+    sub = subagents_dir(path)
+    child = sub is not None
     meta = mapping(read_json(path.with_suffix('.meta.json'))) if child else {}
     project = None
     model = text(meta.get('model'))
     status = 'unknown'
+    answered = False  # a worker's StructuredOutput call is its final answer
     work = followed_work(path, lambda work, record: work.claude(record), lambda: session_work.Work(child=child))
     work.describe(meta.get('description'))
     for record in tail(path):
@@ -206,6 +213,9 @@ def claude_session(path, updated, now):
                 status = 'running'
         elif kind == 'assistant':
             model = text(mapping(record.get('message')).get('model')) or model
+            content = mapping(record.get('message')).get('content')
+            answered = answered or (isinstance(content, list) and any(
+                isinstance(part, dict) and part.get('type') == 'tool_use' and part.get('name') == 'StructuredOutput' for part in content))
             if record.get('isApiErrorMessage'):
                 status = 'failed'
             elif record.get('isAbortedMidStream'):
@@ -214,16 +224,16 @@ def claude_session(path, updated, now):
                 status = 'running'
         elif kind == 'system' and record.get('subtype') == 'turn_duration':
             status = 'complete'
-    if child and meta.get('finished'):
+    if child and (meta.get('finished') or answered):
         if status not in ('failed', 'stopped'):
             status = 'complete'
     if status == 'running' and now - updated > QUIET_SECONDS:
         status = 'unconfirmed'
-    folder = path.parents[2] if child else path.parent
+    folder = sub.parent.parent if child else path.parent
     project = session_work.launch_dir(folder.name, project, (Path.home(), *list(folder.parents)[2:3]))
     return {'id': path.stem, 'engine': 'Claude', 'name': text(meta.get('agentType')) or 'Claude Code',
-            'parent': path.parent.parent.name if child else None, 'project': project,
-            'model': model, 'status': status, 'updated': updated, 'work': work.result(project)}
+            'parent': sub.parent.name if child else None, 'project': project,
+            'model': model, 'status': status, 'updated': updated, 'work': work.result(project, live=(status == 'running'))}
 
 
 def is_test_session(session_id):
@@ -597,7 +607,7 @@ def usage_snapshot(claude_home, projects_by_session, now):
         by_project, all_items = {}, []
         for key, state in _usage_files.items():
             path = Path(key)
-            project = state['project'] or (projects_by_session.get(path.parent.parent.name) if path.parent.name == 'subagents' else None) \
+            project = state['project'] or (projects_by_session.get(subagents_dir(path).parent.name) if subagents_dir(path) else None) \
                 or projects_by_session.get(path.stem)
             items = [item for item in state['items'].values() if item[0] >= earliest]
             all_items.extend(items)
@@ -675,6 +685,8 @@ def snapshot(home=None, now=None, include_processes=True, include_usage=True):
     for root, parser in sources:
         candidates = []
         for path in root.rglob('*.jsonl'):
+            if path.name == 'journal.jsonl' and parser is claude_session:  # a Workflow run's log, not a session
+                continue
             try:
                 updated = path.stat().st_mtime
             except OSError:
@@ -975,6 +987,23 @@ class MonitorHandler(BaseHTTPRequestHandler):
             # windows-bridge.ps1 pins the page origin to '/', so the unified UI lives there.
             body, content_type = read_file(APP_PAGE), 'text/html; charset=utf-8'
             headers = {'Content-Security-Policy': PAGE_CSP, 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY'}
+        elif match := re.fullmatch(r'/open/([\w-]{32})(\.js)?', route):
+            # The launcher opens the dashboard with a one-time ticket, so the control key is in no command line,
+            # URL or browser history. Only the script response, which uses the ticket up, carries the key.
+            tickets = getattr(self.server, 'tickets', {})
+            if (tickets.get(match[1], 0) < time.monotonic() or self.headers.get('Sec-Fetch-Site', 'none') not in ('none', 'same-origin')
+                    or not ipaddress.ip_address(self.client_address[0]).is_loopback):
+                self.send_error(404)
+                return
+            if not match[2]:
+                script = f'<script type="module" src="/open/{match[1]}.js"></script></body>'
+                body, content_type = read_file(APP_PAGE).replace(b'</body>', script.encode()), 'text/html; charset=utf-8'
+                headers = {'Content-Security-Policy': PAGE_CSP, 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY'}
+            else:
+                if not self.head_only:
+                    tickets.pop(match[1], None)
+                body, content_type = ("import {S} from '/static/core.js';\nhistory.replaceState(null, '', '/' + location.hash);\n"
+                                      f'S.key = {json.dumps(self.server.control_token)};\nS.refresh();\n').encode(), 'text/javascript; charset=utf-8'
         elif route in ('/legacy', '/dashboard-old'):
             # Legacy pages rely on inline scripts, so no script-blocking CSP here: only anti-framing.
             body, content_type = read_file(PAGE if route == '/legacy' else DASHBOARD), 'text/html; charset=utf-8'
@@ -1043,6 +1072,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
             if action == 'next':
                 now = time.time()
                 chat = data.get('chat', '')
+                # A bridge on the hidden desktop owns the app: it opens the chat it needs and can start new ones.
+                hidden = data.get('hidden') == 'yes'
+                can_create = hidden and data.get('new_chat') == 'ready'
                 labels = {session['chat'] for session in sessions}
                 matched = chat if chat in labels else ''
                 candidates = [label for label in data.get('available', '').split(',') if label in labels][:32]
@@ -1063,14 +1095,16 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self.server.visible_chats = seen_labels
                 self.server.bridge_issue = issue
                 self.server.bridge_seen = now
+                self.server.bridge_hidden = hidden
+                self.server.bridge_can_create = can_create
             visible = {session['id'] for session in all_sessions}
             desktop_jobs.share_plan_results(projects)
             visible_jobs = [job for job in desktop_jobs.jobs() if job['session_id'] in visible]
             desktop_jobs.collect_specs(self.server.inbox, visible_jobs, projects)
             if action == 'next':
-                manual = desktop_jobs.claim_manual_delivery(seen_labels) if not chat and issue in ('visible-unconfirmed', 'can-open') else None
+                manual = desktop_jobs.claim_manual_delivery(seen_labels) if not hidden and not chat and issue in ('visible-unconfirmed', 'can-open') else None
                 reply_chats = {session['id']: session['chat'] for session in sessions
-                               if session['chat'] in ([matched] if chat else seen_labels)}
+                               if session['chat'] in ([matched] if chat and not hidden else seen_labels)}
                 prompts = {job['id']: (job['session_id'], ' '.join(job['prompt'].split())) for job in visible_jobs
                            if job['status'] in ('sent', 'registered', 'uncertain')}
                 prompt_counts = Counter(prompts.values())
@@ -1078,26 +1112,38 @@ class MonitorHandler(BaseHTTPRequestHandler):
                             'prompt': job['prompt'] if prompt_counts[prompts[job['id']]] == 1 else ''}
                            for job in reversed(visible_jobs) if job['session_id'] in reply_chats
                            and job['status'] in ('sent', 'registered') and not job['reply']][:8]
-                return {'job': manual or desktop_jobs.claim_job([matched] if matched else (candidates if not chat else [])),
-                        'pendingReplies': pending}
+                if hidden:
+                    unseen = [session['chat'] for session in sessions if session['chat'] not in seen_labels] if can_create else []
+                    job = desktop_jobs.claim_job([matched, *candidates], unseen)
+                else:
+                    job = manual or desktop_jobs.claim_job([matched] if matched else (candidates if not chat else []))
+                if job:
+                    self.server.bridge_seen = now + 45   # busy sending: it asks again only after the delivery
+                return {'job': job, 'pendingReplies': pending}
             online = time.time() - self.server.bridge_seen < 12
             return {'jobs': [job for job in desktop_jobs.jobs() if job['session_id'] in visible],
                     'sessions': sessions, 'archivedSessions': [session for session in all_sessions if not session['is_primary']],
                     'projects': [{'name': name, 'path': path} for name, path in projects.items()],
                     'bridgeOnline': online, 'activeChat': self.server.active_chat if online else '',
                     'visibleChats': self.server.visible_chats if online else [],
-                    'bridgeIssue': self.server.bridge_issue if online else 'offline'}
+                    'bridgeIssue': self.server.bridge_issue if online else 'offline',
+                    'bridgeHidden': online and self.server.bridge_hidden,
+                    'bridgeCanCreate': online and self.server.bridge_can_create}
+        if action == 'ticket':
+            ticket = secrets.token_urlsafe(24)
+            self.server.tickets[ticket] = time.monotonic() + 60
+            return {'ticket': ticket}
         if action == 'new_session':
             if data['project'] not in projects:
                 raise ValueError('등록된 프로젝트를 선택하세요.')
-            return {'session': desktop_jobs.create_session(data['project'], data['title'])}
+            return {'session': desktop_jobs.new_chat(data['project'], data['title'])}
         if action == 'create':
             return {'job': desktop_jobs.create_job(data['session'], data['prompt'], projects, data.get('attachments'))}
         if action == 'attachments':
             return {'files': [{'name': file['name'], 'content': base64.b64encode(file['bytes']).decode('ascii')}
                               for file in desktop_jobs.delivery_files(data['job'])]}
         if action == 'send_current':
-            if time.time() - self.server.bridge_seen >= 12 or self.server.bridge_issue not in ('visible-unconfirmed', 'can-open'):
+            if time.time() - self.server.bridge_seen >= 12 or self.server.bridge_hidden or self.server.bridge_issue not in ('visible-unconfirmed', 'can-open'):
                 raise ValueError('ChatGPT 앱에서 대상 대화를 열고 브리지 상태를 확인하세요.')
             desktop_jobs.authorize_manual_delivery(data['job'], self.server.visible_chats)
             return {'ok': True}
@@ -1109,6 +1155,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
             return {'ok': True}
         if action == 'retry':
             desktop_jobs.retry_delivery(data['job'], projects)
+            return {'ok': True}
+        if action == 'copied':
+            desktop_jobs.mark_copied(data['job'], projects)
             return {'ok': True}
         if action == 'confirm':
             desktop_jobs.confirm_delivery(data['job'])
@@ -1200,6 +1249,8 @@ def main():
                 server.active_chat = ''
                 server.visible_chats = []
                 server.bridge_issue = 'offline'
+                server.bridge_hidden = server.bridge_can_create = False
+                server.tickets = {}
                 server.inbox = args.inbox.resolve()
                 server.inbox.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if args.control_key_stdin:

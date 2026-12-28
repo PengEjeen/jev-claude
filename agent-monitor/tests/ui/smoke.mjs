@@ -715,6 +715,12 @@ try {
       // chat composer against the real control actions (fake desktop_jobs DB in the seeded XDG_STATE_HOME)
       await openTab(page, 'chat'); await page.waitForTimeout(800);
       const draft = '초안 ' + Date.now();
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await page.evaluate(() => { window.opened = []; window.open = (url) => { window.opened.push(url); return {}; }; });
+      const opened = () => page.evaluate(() => window.opened.join());
+      const clip = () => page.evaluate(() => navigator.clipboard.readText());
+      const sendLabel = () => page.getByTestId('send-button').innerText();
+      R.check('chat: without the bridge the button opens ChatGPT and the app-only controls are gone', (await sendLabel()) === 'ChatGPT에서 열기' && !(await page.locator('.file-btn').isVisible()) && !(await page.locator('.bridge-line').isVisible()));
       await page.getByTestId('composer').locator('textarea').fill(draft);
       await settle(page); await settle(page); await settle(page);
       R.check('chat: composer draft survives 3 refresh cycles', (await page.getByTestId('composer').locator('textarea').inputValue()) === draft);
@@ -723,11 +729,27 @@ try {
       R.check('chat: the draft survives closing and reopening the panel', (await page.getByTestId('composer').locator('textarea').inputValue()) === draft);
       await page.getByTestId('composer').locator('textarea').press('Enter'); await page.waitForTimeout(1500);
       R.check('chat: Enter sends the message (appears in the transcript, composer cleared)', (await page.getByTestId('transcript').innerText()).includes(draft) && (await page.getByTestId('composer').locator('textarea').inputValue()) === '');
-      await page.getByTestId('composer').locator('input[type=file]').setInputFiles([{ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') }]);
+      R.check('chat: the first message is copied and opens one new ChatGPT tab', (await clip()) === draft && (await opened()) === 'https://chatgpt.com/');
+      await page.waitForTimeout(3200);
+      R.check('chat: the message waits for a pasted answer', (await sendLabel()) === '메시지 복사' && (await panelText(page)).includes('답변 붙여넣기'));
+      if (process.env.OUT_DIR) await page.screenshot({ path: process.env.OUT_DIR + '/chat-manual.png' });
+      await page.getByTestId('composer').locator('textarea').fill('둘째 메시지');
       await page.getByTestId('send-button').click(); await page.waitForTimeout(1500);
-      R.check('chat: a message with only an attachment is accepted', (await text(page)).includes('note.txt'));
+      R.check('chat: a later message is only copied, no second tab', (await clip()) === '둘째 메시지' && (await opened()) === 'https://chatgpt.com/');
       await selectProject(page, 'beta'); await openTab(page, 'chat'); await page.waitForTimeout(800);
       R.check('chat: beta transcript does not contain alpha messages', !(await panelText(page)).includes(draft));
+      // 새 채팅: a fresh conversation replaces the current one, which moves to the history
+      R.check('chat: 새 채팅 is off while the conversation is still unused', await page.getByTestId('new-chat').isDisabled());
+      const code = () => page.locator('.ch-pair code').innerText();
+      const before = await code();
+      await page.getByTestId('composer').locator('textarea').fill('옛 대화 메시지');
+      await page.getByTestId('composer').locator('textarea').press('Enter'); await page.waitForTimeout(1500);
+      await page.getByTestId('new-chat').click(); await page.waitForTimeout(200);
+      R.check('chat: 새 채팅 asks first', (await code()) === before && (await page.getByTestId('confirm-button').count()) === 1);
+      if (process.env.OUT_DIR) await page.screenshot({ path: process.env.OUT_DIR + '/new-chat.png' });
+      await page.getByTestId('confirm-button').click(); await page.waitForTimeout(1500);
+      R.check('chat: 새 채팅 connects a new conversation and empties the transcript', (await code()) !== before && !(await page.getByTestId('transcript').innerText()).includes('옛 대화 메시지'));
+      R.check('chat: the old conversation stays in the history', (await page.locator('.history').textContent()).includes('옛 대화 메시지'));
 
       // M2: control on -> off -> on -> off keeps the stop button and the read-only label in sync
       const inside2 = fakeAgentProcess(manifest, manifest.alpha); cleanup.push(() => inside2.kill());
@@ -796,6 +818,44 @@ try {
         await shot(page, 'gpt-' + want + '-1440');
       }
       await page.unroute('**/api/control');
+
+      // ChatGPT running hidden: no manual step, no attachments, and how to get the app back (state faked as above)
+      let hidden = {};
+      await page.route('**/api/control', async route => {
+        const body = route.request().postDataJSON() || {};
+        if (body.action !== 'state') return route.continue();
+        const r = await route.fetch(); const j = await r.json();
+        const session = j.sessions.find(x => x.project === 'alpha');
+        Object.assign(j, { bridgeOnline: true, bridgeHidden: true, bridgeCanCreate: hidden.canCreate, bridgeIssue: hidden.linked ? 'paired' : 'chat-unidentified',
+          activeChat: hidden.linked ? session.chat : '', visibleChats: hidden.linked ? [session.chat] : [],
+          jobs: (hidden.jobs || []).map((job, i) => ({ id: 'h' + i, session_id: session.id, reply: null, attachments: [], ...job })) });
+        route.fulfill({ response: r, json: j });
+      });
+      await selectProject(page, 'alpha'); await openTab(page, 'chat');
+      const show = async (state) => { hidden = state; await settle(page); await settle(page); await page.waitForTimeout(700); return panelText(page); };
+      let seen = await show({ canCreate: true });
+      const manualBits = async () => [await page.locator('.file-btn').isVisible(), await page.getByRole('button', { name: '연결 이름 복사' }).isVisible()];
+      R.check('hidden: a new conversation says the first message creates the chat, with no manual step', /첫 메시지를 보내면 ChatGPT에 새 대화를 만들어/.test(seen)
+        && (await page.getByTestId('send-button').innerText()) === '전송' && (await manualBits()).every(v => !v), seen.slice(0, 300));
+      R.check('hidden: the page says ChatGPT runs hidden and how to get it back', /화면에 띄우지 않고 실행 중/.test(seen) && /Ctrl\+C/.test(seen));
+      R.check('hidden: the page says attachments are off', /파일을 첨부할 수 없습니다/.test(seen));
+      if (process.env.OUT_DIR) await page.screenshot({ path: process.env.OUT_DIR + '/chat-hidden.png' });
+      seen = await show({ canCreate: true, linked: true, jobs: [{ status: 'sent', prompt: '질문', reply: '자동 답변' }, { status: 'waiting', prompt: '다음', detail: '입력창에 초안이 있습니다.' }] });
+      R.check('hidden: a connected chat shows the answer and why a message waits', /연결됨/.test(seen) && /자동 답변/.test(seen) && /입력창에 초안이 있습니다/.test(seen) && (await manualBits()).every(v => !v));
+      seen = await show({ canCreate: true, jobs: [{ status: 'sent', prompt: '질문' }] });
+      R.check('hidden: a chat that was lost offers its name again', /대화 연결 필요/.test(seen) && (await manualBits())[1]);
+      await page.unroute('**/api/control');
+      await page.keyboard.press('Escape'); await closeMenu(page);
+
+      // the launcher's one-time link connects without the key ever being in the address
+      const { ticket } = await (await post({ action: 'ticket' }, { 'X-JEV-Control': CONTROL_KEY })).json();
+      const p3 = await newPage(browser, VIEWPORTS.desktop);
+      const urls = []; p3.page.on('framenavigated', frame => urls.push(frame.url()));
+      await p3.page.goto(ctl.url + '/open/' + ticket); await settle(p3.page); await p3.page.waitForTimeout(1500);
+      R.check('ticket link: 조작 가능 without the key in any URL', /조작 가능/.test(await p3.page.getByTestId('control-mode').innerText()) && !urls.join().includes(CONTROL_KEY)
+        && new URL(p3.page.url()).pathname === '/', p3.page.url());
+      R.check('ticket link: no console problems', p3.problems.length === 0, p3.problems.join(' | '));
+      await p3.context.close();
 
       // #control= set after load is consumed and stripped
       const p2 = await newPage(browser, VIEWPORTS.desktop);

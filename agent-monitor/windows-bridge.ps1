@@ -7,6 +7,8 @@
     [Security.SecureString]$ControlKey,
     # Attachments still need focus and a paste, so they wait until no keyboard or mouse input for this long.
     [int]$AttachmentIdleSeconds = 120,
+    # The launcher writes the control key to stdin, so it is in no command line, file or log.
+    [switch]$KeyFromStdin,
     [switch]$Inspect
 )
 
@@ -47,8 +49,26 @@ public static class JevDesktopInput {
         if (!GetLastInputInfo(ref info)) return 0;
         return unchecked((uint)Environment.TickCount - info.Time) / 1000.0;
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint thread);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder text, int size, out int needed);
+
+    public static string DesktopName() {
+        System.Text.StringBuilder name = new System.Text.StringBuilder(256);
+        int needed;
+        return GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, name, 512, out needed) ? name.ToString() : "";
+    }
 }
 '@
+# On the launcher's hidden desktop the app is the bridge's own: it may switch chats, start new ones and move
+# focus there. On the user's desktop (or when unknown) none of that is allowed.
+$Hidden = [JevDesktopInput]::DesktopName() -notin @('', 'Default')
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Run with powershell.exe -STA.'
 }
@@ -63,6 +83,8 @@ function Find-ChatWindow {
     ) | Where-Object {
         try {
             if ($_.Current.IsOffscreen) { return $false }
+            # The process also owns input-indicator overlays and, while starting, unnamed windows.
+            if ($_.Current.ClassName -notmatch '^Chrome_WidgetWin_' -or -not $_.Current.Name) { return $false }
             $process = Get-Process -Id $_.Current.ProcessId -ErrorAction Stop
             return $process.ProcessName -match '^ChatGPT$'
         } catch { return $false }
@@ -84,7 +106,7 @@ $script:ReplyUserControls = @{}
 function Test-EditableInput($element) {
     if ($null -eq $element -or $element.Current.IsOffscreen -or -not $element.Current.IsEnabled -or -not $element.Current.IsKeyboardFocusable) { return $false }
     if ($element.Current.IsPassword) { return $false }
-    if ($element.Current.Name -match '(?i)search|find|rename|검색|찾기|이름 바꾸기') { return $false }
+    if ($element.Current.Name -match '(?i)search|find|rename|^chat title$|검색|찾기|이름 바꾸기|^채팅 제목$') { return $false }
     $value = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
         return (-not $value.Current.IsReadOnly)
@@ -109,7 +131,8 @@ function Get-ComposerCandidates($window) {
             }
             if ($id -match '^(?i:prompt[-_]?textarea|chat[-_]?input|composer(?:[-_](?:input|textarea|editor))?)$') {
                 [PSCustomObject]@{ Element = $element; Rank = 4 }
-            } elseif ($name -match '^(?i:Message(?: ChatGPT)?|Ask anything|Type (?:a|your) message|Send a message|ChatGPT에게 메시지 보내기|메시지 보내기|메시지 입력|무엇이든 물어보세요)[.!…\s]*$') {
+            } elseif ([string]$element.Current.ClassName -match '(?:^|\s)ProseMirror(?:\s|$)' -or
+                $name -match '^(?i:Message(?: ChatGPT)?|Ask anything|Type (?:a|your) message|Send a message|ChatGPT에게 메시지 보내기|메시지 보내기|메시지 입력|무엇이든 물어보세요)[.!…\s]*$') {
                 [PSCustomObject]@{ Element = $element; Rank = 3 }
             } elseif ([string](Read-UiProperty $element 30101) -eq 'textbox' -and
                 [string](Read-UiProperty $element 30102) -match '(?:^|;)\s*(?:aria-)?multiline=true\s*(?:;|$)') {
@@ -344,7 +367,8 @@ function Get-ChatCandidates($window) {
         [System.Windows.Automation.ControlType]::Hyperlink)) {
         foreach ($element in (Elements $window $kind)) {
             $labels = [regex]::Matches([string]$element.Current.Name, '(?<![A-Za-z0-9])JEV-[a-f0-9]{12}(?![A-Za-z0-9])')
-            if ($labels.Count -ne 1 -or $element.Current.IsOffscreen) { continue }
+            # A chat scrolled out of the sidebar can still be opened, which is only done on the hidden desktop.
+            if ($labels.Count -ne 1 -or ($element.Current.IsOffscreen -and -not $Hidden)) { continue }
             $selected = $null
             $evidence = ''
             if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selected) -and
@@ -404,7 +428,7 @@ function Test-ChatIsGenerating($window) {
     foreach ($button in (Elements $window ([System.Windows.Automation.ControlType]::Button))) {
         if (-not $button.Current.IsOffscreen -and $button.Current.IsEnabled -and
             ($button.Current.AutomationId -in @('stop-button', 'composer-stop-button') -or
-             $button.Current.Name -in @('Stop generating', 'Stop streaming', '생성 중지', '응답 중지', '응답 생성 중지'))) { return $true }
+             $button.Current.Name -in @('Stop', 'Stop generating', 'Stop streaming', '중지', '생성 중지', '응답 중지', '응답 생성 중지'))) { return $true }
     }
     return $false
 }
@@ -547,8 +571,17 @@ function Get-ReplyTurns($controls) {
 }
 
 function Test-TurnPrompt($turn, [string]$prompt) {
-    $expected = ($prompt -replace '\s+', ' ').Trim()
-    return ($expected -and ($turn.Parts -ccontains $expected -or ($turn.Parts -join ' ') -ceq $expected))
+    # The app splits a message into several texts (at quotes, for example), so all whitespace is ignored. The
+    # texts must be the whole prompt: from right after the hidden 'You said:' label to the end of the turn.
+    $expected = $prompt -replace '\s', ''
+    if (-not $expected) { return $false }
+    $parts = @($turn.Parts)
+    $tail = ''
+    for ($index = $parts.Count - 1; $index -ge 0 -and $tail.Length -lt $expected.Length; $index--) {
+        $tail = ($parts[$index] -replace '\s', '') + $tail
+        if ($tail -ceq $expected -and ($index -eq 0 -or $parts[$index - 1] -match '[:：]\s*$')) { return $true }
+    }
+    return $false
 }
 
 function Find-ReplyCopy($turns, $pending, $activeChat) {
@@ -760,6 +793,143 @@ function Get-AttachmentDeferral([double]$idleSeconds, [int]$threshold) {
     return @{ outcome = 'waiting'; detail = ('첨부 파일은 붙여넣기가 필요해 키보드·마우스 입력이 {0}초 동안 없을 때 전송합니다. 그전에는 창이나 초점을 가져오지 않습니다.' -f $threshold) }
 }
 
+function Close-AppDialog($window) {
+    # A promotion can cover the whole page. Only its close button is ever pressed.
+    $buttons = @(Elements $window ([System.Windows.Automation.ControlType]::Button) | Where-Object {
+        -not $_.Current.IsOffscreen -and $_.Current.Name -in @('Close dialog', '대화 상자 닫기') })
+    if ($buttons.Count -ne 1) { return }
+    $invoke = Get-InvokePattern $buttons[0]
+    if ($null -ne $invoke) { $invoke.Invoke(); Start-Sleep -Milliseconds 700 }
+}
+
+function Find-NewChatButton($window) {
+    # The sidebar shows it on hover only, so it is offscreen for UI Automation but still works.
+    $buttons = @(Elements $window ([System.Windows.Automation.ControlType]::Button) | Where-Object {
+        $_.Current.IsEnabled -and
+        $_.Current.Name -in @('Start a new chat outside of any project', 'New chat outside a project', '프로젝트에 속하지 않은 새 채팅 시작') })
+    if ($buttons.Count -eq 1) { return $buttons[0] }
+}
+
+function Test-AppReady($window) {
+    # After a start the sidebar's buttons come seconds before the page and the list of chats.
+    return ($null -ne (Find-NewChatButton $window) -and @(Elements $window ([System.Windows.Automation.ControlType]::Edit)).Count -gt 0)
+}
+
+function Get-OpenChatTitle($window) {
+    $documents = @(Elements $window ([System.Windows.Automation.ControlType]::Document) | Where-Object { -not $_.Current.IsOffscreen })
+    if ($documents.Count -eq 1) { return ([string]$documents[0].Current.Name).Trim() }
+    return ''
+}
+
+function Test-NewChatPage($window) {
+    # An empty new chat: the app's own title and not one message. Anything else may be an existing chat.
+    return ((Get-OpenChatTitle $window) -ceq 'ChatGPT' -and
+        @(Get-ReplyControls $window | Where-Object Kind -ne 'text').Count -eq 0)
+}
+
+function Open-NewChat($window) {
+    # Opens the empty page only: the app creates the chat when its first message is sent.
+    if (Test-ChatIsGenerating $window) { return $false }
+    $invoke = Get-InvokePattern (Find-NewChatButton $window)
+    if ($null -eq $invoke) { return $false }
+    $invoke.Invoke()
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        Start-Sleep -Milliseconds 500
+        if (Test-NewChatPage $window) { return $true }
+    }
+    return $false
+}
+
+function Open-ListedChat($window, $item) {
+    # Hidden desktop only: true once the app itself names the chat as the open one.
+    if ($null -eq $item -or $item.Action -is [string]) { return $false }
+    if ($item.Priority -eq 2) { $item.Action.Select() } else { $item.Action.Invoke() }
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        Start-Sleep -Milliseconds 400
+        if ((Get-ActiveChat $window) -ceq $item.Label) { return $true }
+    }
+    return $false
+}
+
+function Test-OwnNewChat($window, $link) {
+    # The open chat is the one just created only if its single message is the whole prompt that was sent.
+    $turns = @(Get-ReplyTurns @(Get-ReplyControls $window))
+    return ($turns.Count -eq 1 -and (Test-TurnPrompt $turns[0] $link.prompt))
+}
+
+function Set-OpenChatName($window, [string]$name) {
+    # The app saves the title when its field loses focus, so focus moves to the composer: hidden desktop only.
+    if (-not $Hidden) { throw 'Chats are renamed only on the hidden desktop.' }
+    $title = Get-OpenChatTitle $window
+    if (-not $title -or $title -ceq 'ChatGPT') { return $false }
+    $findField = { @(Elements $window ([System.Windows.Automation.ControlType]::Edit) | Where-Object { $_.Current.Name -in @('Chat title', '채팅 제목') }) }
+    $field = @(& $findField)
+    if (-not $field.Count) {
+        $menu = @(foreach ($button in (Elements $window ([System.Windows.Automation.ControlType]::Button))) {
+            $pattern = $null
+            if (([string]$button.Current.Name).Trim() -ceq $title -and
+                $button.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) { $pattern }
+        })
+        if ($menu.Count -ne 1) { return $false }
+        $menu[0].Expand()
+        Start-Sleep -Milliseconds 700
+        $rename = @(Elements $window ([System.Windows.Automation.ControlType]::MenuItem) | Where-Object {
+            $_.Current.IsEnabled -and $_.Current.Name -in @('Rename', 'Rename chat', '이름 변경', '이름 바꾸기') })
+        $invoke = if ($rename.Count -eq 1) { Get-InvokePattern $rename[0] }
+        if ($null -eq $invoke) { $menu[0].Collapse(); return $false }
+        $invoke.Invoke()
+        for ($attempt = 0; $attempt -lt 6 -and -not $field.Count; $attempt++) { Start-Sleep -Milliseconds 300; $field = @(& $findField) }
+    }
+    if ($field.Count -ne 1) { return $false }
+    Set-ComposerValue $field[0] $name
+    Start-Sleep -Milliseconds 300
+    (Find-Composer $window).SetFocus()
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        Start-Sleep -Milliseconds 400
+        if ((Get-OpenChatTitle $window) -ceq $name) { return $true }
+    }
+    return $false
+}
+
+function Connect-NewChat($window) {
+    # Names the chat created for $script:CreatedChat after its JEV label. The bridge opens no other chat until this
+    # is settled, so the open page can only be that chat, and the page is checked again on every try.
+    $link = $script:CreatedChat
+    $own = Test-OwnNewChat $window $link
+    if ($own -and $link.outcome -eq 'uncertain') {
+        $link.outcome = 'sent'
+        try { Control @{action = 'delivery'; job = $link.id; outcome = 'sent'; detail = '새 ChatGPT 대화에서 보낸 메시지를 확인했습니다.'} | Out-Null }
+        catch { Write-Warning $_.Exception.Message }
+    }
+    $generating = Test-ChatIsGenerating $window
+    if (-not $generating) { $link.tries++ }
+    if ((Get-ActiveChat $window) -ceq $link.chat) {
+        # The app titles a new chat by itself while it answers, which can replace the label, so this is settled
+        # after the answer, or after a while when no answer comes.
+        $answered = $own -and @(Get-ReplyTurns @(Get-ReplyControls $window))[0].Reply
+        if (-not $generating -and ($answered -or $link.tries -gt 10)) { $script:CreatedChat = $null }
+        return
+    }
+    if ($link.tries -gt 30) {
+        $script:CreatedChat = $null
+        Write-Warning ('The new chat could not be named ' + $link.chat + '. Rename it in ChatGPT to connect it.')
+        return
+    }
+    if ($own) { [void](Set-OpenChatName $window $link.chat) }
+}
+
+function Open-NextPendingChat($window, $candidates, [string]$chat, $pendingReplies) {
+    # One chat is open at a time, so visit the others that still owe an answer, least recently visited first.
+    if ([DateTime]::UtcNow -lt $script:NextVisit) { return }
+    $waiting = @($pendingReplies | ForEach-Object { $_.chat })
+    $next = @(Get-OpenableChats $candidates | Where-Object { $_.Label -cne $chat -and $waiting -ccontains $_.Label } |
+        Sort-Object { [long]$script:Visited[$_.Label] })
+    if (-not $next.Count) { return }
+    $script:NextVisit = [DateTime]::UtcNow.AddSeconds(6)
+    $script:Visited[$next[0].Label] = [DateTime]::UtcNow.Ticks
+    [void](Open-ListedChat $window $next[0])
+}
+
 function Send-PlanningJob($job) {
     # Text-only messages never take the foreground, move focus, send keystrokes or touch the clipboard.
     $window = Find-ChatWindow
@@ -767,6 +937,10 @@ function Send-PlanningJob($job) {
     if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern) -and
         $windowPattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
         return @{outcome = 'waiting'; detail = 'ChatGPT 창이 최소화되어 있습니다. 창을 복원하지 않고 다시 표시될 때 전송합니다.'}
+    }
+    if ($job.has_attachments -and $Hidden) {
+        # Pasting needs the clipboard, which every desktop shares with the user.
+        return @{outcome = 'failed'; detail = 'ChatGPT를 숨겨서 실행하는 동안에는 파일을 첨부할 수 없습니다. 파일 없이 다시 보내세요.'}
     }
     if ($job.has_attachments) {
         $deferral = Get-AttachmentDeferral ([JevDesktopInput]::IdleSeconds()) $AttachmentIdleSeconds
@@ -776,7 +950,16 @@ function Send-PlanningJob($job) {
     $active = Select-ActiveChat $candidates
     $opened = $false
     $confirmedByUser = [bool]$job.use_current_chat -and -not $active -and (@($candidates | Where-Object Label -CEQ $job.chat).Count -gt 0)
-    if ($active -cne $job.chat -and -not $confirmedByUser) {
+    if ($job.new_chat) {
+        if (-not $Hidden -or -not (Open-NewChat $window)) { return @{outcome = 'waiting'; detail = '빈 새 채팅을 열 수 있을 때 전송합니다.'} }
+        $opened = $true
+    } elseif ($Hidden -and $active -cne $job.chat) {
+        if (Test-ChatIsGenerating $window) { return @{outcome = 'waiting'; detail = 'ChatGPT가 다른 대화의 답변을 작성 중입니다.'} }
+        $targetChat = @(Get-OpenableChats $candidates | Where-Object Label -CEQ $job.chat)
+        if ($targetChat.Count -ne 1 -or -not (Open-ListedChat $window $targetChat[0])) {
+            return @{outcome = 'waiting'; detail = '연결한 대화를 안전하게 열 수 있을 때 전송합니다.'}
+        }
+    } elseif ($active -cne $job.chat -and -not $confirmedByUser) {
         $targetChat = @(Get-OpenableChats $candidates | Where-Object Label -CEQ $job.chat)
         if ($active -or $targetChat.Count -ne 1) { return @{outcome = 'waiting'; detail = '연결한 대화를 안전하게 열 수 있을 때 전송합니다.'} }
         $item = $targetChat[0]
@@ -884,6 +1067,9 @@ function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirme
     if (($active -and $active -cne $job.chat) -or (-not $active -and -not ($opened -or $confirmedByUser))) {
         Stop-OwnDraft $window $composer $message 'The ChatGPT conversation changed before delivery.'
     }
+    if ($job.new_chat -and -not (Test-NewChatPage $window)) {
+        Stop-OwnDraft $window $composer $message 'The new chat was no longer empty before delivery.'
+    }
     if ($requireFocus -and -not (Test-ComposerFocus $window $composer)) {
         Stop-OwnDraft $window $composer $message 'Keyboard focus left the ChatGPT composer before delivery.'
     }
@@ -914,7 +1100,8 @@ function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirme
     try { Invoke-SendControl $invoke } catch {
         return @{ outcome = 'uncertain'; detail = '전송 버튼 호출 결과를 확인하지 못했습니다. 앱에서 메시지를 확인하세요.' }
     }
-    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+    $attempts = if ($job.new_chat) { 24 } else { 8 }   # the app also has to create the chat
+    for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
         Start-Sleep -Milliseconds 250
         try {
             $currentComposer = Find-Composer $window $job.chat $confirmedByUser
@@ -941,9 +1128,21 @@ function Submit-ChatDraft($job, $window, $composer, $message, $opened, $confirme
     return @{ outcome = 'uncertain'; detail = '전송 뒤 입력창이 비워졌는지 확인하지 못했습니다. 앱에서 메시지를 확인하세요.' }
 }
 
+if ($Hidden) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }   # the launcher reads this through a pipe
+if ($KeyFromStdin) {
+    $ControlKey = ConvertTo-SecureString -String ([Console]::In.ReadLine()) -AsPlainText -Force
+}
+
 if ($Inspect) {
-    Write-Host 'Click the ChatGPT message field within 5 seconds.'
-    Start-Sleep -Seconds 5
+    if ($Hidden) {
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            Start-Sleep -Seconds 1
+            try { $window = Find-ChatWindow; Close-AppDialog $window; if (Test-AppReady $window) { Start-Sleep -Seconds 2; break } } catch { }
+        }
+    } else {
+        Write-Host 'Click the ChatGPT message field within 5 seconds.'
+        Start-Sleep -Seconds 5
+    }
     $window = Find-ChatWindow
     Write-Host ('Paired chat visible to bridge: ' + (Get-ActiveChat $window))
     Get-ChatCandidates $window | Select-Object Label, Evidence, Priority | Format-Table -AutoSize
@@ -958,12 +1157,12 @@ if ($Inspect) {
     } | Format-Table -AutoSize
     $replyKinds = @(Get-ReplyControls $window | Select-Object -Last 20 -ExpandProperty Kind)
     Write-Host ('Reply controls: ' + ($replyKinds -join ' -> '))
-    foreach ($type in @([System.Windows.Automation.ControlType]::Edit, [System.Windows.Automation.ControlType]::Button)) {
+    @(foreach ($type in @([System.Windows.Automation.ControlType]::Edit, [System.Windows.Automation.ControlType]::Button)) {
         Elements $window $type | Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object {
             [PSCustomObject]@{ Type = $type.ProgrammaticName; AutomationId = $_.Current.AutomationId;
                 Label = if ($type -eq [System.Windows.Automation.ControlType]::Button) { $_.Current.Name } else { '(input)' } }
         }
-    }
+    }) | Format-Table -AutoSize
     exit
 }
 
@@ -974,33 +1173,50 @@ function Control($data) {
     return Invoke-RestMethod -Uri ($Url.TrimEnd('/') + '/api/control') -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $body -TimeoutSec 8
 }
 
+$script:CreatedChat = $null
+$script:Visited = @{}
+$script:NextVisit = [DateTime]::MinValue
 Write-Host 'ChatGPT desktop bridge running. Ctrl+C to stop.'
 while ($true) {
     try {
         $chat = ''
         $available = ''
         $visible = ''
+        $canCreate = ''
         $issue = 'chat-unidentified'
         try { $window = Find-ChatWindow } catch { $issue = 'no-window' }
         if ($issue -ne 'no-window') {
             try {
+                if ($Hidden) {
+                    Close-AppDialog $window
+                    if ($script:CreatedChat) { Connect-NewChat $window }
+                    if (-not $script:CreatedChat -and (Test-AppReady $window)) { $canCreate = 'ready' }
+                }
                 $candidates = @(Get-ChatCandidates $window)
                 $chat = Select-ActiveChat $candidates
                 $visible = @($candidates | Select-Object -ExpandProperty Label -Unique) -join ','
                 try { Remember-FocusedComposer $window $chat ($visible -split ',') } catch { }
-                $available = @(Get-OpenableChats $candidates | Select-Object -ExpandProperty Label) -join ','
+                # Until a new chat is connected nothing else is claimed: opening another chat would lose it.
+                if (-not $script:CreatedChat) { $available = @(Get-OpenableChats $candidates | Select-Object -ExpandProperty Label) -join ',' }
                 if (-not $chat -and $candidates.Count) { $issue = 'visible-unconfirmed' }
-            } catch { $issue = 'scan-error' }
+            } catch { $issue = 'scan-error'; $canCreate = '' }
         }
-        $response = Control @{action = 'next'; chat = [string]$chat; available = $available; visible = $visible; issue = $issue}
+        $response = Control @{action = 'next'; chat = [string]$chat; available = $available; visible = $visible; issue = $issue
+            hidden = $(if ($Hidden) { 'yes' } else { '' }); new_chat = $canCreate}
         if ($issue -notin @('no-window', 'scan-error') -and $response.pendingReplies -and -not (Test-ChatIsGenerating $window)) {
             Sync-PendingReplies $window $chat $response.pendingReplies
         }
         if ($null -ne $response.job) {
             try { $result = Send-PlanningJob $response.job }
             catch { $result = @{outcome = 'failed'; detail = $_.Exception.Message} }
+            if ($response.job.new_chat -and $result.outcome -in @('sent', 'uncertain')) {
+                # Kept before reporting: a lost report must not lose the chat.
+                $script:CreatedChat = @{ id = $response.job.id; chat = $response.job.chat; prompt = $response.job.prompt; outcome = $result.outcome; tries = 0 }
+            }
             Control @{action = 'delivery'; job = $response.job.id; outcome = $result.outcome; detail = $result.detail} | Out-Null
             Write-Host ($response.job.id + ' ' + $result.outcome)
+        } elseif ($Hidden -and -not $script:CreatedChat -and $response.pendingReplies -and -not (Test-ChatIsGenerating $window)) {
+            Open-NextPendingChat $window $candidates $chat $response.pendingReplies
         }
     } catch {
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 403) { throw 'Local control key or loopback connection was rejected.' }

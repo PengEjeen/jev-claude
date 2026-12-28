@@ -82,6 +82,14 @@ def decode_attachments(files):
     return attachments
 
 
+def insert_session(connection, project, title):
+    session = str(uuid.uuid4())
+    chat = f"JEV-{session.replace('-', '')[:12]}"
+    connection.execute('INSERT INTO desktop_sessions VALUES (?, ?, ?, ?, ?)',
+                       (session, project, title, chat, time.time()))
+    return session
+
+
 def ensure_project_session(connection, project, title):
     row = connection.execute('SELECT session_id FROM desktop_project_sessions WHERE project = ?', (project,)).fetchone()
     if row:
@@ -92,21 +100,41 @@ def ensure_project_session(connection, project, title):
         WHERE s.project = ? GROUP BY s.id
         ORDER BY MAX(CASE WHEN j.status IN ('sent', 'registered') THEN j.updated END) DESC,
                  MAX(j.updated) DESC, s.created DESC, s.id LIMIT 1''', (project,)).fetchone()
-    if existing:
-        session = existing['id']
-    else:
-        session = str(uuid.uuid4())
-        chat = f"JEV-{session.replace('-', '')[:12]}"
-        connection.execute('INSERT INTO desktop_sessions VALUES (?, ?, ?, ?, ?)',
-                           (session, project, title, chat, time.time()))
+    session = existing['id'] if existing else insert_session(connection, project, title)
     connection.execute('INSERT INTO desktop_project_sessions VALUES (?, ?)', (project, session))
     return session
 
 
-def create_session(project, title):
+def session_title(title):
     title = title.strip()
     if not 1 <= len(title) <= 140:
         raise ValueError('대화 제목은 1~140자로 입력하세요.')
+    return title
+
+
+def new_chat(project, title):
+    """Give the project a new primary conversation; the current one stays readable as an archived one."""
+    title = session_title(title)
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        current = ensure_project_session(connection, project, title)
+        states = {row['status'] for row in connection.execute('''SELECT j.status FROM desktop_jobs j
+            JOIN desktop_turns t ON t.job_id = j.id WHERE t.session_id = ?''', (current,))}
+        if not states:
+            return current
+        if 'sending' in states:
+            raise ValueError('메시지를 보내는 중입니다. 전송이 끝난 뒤 새 채팅을 만드세요.')
+        connection.execute('''UPDATE desktop_jobs SET status = 'failed', updated = ?, detail = ?
+            WHERE status = 'waiting' AND id IN (SELECT job_id FROM desktop_turns WHERE session_id = ?)''',
+            (time.time(), '새 채팅을 만들어 보내지 않았습니다.', current))
+        session = insert_session(connection, project, title)
+        connection.execute('UPDATE desktop_project_sessions SET session_id = ? WHERE project = ?', (session, project))
+        return session
+
+
+def create_session(project, title):
+    title = session_title(title)
     with database() as connection:
         table(connection)
         connection.execute('BEGIN IMMEDIATE')
@@ -208,27 +236,32 @@ def delivery_files(job):
             JOIN desktop_jobs j ON j.id = a.job_id WHERE a.job_id = ? AND j.status = 'sending' ORDER BY a.rowid''', (job,))]
 
 
-def claim_job(chats):
+def claim_job(chats, unseen=()):
+    """The oldest message for one of chats, or the first message of an unseen chat: one that nothing was ever sent
+    to and that the app does not show, which the bridge has to create (new_chat)."""
     targets = tuple(dict.fromkeys(chat for chat in chats if re.fullmatch(r'JEV-[a-f0-9]{12}', chat)))
-    if not targets:
+    unseen = tuple(chat for chat in unseen if chat not in targets)
+    if not targets and not unseen:
         return None
     with database() as connection:
         table(connection)
         connection.execute('BEGIN IMMEDIATE')
-        slots = ','.join('?' for _ in targets)
+        slots, new_slots = (','.join('?' for _ in group) for group in (targets, unseen))
         row = connection.execute(f'''SELECT j.id, j.prompt, s.chat, s.id AS session_id,
             EXISTS (SELECT 1 FROM desktop_attachments a WHERE a.job_id = j.id) AS has_attachments
             FROM desktop_jobs j JOIN desktop_turns t ON t.job_id = j.id
             JOIN desktop_sessions s ON s.id = t.session_id
             JOIN desktop_project_sessions b ON b.session_id = s.id
-            WHERE j.status = 'waiting' AND s.chat IN ({slots})
+            WHERE j.status = 'waiting' AND (s.chat IN ({slots}) OR (s.chat IN ({new_slots})
+              AND NOT EXISTS (SELECT 1 FROM desktop_turns other JOIN desktop_jobs prior ON prior.id = other.job_id
+                              WHERE other.session_id = s.id AND prior.status IN ('sent', 'registered'))))
               AND NOT EXISTS (SELECT 1 FROM desktop_turns other JOIN desktop_jobs prior ON prior.id = other.job_id
                               WHERE other.session_id = s.id AND prior.status IN ('sending', 'uncertain'))
-            ORDER BY j.rowid LIMIT 1''', targets).fetchone()
+            ORDER BY j.rowid LIMIT 1''', targets + unseen).fetchone()
         if not row:
             return None
         connection.execute("UPDATE desktop_jobs SET status = 'sending', updated = ? WHERE id = ?", (time.time(), row['id']))
-        return dict(row)
+        return dict(row) if row['chat'] in targets else {**dict(row), 'new_chat': True}
 
 
 def authorize_manual_delivery(job, visible_chats):
@@ -274,8 +307,10 @@ def finish_delivery(job, outcome, detail):
         raise ValueError('Invalid delivery outcome.')
     with database() as connection:
         table(connection)
+        # The bridge may later find the message it was unsure about in the chat: only 'sent' settles 'uncertain'.
         result = connection.execute('''UPDATE desktop_jobs SET status = ?, detail = ?, updated = ?
-            WHERE id = ? AND status = 'sending' ''', (outcome, detail[:180], time.time(), job))
+            WHERE id = ? AND (status = 'sending' OR (status = 'uncertain' AND ? = 'sent'))''',
+            (outcome, detail[:180], time.time(), job, outcome))
         if result.rowcount != 1:
             raise ValueError('처리 중인 전송이 없습니다.')
 
@@ -301,6 +336,21 @@ def confirm_delivery(job):
             WHERE id = ? AND status = 'uncertain' ''', (time.time(), '사용자가 앱에서 실제 전송을 확인했습니다.', job))
         if result.rowcount != 1:
             raise ValueError('확인이 필요한 전송이 없습니다.')
+
+
+def mark_copied(job, projects):
+    """The user copied the message to paste it into ChatGPT themselves; the bridge must not send it again."""
+    with database() as connection:
+        table(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        row = connection.execute('''SELECT j.project FROM desktop_jobs j
+            JOIN desktop_turns t ON t.job_id = j.id
+            JOIN desktop_project_sessions b ON b.session_id = t.session_id
+            WHERE j.id = ? AND j.status IN ('waiting', 'failed')''', (job,)).fetchone()
+        if not row or row['project'] not in projects:
+            raise ValueError('아직 보내지 않은 메시지만 복사해 보낼 수 있습니다.')
+        connection.execute("UPDATE desktop_jobs SET status = 'sent', updated = ?, detail = ? WHERE id = ?",
+                           (time.time(), '사용자가 메시지를 복사해 ChatGPT에 직접 보냅니다.', job))
 
 
 def save_reply(job, reply, idempotent=False):

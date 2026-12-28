@@ -63,7 +63,7 @@ class WorkCase(unittest.TestCase):
             self.tool('Edit', 20, file_path=str(self.project / 'src' / 'login.ts')),
         ])
         work = self.sessions()['s1']['work']
-        self.assertEqual(work['title'], '로그인 화면 수정')
+        self.assertEqual(work['title'], '로그인 화면 고쳐줘')   # the early automatic title yields to what is being asked now
         self.assertEqual(work['request'], '로그인 화면 고쳐줘')
         self.assertEqual(work['note'], '원인을 찾고 있습니다.')
         self.assertAlmostEqual(work['since'], self.now - 90, delta=1)
@@ -108,7 +108,7 @@ class WorkCase(unittest.TestCase):
         wrapper = '[JEV-WF] Call the Workflow tool exactly once with name "jev-fanout" and args {"requestFile":"%s"}. When'
         self.write([self.rec('user', wrapper % '.jev/requests/r-1.md', 50, cwd=self.project), {'type': 'ai-title', 'aiTitle': 'JEV-WF fanout workflow run'}])
         work = self.sessions()['s1']['work']
-        self.assertEqual((work['title'], work['request']), ('', '결제 페이지를 고쳐줘'))
+        self.assertEqual((work['title'], work['request']), ('결제 페이지를 고쳐줘', '결제 페이지를 고쳐줘'))   # not the wrapper's title
         (self.home / 'secret.md').write_text('PRIVATE')
         for bad in ('.jev/requests/../../../secret.md', '../secret.md', '/etc/passwd', '.jev/requests/none.md'):
             self.write([self.rec('user', wrapper % bad, 50)])
@@ -153,11 +153,80 @@ class WorkCase(unittest.TestCase):
     def say(self, ago):
         return self.rec('assistant', [{'type': 'text', 'text': 'ok'}], ago)
 
-    def test_task_prefers_the_title_and_fits_sixteen_characters(self):
+    def test_task_is_named_by_the_request_and_fits_sixteen_characters(self):
         self.write([self.rec('user', '결제 버튼 고쳐줘', 50), {'type': 'ai-title', 'aiTitle': '로그인 화면 수정'}])
-        self.assertEqual(self.sessions()['s1']['work']['task'], '로그인 화면 수정')
-        self.write([self.rec('user', 'a', 50), {'type': 'ai-title', 'aiTitle': 'Refactor the payment retry queue'}])
-        self.assertEqual(self.sessions()['s1']['work']['task'], 'Refactor the…')
+        self.assertEqual(self.sessions()['s1']['work']['task'], '결제 버튼 고쳐줘')
+        self.write([self.rec('user', '안녕!', 50), {'type': 'ai-title', 'aiTitle': 'Refactor the payment retry queue'}])
+        self.assertEqual(self.sessions()['s1']['work']['task'], 'Refactor the…')   # nothing usable in the request: the title names it
+
+    def test_a_title_the_user_chose_stays(self):
+        self.write([self.rec('user', '결제 버튼 고쳐줘', 50), {'type': 'custom-title', 'customTitle': '내가 붙인 이름'}])
+        self.assertEqual(self.sessions()['s1']['work']['title'], '내가 붙인 이름')
+
+    def test_a_short_follow_up_keeps_the_topic_and_shows_both(self):
+        self.write([self.rec('user', '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요', 300), self.say(250),
+                    self.rec('user', '그리고 저런건 x칠 수 있어야지', 200), self.say(150),
+                    self.rec('user', '[Image #28] 이런거 다 빼', 100), {'type': 'ai-title', 'aiTitle': '간트차트 기능 방향'}])
+        work = self.sessions()['s1']['work']
+        self.assertEqual(work['request'], '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요 → 이런거 다 빼')
+        self.assertEqual(work['title'], '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요')
+        self.assertEqual(work['task'], '안내 및 경고 메시지의…')
+        self.write([self.rec('user', '안내 문구를 전부 짧게 줄이고 사용자가 해야 할 조치를 한 줄로 알려 주도록 바꿔 주세요', 200), self.rec('user', '[Image #3]', 100)])
+        self.assertEqual(self.sessions()['s1']['work']['request'], '안내 문구를 전부 짧게 줄이고 사용자가 해야 할 조치를 한 줄로 알려 주도록 바꿔 주세요 → (첨부)')
+
+    def test_a_short_request_after_a_broken_chain_is_named_by_itself(self):
+        day = 3 * 86400
+        self.write([self.rec('user', '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요', day), self.say(day - 50),
+                    self.rec('user', '그리고 저런건 x칠 수 있어야지', 100), self.rec('user', '이런거 다 빼', 50)])
+        work = self.sessions()['s1']['work']
+        self.assertEqual((work['request'], work['title'], work['task']), ('이런거 다 빼', '이런거 다 빼', '이런거 다 빼'))
+
+    def test_a_follow_up_inside_a_connected_chain_keeps_the_topic(self):
+        t = session_work.IDLE_SECONDS - 60
+        self.write([self.rec('user', '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요', 3 * t), self.rec('user', '그리고 저런건 x칠 수 있어야지', 2 * t),
+                    self.rec('user', '이런거 다 빼', t)])
+        self.assertEqual(self.sessions()['s1']['work']['request'], '안내 및 경고 메시지의 UI와 문구를 전반적으로 개선해 주세요 → 이런거 다 빼')
+
+    def steps_of(self, *calls):
+        self.write([self.rec('user', 'x', 50), *calls])
+        session = self.sessions()['s1']
+        return session, [(s['kind'], s['target']) for s in session['work']['steps']]
+
+    def test_a_shell_step_without_description_is_labelled_by_its_program_only(self):
+        session, steps = self.steps_of(self.tool('Bash', command='cd /x/secretdir && pytest -q tests'), self.tool('Bash', command='cat secret.txt'),
+                                       self.tool('Bash', command='FOO=1 mytool --token ABC'), self.tool('Bash', command='npx tsc --noEmit'),
+                                       self.tool('Bash', command='npm run build'), self.tool('Bash', command='python3 -m pytest x'),
+                                       self.tool('Bash', command='git push origin main'), self.tool('Bash', command='pip install requests'))
+        self.assertEqual(steps, [('run', '테스트 실행'), ('read', '파일 읽기 · secret.txt'), ('run', 'mytool'), ('run', '타입·린트 검사'), ('run', '빌드'),
+                                 ('run', '테스트 실행'), ('run', 'git push'), ('run', '의존성 설치')])
+        text = json.dumps(session)
+        for hidden in ('secretdir', '/x', 'ABC', '--token', '-q', 'requests', 'origin'):
+            self.assertNotIn(hidden, text)
+
+    def test_a_todo_step_shows_the_todo_in_progress(self):
+        todos = [{'content': 'a', 'status': 'completed'}, {'content': 'b', 'status': 'pending'},
+                 {'content': 'c', 'activeForm': 'Doing c', 'status': 'in_progress'}]
+        self.assertEqual(self.steps_of(self.tool('TodoWrite', todos=todos))[1], [('other', 'Doing c')])
+        self.assertEqual(self.steps_of(self.tool('TodoWrite', todos=todos[:2]))[1], [('other', 'b')])
+        self.assertEqual(self.steps_of(self.tool('TodoWrite', todos=[]))[1], [('other', '')])
+
+    def test_a_pasted_block_tag_is_not_shown_in_the_request(self):
+        self.write([self.say(50), {'type': 'last-prompt', 'lastPrompt': '<pasted_content id="2c3a">\n단순한 화면 압축이 아니라 사용자가 기능을 빠르게 탐색하도록 개선해 주세요\n</pasted_content>'}])
+        self.assertEqual(self.sessions()['s1']['work']['request'], '단순한 화면 압축이 아니라 사용자가 기능을 빠르게 탐색하도록 개선해 주세요')
+
+    def test_the_note_is_one_plain_sentence(self):
+        self.write([self.rec('user', '고쳐줘', 50),
+                    self.rec('assistant', [{'type': 'text', 'text': '**표 행의 배지를 뺐습니다.** 새로고침해 확인해 주세요.\n\n| 항목 | 값 |\n|---|---|\n| a | b |'}], 40)])
+        self.assertEqual(self.sessions()['s1']['work']['note'], '표 행의 배지를 뺐습니다.')
+        self.assertEqual(session_work.first_sentence('| a | b |\n|---|---|\n## 제목\n본문입니다. 둘째 문장.'), '제목')
+
+    def test_a_shell_step_is_read_edit_or_run_by_the_verb_of_its_description(self):
+        self.write([self.rec('user', 'x', 50), self.tool('Bash', command='cat a', description='Read the notice components'),
+                    self.tool('Bash', command='sed -i a', description='Rewrite notices with one shared layout'),
+                    self.tool('Bash', command='npm test', description='Run notice tests and build'), self.tool('Bash', command='mytool')])
+        steps = self.sessions()['s1']['work']['steps']
+        self.assertEqual([(s['kind'], s['target']) for s in steps],
+                         [('read', 'Read the notice components'), ('edit', 'Rewrite notices with one shared layout'), ('run', 'Run notice tests and build'), ('run', 'mytool')])
 
     def test_task_name_from_the_request(self):
         for request, expected in (
@@ -183,7 +252,7 @@ class WorkCase(unittest.TestCase):
             self.rec('user', '배포 해줘', 100), self.say(50),
             {'type': 'ai-title', 'aiTitle': '세션 제목'},
         ])
-        self.assertEqual([h['task'] for h in found], ['로그인 고쳐', '결제 고쳐', '결제 고쳐', '세션 제목'])
+        self.assertEqual([h['task'] for h in found], ['로그인 고쳐', '결제 고쳐', '결제 고쳐', '배포 해줘'])   # the open stretch is named by its request, not by the early title
         self.assertEqual([(round(self.now - h['from']), round(self.now - h['to'])) for h in found],
                          [(4000, 3900), (3800, 3700), (3000, 3000), (100, 50)])
         self.assertEqual(sorted(found[0]), ['from', 'task', 'to'])
@@ -205,7 +274,7 @@ class WorkCase(unittest.TestCase):
         records = [self.say(5000), self.say(4900), self.rec('user', '새 요청', 100)]
         self.assertEqual([h['task'] for h in self.history(records)], ['', '새 요청'])
         found = self.history(records + [{'type': 'ai-title', 'aiTitle': '전체 제목'}])
-        self.assertEqual([h['task'] for h in found], ['전체 제목', '전체 제목'])
+        self.assertEqual([h['task'] for h in found], ['전체 제목', '새 요청'])
         found = self.history([self.say(50), {'type': 'last-prompt', 'lastPrompt': '긴 작업'}])
         self.assertEqual([h['task'] for h in found], ['긴 작업'])
 
@@ -304,6 +373,43 @@ class WorkCase(unittest.TestCase):
         work = session_work.Work()
         work.codex({'type': 'event_msg', 'timestamp': iso(self.now), 'payload': {'type': 'user_message', 'message': [{'type': 'text', 'text': '로그인 고치기'}]}})
         self.assertEqual(work.result(str(self.project))['request'], '로그인 고치기')
+
+    def test_workflow_journal_is_not_a_session(self):
+        self.write([self.rec('user', '작업', 20)])
+        self.write([{'type': 'x'}], name='s1/subagents/workflows/wf_1/journal.jsonl')
+        self.assertEqual(set(self.sessions()), {'s1'})
+
+    def test_workflow_worker_is_a_child_of_its_lead(self):
+        self.write([self.rec('user', '작업', 20)])
+        deep = self.project / 'sub' / 'deeper'
+        deep.mkdir()
+        self.write([self.rec('user', '워커', 10, cwd=deep)], name='s1/subagents/workflows/wf_1/agent-x.jsonl')
+        worker = self.sessions()['agent-x']
+        self.assertEqual((worker['parent'], worker['project']), ('s1', str(self.project)))
+
+    def test_tool_results_files_are_not_project_files(self):
+        self.assertEqual(session_work.step_target('Read', {'file_path': '/x/tool-results/abc.txt'}), '이전 도구 결과')
+        self.assertEqual(session_work.step_target('Read', {'file_path': '/x/src/app.py'}), 'app.py')
+
+    def test_bash_file_names_and_git_subcommand_only(self):
+        label = session_work.command_label
+        self.assertEqual(label('cd /x && cat src/a.py'), '파일 읽기 · a.py')
+        out = label('sed -n 1,20p ../b.test.ts c.md --token=ABC123')
+        self.assertEqual(out, '파일 읽기 · b.test.ts, c.md')
+        self.assertEqual(label('wc -l a.py b.py c.py'), 'wc · a.py, b.py')
+        for cmd in ('cat secret', 'cat -n', 'cat "$F"', 'cat *.py', 'cat k=v.py', 'cat file.toolongext1', 'grep foo'):
+            self.assertEqual(label(cmd), '파일 읽기', cmd)
+        self.assertEqual(label('git diff --stat HEAD~1 --token=ABC123'), 'git diff')
+        self.assertEqual(label('git frobnicate ABC123'), 'git')
+        self.assertEqual(label('git -c x=ABC123 status'), 'git')
+        self.assertEqual(label('git'), 'git')
+        for text in (label('cat a.py --token=ABC123'), label('git push ABC123'), label('cat /tmp/ABC123/x.py')):
+            self.assertNotIn('ABC123', text)
+        self.assertNotIn('/', label('cat /tmp/ABC123/x.py'))
+
+    def test_skill_step_keeps_only_the_name_after_the_prefix(self):
+        self.assertEqual(session_work.step_target('Skill', {'skill': 'superpowers:test-driven-development'}), 'test-driven-development')
+        self.assertEqual(session_work.step_target('Skill', {'skill': 'plain'}), 'plain')
 
     def test_shallow_config_folder(self):
         path = self.write([self.rec('user', '로그인 고치기', 50)])
@@ -441,6 +547,52 @@ class WorkCase(unittest.TestCase):
         with path.open('a') as stream:
             stream.write('[' * 200000 + '\n' + '\n'.join(map(json.dumps, extreme)) + '\n')
         self.assertEqual([s['work']['request'] for s in self.full_snapshot()['sessions']], ['요청'])
+
+    def child_work(self, description, request=None, target=None):
+        work = session_work.Work(description, child=True)
+        work.claude(self.rec('user', request or '일을 해라', 30))
+        if target:
+            work.claude(self.tool('Read', 5, file_path='/x/src/' + target))
+        return work
+
+    def test_heading_names_a_pasted_document(self):
+        doc = '\n# JEV 실행 구조 개편안\n\n기존 JEV의 리드 사후 검토가 약하다. 이어서 길게 쓴 문서 본문.'
+        work = session_work.Work()
+        work.claude(self.rec('user', doc, 30))
+        result = work.result(str(self.project))
+        self.assertEqual(result['task'], 'JEV 실행 구조 개편안')
+        self.assertEqual(result['title'], 'JEV 실행 구조 개편안')
+        self.assertEqual(result['request'], 'JEV 실행 구조 개편안')
+
+    def test_request_without_heading_is_unchanged(self):
+        work = session_work.Work()
+        work.claude(self.rec('user', '로그인 화면 고쳐줘\n# 뒤쪽 제목', 30))
+        result = work.result(str(self.project))
+        self.assertEqual((result['task'], result['title']), ('로그인 화면 고쳐줘', '로그인 화면 고쳐줘 뒤쪽 제목'))
+
+    def test_running_worker_title_shows_its_step(self):
+        work = self.child_work('로그인 점검', target='login.ts')
+        live = work.result(str(self.project), live=True)
+        self.assertEqual((live['title'], live['task']), ('로그인 점검 · login.ts', '로그인 점검'))
+        self.assertEqual(work.result(str(self.project))['title'], '로그인 점검')
+        self.assertEqual(self.child_work('로그인 점검').result(str(self.project), live=True)['title'], '로그인 점검')
+
+    def test_server_passes_live_for_running_sessions(self):
+        with mock.patch.object(session_work.Work, 'result', autospec=True, return_value={}) as result:
+            work = self.child_work('x')
+            work.result('p', live=True)
+        self.assertTrue(result.call_args.kwargs['live'])
+        self.assertIn("live=(status == 'running')", Path(server.__file__).read_text())
+
+    def test_plan_worker_gets_a_readable_name(self):
+        result = self.child_work('plan').result(str(self.project))
+        self.assertEqual((result['task'], result['title']), ('작업 분해 계획', '작업 분해 계획'))
+
+    def test_worker_request_skips_boilerplate(self):
+        request = ('Skill: superpowers:test-driven-development\nSkill: ponytail:ponytail\n'
+                   '[Workflow harness — user request] 하니스가 요청을 그대로 전달한다.\n둘째 줄도 같은 문단.\n\n'
+                   '로그인 버그를 고쳐라. 그 다음 테스트를 돌려라.')
+        self.assertEqual(self.child_work('w', request).result(str(self.project))['request'], '로그인 버그를 고쳐라. 그 다음 테스트를 돌려라.')
 
 
 if __name__ == '__main__':

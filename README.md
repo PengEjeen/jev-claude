@@ -36,7 +36,11 @@ npm run up        # or: bash start-monitor.sh up|down|status
 
 `agent-monitor/start-desktop-control.sh` starts the Windows launcher `start-desktop-control.ps1` through
 WSL interop. It needs `wslpath` (part of WSL), Windows PowerShell (`powershell.exe`, reached through WSL interop
-from `PATH` or `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/`) and the Windows ChatGPT desktop app.
+from `PATH` or `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/`). By default it also starts the ChatGPT desktop app and
+the bridge that operates it on a separate Windows desktop that is never shown, so the dashboard chat is sent and
+answered automatically while no ChatGPT window appears. Press Ctrl+C in the launcher to end them and use ChatGPT
+yourself. If ChatGPT is already open, the launcher asks before closing it. `-NoBridge` leaves the app alone; the chat
+then works by copy and paste. See `agent-monitor/DESKTOP-CONTROL.md`.
 
 The launcher works out the WSL distribution and the repository from where it was started. Parameters given
 explicitly win; next comes the launcher's own `\\wsl.localhost\<distro>\...\agent-monitor` path, and last the
@@ -48,6 +52,7 @@ bash agent-monitor/start-desktop-control.sh                                   # 
 bash agent-monitor/start-desktop-control.sh -Distribution Debian -Repo /srv/jev-claude
 bash agent-monitor/start-desktop-control.sh -Projects 'alpha=/home/you/alpha;beta=/home/you/beta'
 bash agent-monitor/start-desktop-control.sh -NoDashboard -Port 8766            # do not open the dashboard tab
+bash agent-monitor/start-desktop-control.sh -NoBridge                          # do not start ChatGPT or the bridge
 ```
 
 Only this repository is registered by default. Add any other projects with `-Projects`.

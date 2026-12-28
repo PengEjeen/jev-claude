@@ -71,6 +71,9 @@ $scan = $submit.IndexOf('Test-ForeignAttachment'); $verify = $submit.LastIndexOf
 Check 'submit: attachment scan before the last text check' ($scan -ge 0 -and $scan -lt $verify) $true
 Check 'submit: last text check right before Send' ($verify -ge 0 -and $verify -lt $click -and
     -not ($submit.Substring($verify, $click - $verify) -cmatch 'Find-|Get-|Elements|Start-Sleep|Test-Composer')) $true
+# Naming a new chat moves focus inside the hidden desktop: never part of sending or capturing, and refused elsewhere.
+Check 'renaming is outside the send and reply paths' ([bool]$seen['Set-OpenChatName']) $false
+Check 'renaming is refused on the user desktop' ($script:functions['Set-OpenChatName'].Body.EndBlock.Statements[0].Extent.Text -cmatch '^if \(-not \$Hidden\) \{ throw') $true
 Check 'send path checks for an empty composer' ([bool]$seen['Get-ComposerBusy']) $true
 $planning = $script:functions['Send-PlanningJob'].Extent.Text
 Check 'planning job waits on a busy composer' ($planning -cmatch 'Get-ComposerBusy') $true
@@ -253,12 +256,201 @@ Done
 '''
 
 
+TURNS = r'''
+. Load 'Test-TurnPrompt', 'Get-ReplyTurns', 'Test-OwnNewChat'
+function Turn([string[]]$parts) { [PSCustomObject]@{ Parts = $parts } }
+$prompt = 'Test. "Just this" please, thanks.'
+$split = @('Sidebar', 'You said:', 'Test. ', '"', 'Just this', '"', ' please, thanks.')
+Check 'turn: quotes split into elements' (Test-TurnPrompt (Turn $split) $prompt) $true
+Check 'turn: one element' (Test-TurnPrompt (Turn @($prompt)) $prompt) $true
+Check 'turn: line breaks' (Test-TurnPrompt (Turn @('You said:', 'a', 'b  c')) "a`n`nb c") $true
+Check 'turn: only the end of the message' (Test-TurnPrompt (Turn $split) 'please, thanks.') $false
+Check 'turn: only one element of it' (Test-TurnPrompt (Turn $split) 'Just this') $false
+Check 'turn: message goes on after the prompt' (Test-TurnPrompt (Turn ($split + 'more')) $prompt) $false
+Check 'turn: message shorter than the prompt' (Test-TurnPrompt (Turn $split[0..5]) $prompt) $false
+Check 'turn: case differs' (Test-TurnPrompt (Turn @('test.')) 'Test.') $false
+Check 'turn: empty prompt' (Test-TurnPrompt (Turn @('')) ' ') $false
+
+# A chat is the new one only with exactly one message, and that message is the whole prompt.
+function Get-ReplyControls { $script:controls }
+function Text($t) { [PSCustomObject]@{ Kind = 'text'; Text = $t; Element = $null } }
+$user = [PSCustomObject]@{ Kind = 'user'; Text = ''; Element = 'u' }; $reply = [PSCustomObject]@{ Kind = 'reply'; Text = ''; Element = 'r' }
+$first = @($split | ForEach-Object { Text $_ }) + $user
+$script:controls = $first
+Check 'own chat: single matching message' (Test-OwnNewChat $null @{ prompt = $prompt }) $true
+Check 'own chat: other message' (Test-OwnNewChat $null @{ prompt = 'Other' }) $false
+$script:controls = $first + $reply + (Text 'You said:') + (Text 'Next') + $user
+Check 'own chat: longer conversation' (Test-OwnNewChat $null @{ prompt = $prompt }) $false
+$script:controls = @()
+Check 'own chat: nothing read' (Test-OwnNewChat $null @{ prompt = $prompt }) $false
+Done
+'''
+
+HIDDEN = r'''
+. Load 'Send-PlanningJob', 'Submit-ChatDraft', 'Send-TextDraft', 'Stop-OwnDraft', 'Resolve-Composer', 'Close-AppDialog', 'Open-NewChat', 'Open-ListedChat', 'Get-InvokePattern', 'Open-NextPendingChat', 'Get-OpenableChats'
+Add-Type -AssemblyName UIAutomationTypes, UIAutomationClient
+function Start-Sleep { }
+$script:window = [PSCustomObject]@{}; $script:window | Add-Member ScriptMethod TryGetCurrentPattern { return $false }
+function Find-ChatWindow { $script:window }
+function Test-ChatIsGenerating { $script:generating }
+function Get-ActiveChat { $script:active }
+function Select-ActiveChat { $script:active }
+function Get-ChatCandidates { $script:listed }
+function Test-NewChatPage { if ($script:pageLeaves -and $script:draft) { return $false }; return $script:page -eq 'new' }
+function Find-NewChatButton { $script:newButton }
+function Find-Composer { 'composer' }
+function Get-ComposerBusy { }
+function Get-ReplyControls { }
+function Get-ReplyTurns { }
+function Test-ForeignAttachment { $false }
+function Wait-ComposerDraft { $true }
+function Test-DraftBeforeSend { $true }
+function Clear-InsertedDraft { $script:draft = ''; $true }
+function Set-ComposerValue($c, $v) { $script:draft = $v }
+function Read-Composer { $script:draft }
+function Find-Send { New-Button { $script:sent += "$($script:page):$($script:active)"; if (-not $script:stuck) { $script:draft = '' } } }
+function Invoke-SendControl($invoke) { $invoke.Invoke() }
+function Send-AttachmentDraft { $script:sent += 'attachment' }
+function New-Button([scriptblock]$action, $name = '', $offscreen = $false) {
+    $pattern = [PSCustomObject]@{}; $pattern | Add-Member ScriptMethod Invoke $action
+    $button = [PSCustomObject]@{ Current = [PSCustomObject]@{ Name = $name; IsOffscreen = $offscreen; IsEnabled = $true }; Pattern = $pattern }
+    $button | Add-Member ScriptMethod TryGetCurrentPattern { param($kind, $out) $out.Value = $this.Pattern; return $true }
+    return $button
+}
+function Listed($label) { $p = [PSCustomObject]@{ Target = $label }; $p | Add-Member ScriptMethod Invoke { if (-not $script:noOpen) { $script:active = $this.Target; $script:page = 'chat' } }; [PSCustomObject]@{ Label = $label; Evidence = ''; Action = $p; Priority = 1 } }
+$newJob = [PSCustomObject]@{ id = 'j'; prompt = 'hello'; chat = 'JEV-a'; has_attachments = 0; new_chat = $true }
+$oldJob = [PSCustomObject]@{ id = 'k'; prompt = 'hello'; chat = 'JEV-a'; has_attachments = 0 }
+function Run($job) {
+    $script:sent = @(); $script:draft = ''
+    try { return (Send-PlanningJob $job).outcome } catch { return 'failed: ' + $_.Exception.Message }
+}
+function Reset { $script:active = 'JEV-b'; $script:page = 'chat'; $script:listed = @((Listed 'JEV-a'), (Listed 'JEV-b')); $script:generating = $false
+    $script:noOpen = $script:pageLeaves = $script:stuck = $false; $script:pressed = 0
+    $script:newButton = New-Button { $script:pressed++; $script:page = 'new'; $script:active = '' } }
+
+$Hidden = $true
+Reset; Check 'new chat: sends' (Run $newJob) 'sent'
+Check 'new chat: one press, sent on the empty page' "$($script:pressed) $($script:sent -join ',')" '1 new:'
+Reset; $script:newButton = New-Button { $script:pressed++ }
+Check 'new chat: page did not open' (Run $newJob) 'waiting'; Check 'new chat: nothing sent elsewhere' $script:sent.Count 0
+Reset; $script:newButton = $null
+Check 'new chat: no button' (Run $newJob) 'waiting'; Check 'new chat: no button, nothing sent' $script:sent.Count 0
+Reset; $script:generating = $true
+Check 'new chat: waits for a running answer' "$(Run $newJob) $($script:pressed)" 'waiting 0'
+Reset; $script:pageLeaves = $true
+Check 'new chat: page changed before Send' ((Run $newJob) -like 'failed:*no longer empty*') $true
+Check 'new chat: page changed, nothing sent, draft cleared' "$($script:sent.Count)$($script:draft)" '0'
+Reset; $script:stuck = $true
+Check 'new chat: unconfirmed is uncertain, pressed once' "$(Run $newJob) $($script:sent.Count)" 'uncertain 1'
+$Hidden = $false; Reset
+Check 'new chat: never on the user desktop' "$(Run $newJob) $($script:pressed) $($script:sent.Count)" 'waiting 0 0'
+Check 'user desktop: another active chat waits' "$(Run $oldJob) $($script:sent.Count)" 'waiting 0'
+
+$Hidden = $true
+Reset; Check 'later message: opens and sends in its own chat' "$(Run $oldJob) $($script:sent -join ',')" 'sent chat:JEV-a'
+Reset; $script:noOpen = $true; Check 'later message: chat did not open' "$(Run $oldJob) $($script:sent.Count)" 'waiting 0'
+Reset; $script:active = ''; $script:noOpen = $true; Check 'later message: unknown chat is open' "$(Run $oldJob) $($script:sent.Count)" 'waiting 0'
+Reset; $script:listed = @(Listed 'JEV-b'); Check 'later message: chat not listed' "$(Run $oldJob) $($script:sent.Count)" 'waiting 0'
+Reset; $file = [PSCustomObject]@{ id = 'f'; prompt = 'x'; chat = 'JEV-b'; has_attachments = 1 }
+Check 'attachment: refused while hidden' "$(Run $file) $($script:sent.Count)" 'failed 0'
+
+# A promotion is only ever closed.
+$script:clicked = @()
+function Elements { $script:buttons }
+$try = New-Button { $script:clicked += 'try' } 'Try for free'; $close = New-Button { $script:clicked += 'close' } 'Close dialog'
+$script:buttons = @($try); Close-AppDialog $null; $script:buttons = @($try, $close, $close); Close-AppDialog $null
+Check 'dialog: unclear, nothing pressed' $script:clicked.Count 0
+$script:buttons = @($try, $close); Close-AppDialog $null
+Check 'dialog: only its close button' ($script:clicked -join ',') 'close'
+
+# Ready only once the page itself has loaded, not just the sidebar.
+. Load 'Test-AppReady'
+Reset; $script:buttons = @(); Check 'ready: page still loading' (Test-AppReady $null) $false
+$script:buttons = @('field'); Check 'ready: loaded' (Test-AppReady $null) $true
+$script:newButton = $null; Check 'ready: no new-chat button' (Test-AppReady $null) $false
+
+# Chats that still owe an answer are visited in turn.
+$script:Visited = @{}; $script:NextVisit = [DateTime]::MinValue; Reset
+$pending = @([PSCustomObject]@{ chat = 'JEV-a' }, [PSCustomObject]@{ chat = 'JEV-b' })
+$seen = foreach ($i in 1..4) { $script:NextVisit = [DateTime]::MinValue; Open-NextPendingChat $null $script:listed $script:active $pending; $script:active }
+Check 'pending: visits alternate' ($seen -join ',') 'JEV-a,JEV-b,JEV-a,JEV-b'
+Open-NextPendingChat $null $script:listed $script:active $pending
+Check 'pending: not more often than every few seconds' $script:active 'JEV-b'
+Done
+'''
+
+LOOP = r'''
+. Load 'Connect-NewChat'
+$bodies = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] })
+Check 'one main loop' $bodies.Count 1
+$step = [scriptblock]::Create($bodies[0].Body.Extent.Text.Trim().TrimStart('{').TrimEnd('}'))
+function Start-Sleep { }
+function Write-Host { }
+function Write-Warning($m) { $script:warned += $m }
+function Find-ChatWindow { 'window' }
+function Close-AppDialog { }
+function Remember-FocusedComposer { }
+function Test-AppReady { $true }
+function Get-ChatCandidates { if ($script:title -like 'JEV-*') { [PSCustomObject]@{ Label = $script:title } }; [PSCustomObject]@{ Label = 'JEV-other' } }
+function Select-ActiveChat { if ($script:title -like 'JEV-*') { $script:title } else { '' } }
+function Get-ActiveChat { Select-ActiveChat }
+function Get-OpenableChats($c) { $c }
+function Test-ChatIsGenerating { $script:generating }
+function Test-OwnNewChat { $script:own }
+function Get-ReplyControls { }
+function Get-ReplyTurns { [PSCustomObject]@{ Reply = $script:answer } }
+function Set-OpenChatName($w, $name) { $script:renames++; if ($script:canRename) { $script:title = $name }; return $script:canRename }
+function Sync-PendingReplies { }
+function Open-NextPendingChat { $script:visits++ }
+function Send-PlanningJob($job) { $script:sends++; $script:title = 'Some title'; return @{ outcome = $script:result; detail = 'd' } }
+function Control($data) {
+    if ($data.action -eq 'next') { $script:next = $data; $job = $script:job; $script:job = $null; return [PSCustomObject]@{ job = $job; pendingReplies = $script:pending } }
+    $script:deliveries += "$($data.job)=$($data.outcome)"
+}
+function Begin($result) {
+    $script:result = $result; $script:job = [PSCustomObject]@{ id = 'j'; chat = 'JEV-new'; prompt = 'p'; new_chat = $true }
+    $script:title = 'ChatGPT'; $script:CreatedChat = $null; $script:renames = $script:sends = $script:visits = 0; $script:deliveries = @(); $script:warned = @()
+    $script:generating = $false; $script:own = $true; $script:answer = $null; $script:canRename = $true; $script:pending = @('x')
+}
+$Hidden = $true
+Begin 'sent'; . $step
+Check 'idle request offers chats and a new chat' "$($next.available) $($next.new_chat) $($next.hidden)" 'JEV-other ready yes'
+Check 'job sent and reported' "$($script:sends) $($script:deliveries -join ',')" '1 j=sent'
+$script:generating = $true; . $step
+Check 'named while the answer is written' $script:title 'JEV-new'
+Check 'nothing else claimed or opened until connected' "[$($next.available)][$($next.new_chat)] $($script:visits)" '[][] 0'
+$script:title = 'Automatic title'; . $step
+Check 'named again after the app retitled it' "$($script:title) $($script:renames)" 'JEV-new 2'
+$script:generating = $false; $script:answer = 'copy'; . $step
+Check 'connected: claims again' "[$($next.available)][$($next.new_chat)] $($next.chat)" '[JEV-new,JEV-other][ready] JEV-new'
+Check 'sent once' $script:sends 1
+
+Begin 'uncertain'; . $step; . $step
+Check 'uncertain settled by finding the message, not by resending' "$($script:deliveries -join ',') $($script:sends) $($script:title)" 'j=uncertain,j=sent 1 JEV-new'
+Begin 'uncertain'; $script:own = $false; foreach ($i in 1..40) { . $step }
+Check 'wrong page: never renamed, never confirmed' "$($script:renames) $($script:deliveries -join ',') $($script:sends)" '0 j=uncertain 1'
+Check 'wrong page: gives up with a warning' "$($script:warned.Count) $($next.new_chat)" '1 ready'
+Begin 'sent'; $script:canRename = $false; foreach ($i in 1..40) { . $step }
+Check 'rename impossible: gives up without a second chat' "$($script:sends) $($script:warned.Count)" '1 1'
+Begin 'failed'; . $step
+Check 'failed before Send: nothing to connect' ($null -eq $script:CreatedChat) $true
+$Hidden = $false; Begin 'sent'; $script:job = $null; . $step
+Check 'user desktop: no new chat, no switching' "[$($next.hidden)][$($next.new_chat)] $($script:visits)" '[][] 0'
+Done
+'''
+
+
 def run_powershell(body):
     path = subprocess.run(['wslpath', '-w', str(BRIDGE)], capture_output=True, text=True, check=True).stdout.strip()
     script = PRELUDE.replace('__BRIDGE__', path.replace("'", "''")) + body
-    encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
-    return subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                          capture_output=True, text=True, errors='replace', timeout=90)
+    # Longer than a Windows command line allows, so a short bootstrap reads it from stdin.
+    bootstrap = ('$stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))\n'
+                 '. ([scriptblock]::Create($stdin.ReadToEnd()))')
+    encoded = base64.b64encode(bootstrap.encode('utf-16-le')).decode('ascii')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                            input=script.encode(), capture_output=True, timeout=90)
+    result.stdout, result.stderr = (part.decode('utf-8', 'replace') for part in (result.stdout, result.stderr))
+    return result
 
 
 class BridgePortableTest(unittest.TestCase):
@@ -283,6 +475,15 @@ class BridgeQuietTest(unittest.TestCase):
 
     def test_text_send_uses_set_value_and_clears_only_own_text(self):
         self.check(SEND)
+
+    def test_prompt_is_matched_whole_across_split_elements(self):
+        self.check(TURNS)
+
+    def test_hidden_mode_sends_only_to_the_verified_chat(self):
+        self.check(HIDDEN)
+
+    def test_new_chat_is_connected_once_and_never_resent(self):
+        self.check(LOOP)
 
     def test_reply_is_rebuilt_from_automation_tree(self):
         self.check(REPLY)

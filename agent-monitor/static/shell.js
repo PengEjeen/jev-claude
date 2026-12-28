@@ -1,7 +1,7 @@
 // Chrome behind the map: the menu bar (usage, health, control key), the alert list and the live feed.
 import {h, reconcile, setText, setAttr, setHidden, setClass, whenChanged, svgIcon} from './dom.js';
 import {S, controllerAvailable, controlActive, refreshControl, say} from './core.js';
-import {nf, usd, timeShort, baseName, statusLabel, routeSummary, resultOf, KIND_LABEL, BRIDGE_TEXT} from './fmt.js';
+import {nf, usd, timeShort, baseName, statusLabel, routeSummary, resultOf, KIND_LABEL, BRIDGE_TEXT, HIDDEN_TEXT} from './fmt.js';
 import {activityItems} from './model.js';
 import {headlineOf, stepText} from './map-data.js';
 import {automationView} from './automation.js';
@@ -17,7 +17,11 @@ export function pairingOf(project) {
   if (!session) return {session: null, matched: false, visible: false, text: '', bridge: ''};
   const matched = ctl.activeChat === session.chat;
   const visible = Boolean(ctl.visibleChats?.includes(session.chat));
-  return {session, matched, visible, text: matched ? '연결됨' : visible ? '앱에 대화 표시됨' : '대화 연결 필요', bridge: BRIDGE_TEXT[ctl.bridgeIssue] || ''};
+  if (!ctl.bridgeHidden) return {session, matched, visible, linked: false, text: matched ? '연결됨' : visible ? '앱에 대화 표시됨' : '대화 연결 필요', bridge: BRIDGE_TEXT[ctl.bridgeIssue] || ''};
+  // Hidden app: the bridge opens and creates chats itself, so only a chat it has lost needs the user.
+  const started = ctl.jobs.some((j) => j.session_id === session.id && ['sent', 'registered', 'uncertain'].includes(j.status));
+  const state = matched || visible ? 'linked' : started ? (ctl.bridgeCanCreate ? 'lost' : 'linking') : ctl.bridgeCanCreate ? 'fresh' : 'preparing';
+  return {session, matched, visible, linked: state !== 'lost', text: HIDDEN_TEXT[state][0], bridge: [HIDDEN_TEXT.how, HIDDEN_TEXT[state][1]].filter(Boolean).join(' ')};
 }
 
 // ------------------------------------------------------------------ top bar
@@ -79,7 +83,8 @@ function renderAlerts() {
   if (S.connection === 'lost') lines.push('서버 연결 끊김');
   const auto = automationView();
   if (auto.tone !== 'ok') lines.push(auto.text);
-  if (S.ctl && (!S.ctl.bridgeOnline || BRIDGE_PROBLEMS.includes(S.ctl.bridgeIssue))) lines.push(BRIDGE_TEXT[S.ctl.bridgeOnline ? S.ctl.bridgeIssue : 'offline']);
+  const unnamedIsFine = S.ctl?.bridgeHidden && S.ctl.bridgeIssue === 'chat-unidentified';   // it creates or opens the chat itself
+  if (S.ctl && !unnamedIsFine && (!S.ctl.bridgeOnline || BRIDGE_PROBLEMS.includes(S.ctl.bridgeIssue))) lines.push(BRIDGE_TEXT[S.ctl.bridgeOnline ? S.ctl.bridgeIssue : 'offline']);
   const list = $('alert-list');
   whenChanged(list, 'alerts', lines, () => list.replaceChildren(...lines.map((line) => h('li', null, line))));
   const total = lines.length + ($('health-banner').hidden ? 0 : $('health-banner').children.length);

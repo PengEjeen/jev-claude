@@ -41,7 +41,8 @@ function build(panel) {
   const gate = h('div', {class: 'gate'});
   const info = h('div', {class: 'ch-info'}, h('h2', {class: 'ch-title'}), h('p', {class: 'ch-pair small'}));
   const copy = h('button', {type: 'button', class: 'btn', data: {key: 'copy-name'}}, '연결 이름 복사');
-  const head = h('header', {class: 'chat-head'}, info, copy);
+  const fresh = h('span', {class: 'actions'});
+  const head = h('header', {class: 'chat-head'}, info, copy, fresh);
   const bridge = h('p', {class: 'bridge-line small', 'aria-live': 'polite'});
   const transcript = h('ol', {class: 'transcript', 'aria-label': '대화 내용', tabindex: 0, testid: 'transcript'});
   const history = h('details', {class: 'history', hidden: true}, h('summary', null, '이전 대화 기록'), h('div', {class: 'history-body'}));
@@ -63,7 +64,7 @@ function build(panel) {
 
   const wrap = h('div', {class: 'chat'}, head, bridge, transcript, history, editor, composer);
   panel.append(gate, wrap);
-  built = {panel, gate, wrap, info, copy, bridge, transcript, history, editor, editorLabel, editorText, editorSubmit, editorClose, text, fileInput, attached, limit, send, composer};
+  built = {panel, gate, wrap, info, copy, fresh, bridge, transcript, history, editor, editorLabel, editorText, editorSubmit, editorClose, text, fileInput, attached, limit, send, composer};
 
   text.addEventListener('input', () => { if (shownPath) draftOf(shownPath).text = text.value; });
   text.addEventListener('keydown', (event) => {
@@ -103,7 +104,7 @@ function renderAttached(draft) {
   const b = built;
   const total = draft.files.reduce((sum, f) => sum + f.size, 0);
   const over = draft.files.length > FILE_LIMIT || total > BYTE_LIMIT;
-  setText(b.limit, '최대 5개 · 합계 8MB' + (draft.files.length ? ' · 선택 ' + draft.files.length + '개 ' + fileSize(total) : ''));
+  setText(b.limit, S.ctl?.bridgeHidden ? '숨겨서 실행하는 ChatGPT에는 파일을 첨부할 수 없습니다' : '최대 5개 · 합계 8MB' + (draft.files.length ? ' · 선택 ' + draft.files.length + '개 ' + fileSize(total) : ''));
   setAttr(b.limit, 'data-tone', over ? 'bad' : null);
   reconcile(b.attached, draft.files, (f) => f.name + '|' + f.size,
     () => {
@@ -132,6 +133,25 @@ function readFile(file) {
   });
 }
 
+const jobsOf = (session) => S.ctl.jobs.filter((j) => j.session_id === session.id);
+const isStarted = (session) => jobsOf(session).some((j) => ['sent', 'registered', 'uncertain'].includes(j.status));
+
+// The user pastes and sends in ChatGPT: nothing here drives the ChatGPT window. Only the first message opens a tab,
+// so later ones go on in the conversation that is already open.
+async function copyForChatGPT(text, session) {
+  const first = !isStarted(session);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    throw new ControlError('메시지를 복사하지 못했습니다. 브라우저의 클립보드 권한을 확인하세요.', 0);
+  }
+  if (!first) return '메시지를 복사했습니다. 열어 둔 ChatGPT 대화에 붙여넣으세요.';
+  const tab = window.open('https://chatgpt.com/', '_blank');
+  if (!tab) return '메시지를 복사했습니다. 새 탭이 차단됐으니 ChatGPT를 직접 열어 붙여넣으세요.';
+  tab.opener = null;
+  return '메시지를 복사했습니다. 새로 열린 ChatGPT에 붙여넣으세요.';
+}
+
 async function submitMessage() {
   const path = shownPath;
   const project = S.model.byPath.get(path);
@@ -142,19 +162,25 @@ async function submitMessage() {
   updateSend(draft);
   try {
     const sentText = draft.text;
-    const sentFiles = draft.files.slice();
+    const manual = !S.ctl.bridgeOnline;
+    const sentFiles = manual ? [] : draft.files.slice();
+    if (S.ctl.bridgeHidden && sentFiles.length) throw new ControlError('숨겨서 실행하는 ChatGPT에는 파일을 첨부할 수 없습니다. 첨부를 지우고 보내세요.', 0);
+    if (manual && !sentText.trim()) throw new ControlError('메시지를 입력하세요.', 0);
+    let notice = 'ChatGPT 전송 대기열에 등록했습니다.';
     if (sentFiles.length > FILE_LIMIT || sentFiles.reduce((sum, f) => sum + f.size, 0) > BYTE_LIMIT) {
       throw new ControlError('파일은 최대 5개, 합계 8MB까지 첨부할 수 있습니다.', 0);
     }
     const attachments = await Promise.all(sentFiles.map(readFile));
-    await control({action: 'create', session: session.id, prompt: sentText, attachments});
+    if (manual) notice = await copyForChatGPT(sentText.trim(), session);
+    const {job} = await control({action: 'create', session: session.id, prompt: sentText, attachments});
+    if (manual) await control({action: 'copied', job});
     if (draft.text === sentText) draft.text = '';
     draft.files = draft.files.filter((f) => !sentFiles.includes(f));
     if (shownPath === path) {
       built.text.value = draft.text;
       renderAttached(draft);
     }
-    say('ChatGPT 전송 대기열에 등록했습니다.');
+    say(notice);
     S.stickBottom = path;
     S.refresh();
   } catch (error) {
@@ -168,7 +194,10 @@ async function submitMessage() {
 function updateSend(draft) {
   if (draft !== draftOf(shownPath)) return; // the button belongs to the project on screen, not to whichever send finished
   built.send.disabled = draft.sending;
-  setText(built.send, draft.sending ? '전송 중…' : '전송');
+  const project = S.model.byPath.get(shownPath);
+  const session = project && pairingOf(project).session;
+  const label = S.ctl?.bridgeOnline || !session ? '전송' : isStarted(session) ? '메시지 복사' : 'ChatGPT에서 열기';
+  setText(built.send, draft.sending ? '전송 중…' : label);
 }
 
 async function submitEditor() {
@@ -233,14 +262,23 @@ function updateTurn(li, job, ctx) {
 
   setHidden(reply, !job.reply);
   if (job.reply) whenChanged(reply.lastChild, 'reply', job.reply, () => reply.lastChild.replaceChildren(renderAnswer(job.reply)));
+  setText(waiting, S.ctl.bridgeOnline ? 'ChatGPT 답변 동기화 대기 중' : 'ChatGPT 답변을 복사해 “답변 붙여넣기”에 넣으세요');
   setHidden(waiting, Boolean(job.reply) || !['sent', 'registered'].includes(job.status));
-  const showDetail = job.detail && ['uncertain', 'failed'].includes(job.status);
+  const showDetail = job.detail && ['uncertain', 'failed', ...(S.ctl.bridgeOnline ? ['waiting'] : [])].includes(job.status);
   setHidden(detail, !showDetail);
   if (showDetail) setText(detail, job.detail);
 
   const {project, session, canSendCurrent, path} = ctx;
   const specs = [];
-  if (job.status === 'failed' && !canSendCurrent) {
+  const manual = !S.ctl.bridgeOnline;
+  if (manual && ['waiting', 'failed'].includes(job.status) && job.prompt) {
+    specs.push({key: 'copy:' + job.id, label: isStarted(session) ? '메시지 복사' : 'ChatGPT에서 열기', run: async () => {
+      const notice = await copyForChatGPT(job.prompt, session);
+      await control({action: 'copied', job: job.id});
+      return notice;
+    }});
+  }
+  if (!manual && job.status === 'failed' && !canSendCurrent) {
     specs.push({key: 'retry:' + job.id, label: '다시 보내기', done: '실패한 메시지를 대기열에 다시 넣었습니다.',
       run: () => control({action: 'retry', job: job.id})});
   }
@@ -332,9 +370,22 @@ export function renderChat(project) {
     pair.replaceChildren(h('span', {class: pairing.matched ? 'ok-text' : 'muted'}, pairing.text + ' · '), h('code', {class: 'selectable', title: '이 이름을 ChatGPT 앱의 대화 제목으로 설정하세요'}, session.chat));
   });
   whenChanged(b.bridge, 'bridge', [pairing.bridge, S.ctl.bridgeOnline], () => {
-    b.bridge.replaceChildren(svgIcon(S.ctl.bridgeIssue === 'paired' ? 'check' : 'info', 14), pairing.bridge || 'Windows 브리지 상태 확인 중');
+    b.bridge.replaceChildren(svgIcon(S.ctl.bridgeIssue === 'paired' && !S.ctl.bridgeHidden ? 'check' : 'info', 14), pairing.bridge || 'Windows 브리지 상태 확인 중');
   });
-  setAttr(b.bridge, 'data-tone', S.ctl.bridgeIssue === 'paired' ? 'ok' : 'warn');
+  const manual = !S.ctl.bridgeOnline;
+  for (const node of [pair, b.bridge, b.limit, b.attached]) setHidden(node, manual);
+  setHidden(b.copy, manual || pairing.linked);
+  setHidden(b.fileInput.parentElement, manual || S.ctl.bridgeHidden);
+  renderAttached(draftOf(path));
+  setAttr(b.text, 'placeholder', (manual ? 'ChatGPT에 물어볼 내용' : 'ChatGPT에 메시지 보내기') + ' (Enter 전송, Shift+Enter 줄바꿈)');
+  updateSend(draftOf(path));
+  setAttr(b.bridge, 'data-tone', S.ctl.bridgeIssue === 'paired' || pairing.linked ? 'ok' : 'warn');
+
+  const used = S.ctl.jobs.some((j) => j.session_id === session.id);
+  renderActions(b.fresh, [{key: 'new-chat:' + project.alias, testid: 'new-chat', label: '새 채팅', disabled: !used,
+    title: used ? null : '아직 메시지를 보내지 않은 새 채팅입니다',
+    confirm: '새 채팅을 시작합니다. 지금 대화는 이전 대화 기록으로 옮깁니다. 대기 중인 메시지와 이 대화에서 시작한 기획 결과는 새 채팅으로 넘어가지 않습니다.',
+    done: '새 채팅을 만들었습니다.', run: () => control({action: 'new_session', project: project.alias, title: project.label.slice(0, 140)})}]);
 
   // Editor vs composer (the old page hid the composer while the editor is open; drafts are kept either way)
   const editor = editors.get(path);
@@ -353,7 +404,7 @@ export function renderChat(project) {
 
   // Transcript
   const jobs = S.ctl.jobs.filter((j) => j.session_id === session.id);
-  const canSendCurrent = !pairing.matched && !S.ctl.activeChat && Boolean(S.ctl.visibleChats?.includes(session.chat));
+  const canSendCurrent = !S.ctl.bridgeHidden && !pairing.matched && !S.ctl.activeChat && Boolean(S.ctl.visibleChats?.includes(session.chat));
   const ctx = {project, session, canSendCurrent, path};
   const t = b.transcript;
   const atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 60;
@@ -362,7 +413,7 @@ export function renderChat(project) {
   let empty = t.querySelector(':scope > .empty-turn');
   if (!jobs.length) {
     if (!empty) t.append(empty = h('li', {class: 'empty-turn'}));
-    const text = pairing.visible || pairing.matched ? '이 프로젝트에 대한 첫 메시지를 아래에 입력하세요.' : '“연결 이름 복사”를 눌러 ChatGPT 앱에서 이 프로젝트 대화의 제목으로 설정하세요. 그다음 첫 메시지를 보내면 됩니다.';
+    const text = manual ? '메시지를 쓰고 “ChatGPT에서 열기”를 누르면 메시지가 복사되고 새 대화가 열립니다.' : pairing.linked || pairing.visible || pairing.matched ? '이 프로젝트에 대한 첫 메시지를 아래에 입력하세요.' : '“연결 이름 복사”를 눌러 ChatGPT 앱에서 이 프로젝트 대화의 제목으로 설정하세요. 그다음 첫 메시지를 보내면 됩니다.';
     whenChanged(empty, 't', text, () => empty.replaceChildren(emptyState('아직 대화가 없습니다', text)));
   } else if (empty) {
     empty.remove();
