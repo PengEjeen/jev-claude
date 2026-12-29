@@ -30,7 +30,7 @@ not counted). A file that fails to collect, is missing or times out scores 0 for
   `frontend_tests/` is copied to `frontend/__hidden_fe__/` (removed afterwards); each file runs via `vitest run`. The global setup
   migrates a fresh temp SQLite DB through `backend_support/hidden_settings.py` (DB name, media root and ALLOWED_HOSTS overridden),
   runs `manage.py seed_pmis`, dumps ids (`seed_facts.py`), starts `runserver 127.0.0.1:<free port> --noreload` in its own process
-  group and kills the group at teardown. `support.tsx` exports `Session`, `openAs`, `apiAs(username)` (cookie-jar client:
+  group and kills the group at teardown. `support.tsx` exports `Session`, `openAs`, `settle(session)` (wait until requests are done), `apiAs(username)` (cookie-jar client:
   get/post/patch/put/delete(path, body | FormData) -> {status, headers, json, text, bytes}), `baseData` (seed facts: users
   alice/bob/carol/dave/erin, password pass1234; Apollo id 1: alice manager, bob/carol/dave members; Borealis id 2: erin manager,
   carol/dave members) and the EDMS helpers (`seeText`, `waitRows`, `pick`, ...). The fetch wrapper maps `/api/...` to the server,

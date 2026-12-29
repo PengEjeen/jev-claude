@@ -1,6 +1,6 @@
 // Frontend ticket B: schedule CSV import (5 pts). Runs against the real backend started by globalSetup.
 import { describe, expect, it } from 'vitest'
-import { apiAs, baseData, hasText, norm, openAs, screen, seeText, user, waitFor } from './support'
+import { apiAs, baseData, hasText, norm, openAs, screen, seeText, settle, user, waitFor } from './support'
 
 const P = baseData.projects.Apollo.id
 const SCHEDULE = `/projects/${P}/schedule`
@@ -35,6 +35,7 @@ async function openPage(who: string) {
   return s
 }
 async function openPanel() {
+  await waitFor(() => expect(btn('Import CSV')).toBeEnabled(), { timeout: 10000 })
   await user().click(btn('Import CSV'))
   await waitFor(() => expect(screen.getByLabelText('CSV file')).toBeInTheDocument())
 }
@@ -157,12 +158,17 @@ describe('schedule import panel', () => {
     expect(res.status).toBe(403)
     const before = (await activities()).length
     const s = await openPage('bob')
-    await openPanel()
-    await chooseAndPreview(text)
-    const alert = await screen.findByRole('alert', {}, { timeout: 10000 })
-    expect(norm(alert.textContent)).toContain(norm(res.json.detail))
-    expect(importRows()).toHaveLength(0)
-    expect(confirmDisabled()).toBe(true)
+    await settle(s)
+    // either design is fine: no usable Import CSV control for a member, or a working one that shows the server's refusal
+    const open = screen.queryByRole('button', { name: 'Import CSV' }) as HTMLButtonElement | null
+    if (open && !open.disabled) {
+      await openPanel()
+      await chooseAndPreview(text)
+      const alert = await screen.findByRole('alert', {}, { timeout: 10000 })
+      expect(norm(alert.textContent)).toContain(norm(res.json.detail))
+      expect(importRows()).toHaveLength(0)
+      expect(confirmDisabled()).toBe(true)
+    }
     expect(s.calls('POST', /\/activities\/import$/)).toHaveLength(0)
     expect((await activities()).length).toBe(before)
   })

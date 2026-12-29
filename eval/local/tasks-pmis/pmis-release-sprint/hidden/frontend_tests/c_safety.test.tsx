@@ -1,7 +1,7 @@
 // Frontend ticket C: safety corrective action tracking (5 pts). Runs against the real backend started by globalSetup.
 import { beforeAll, describe, expect, it } from 'vitest'
 import { fireEvent } from '@testing-library/react'
-import { apiAs, baseData, hasText, norm, openAs, optionTexts, pick, screen, seeText, seed, user, waitFor, within } from './support'
+import { apiAs, baseData, hasText, norm, openAs, optionTexts, pick, screen, seeText, seed, settle, user, waitFor, within } from './support'
 
 const P = baseData.projects.Apollo.id
 const Q = baseData.projects.Borealis.id
@@ -75,6 +75,10 @@ async function openFinding(who: string, key: string) {
   await waitFor(() => expect(screen.getByLabelText('Assignee')).toBeInTheDocument(), { timeout: 10000 })
   return s
 }
+// buttons may enable a moment after the status text (e.g. once the current user has loaded)
+async function waitEnabled(...names: string[]) {
+  await waitFor(() => { for (const n of names) expect(enabled(n), n).toBe(true) }, { timeout: 10000 })
+}
 async function waitStatus(text: string) {
   await waitFor(() => expect(word(statusText(), text)).toBe(true), { timeout: 10000 })
 }
@@ -91,19 +95,22 @@ const rowFor = (k: string) => rowsNow().find((r) => rtext(r).includes(F[k].numbe
 
 describe('finding page action panel', () => {
   it('shows panel controls; manager can assign, member cannot', async () => {
-    await openFinding('alice', 'fresh')
+    const s = await openFinding('alice', 'fresh')
     expect(screen.getByLabelText('Due date')).toBeInTheDocument()
+    await waitEnabled('Assign')
     expect(enabled('Assign')).toBe(true)
     const sel = screen.getByLabelText('Assignee')
     const values = within(sel).getAllByRole('option').map((o) => (o as HTMLOptionElement).value)
     for (const m of ['alice', 'bob', 'carol', 'dave']) expect(values, m).toContain(String(uid(m)))
     expect(values).not.toContain(String(uid('erin')))
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(false)
   })
 
   it('a plain member sees Assign disabled', async () => {
-    await openFinding('bob', 'fresh')
+    const s = await openFinding('bob', 'fresh')
+    await settle(s)
     expect(btn('Assign')).not.toBeNull()
     expect(btn('Assign')!.disabled).toBe(true)
   })
@@ -112,6 +119,7 @@ describe('finding page action panel', () => {
     const s = await openFinding('alice', 'fresh')
     await pickUser(screen.getByLabelText('Assignee'), 'dave')
     fireEvent.change(screen.getByLabelText('Due date'), { target: { value: FUTURE } })
+    await waitEnabled('Assign')
     await user().click(btn('Assign')!)
     await waitStatus('Open')
     await waitFor(() => expect(historyItems()).toHaveLength(1), { timeout: 10000 })
@@ -130,6 +138,7 @@ describe('finding page action panel', () => {
     await waitFor(() => expect(historyItems()).toHaveLength(1), { timeout: 10000 })
     await pickUser(screen.getByLabelText('Assignee'), 'carol')
     fireEvent.change(screen.getByLabelText('Due date'), { target: { value: ymd(30) } })
+    await waitEnabled('Assign')
     await user().click(btn('Assign')!)
     await waitFor(() => expect(historyItems()).toHaveLength(2), { timeout: 10000 })
     expect(historyItems().some((h) => norm(h.textContent).includes('reassigned to carol'))).toBe(true)
@@ -137,20 +146,23 @@ describe('finding page action panel', () => {
   })
 
   it('assignee starts the action; Start then disables and Complete stays available', async () => {
-    await openFinding('bob', 'start')
+    const s = await openFinding('bob', 'start')
     await waitStatus('Open')
+    await waitEnabled('Start', 'Complete')
     expect(enabled('Start')).toBe(true)
     expect(enabled('Complete')).toBe(true)
     await user().click(btn('Start')!)
     await waitStatus('In progress')
     await waitFor(() => expect(historyItems()).toHaveLength(2), { timeout: 10000 })
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect((await actionOf('start')).status).toBe('in_progress')
   })
 
   it('another member cannot Start, Complete or Assign', async () => {
-    await openFinding('dave', 'complete')
+    const s = await openFinding('dave', 'complete')
     await waitStatus('Open')
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(false)
     expect(btn('Assign')!.disabled).toBe(true)
@@ -159,13 +171,16 @@ describe('finding page action panel', () => {
   it('manager who is not the assignee may Start and Complete', async () => {
     await openFinding('alice', 'future')
     await waitStatus('Open')
+    await waitEnabled('Start', 'Complete')
     expect(enabled('Start')).toBe(true)
     expect(enabled('Complete')).toBe(true)
   })
 
   it('an in-progress action offers Complete but not Start', async () => {
-    await openFinding('carol', 'inprog')
+    const s = await openFinding('carol', 'inprog')
     await waitStatus('In progress')
+    await waitEnabled('Complete')
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(true)
   })
@@ -174,6 +189,7 @@ describe('finding page action panel', () => {
     const s = await openFinding('bob', 'complete')
     await waitStatus('Open')
     expect(screen.getByLabelText('Completion note')).toBeInTheDocument()
+    await waitEnabled('Complete')
     await user().click(btn('Complete')!)
     await seeText('Note is required')
     expect(s.calls('POST', /action\/status/)).toHaveLength(0)
@@ -188,6 +204,7 @@ describe('finding page action panel', () => {
     const s = await openFinding('bob', 'complete')
     await waitStatus('Open')
     await user().type(screen.getByLabelText('Completion note'), 'Guardrail installed')
+    await waitEnabled('Complete')
     await user().click(btn('Complete')!)
     await waitStatus('Done')
     await waitFor(() => expect(historyItems()).toHaveLength(2), { timeout: 10000 })
@@ -197,14 +214,16 @@ describe('finding page action panel', () => {
     expect(a.completion_note).toBe('Guardrail installed')
     expect(a.completed_at).not.toBeNull()
     expect(s.calls('POST', /action\/status/)[0].body).toMatchObject({ status: 'done', note: 'Guardrail installed' })
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(false)
   })
 
   it('a finished action opened later shows Done and its full history', async () => {
-    await openFinding('carol', 'done')
+    const s = await openFinding('carol', 'done')
     await waitStatus('Done')
     await waitFor(() => expect(historyItems()).toHaveLength(2), { timeout: 10000 })
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(false)
   })
@@ -213,8 +232,9 @@ describe('finding page action panel', () => {
     const a = await apiAs('alice')
     const list = (await a.get(`/api/projects/${P}/findings`)).json as any[]
     const base = list.find((f) => !f.description.startsWith(tag))!
-    await openAs('bob', `/projects/${P}/safety/findings/${base.id}`)
+    const s = await openAs('bob', `/projects/${P}/safety/findings/${base.id}`)
     await waitFor(() => expect(screen.getByLabelText('Assignee')).toBeInTheDocument(), { timeout: 10000 })
+    await settle(s)
     expect(enabled('Start')).toBe(false)
     expect(enabled('Complete')).toBe(false)
     expect(historyItems()).toHaveLength(0)
@@ -223,6 +243,7 @@ describe('finding page action panel', () => {
   it('shows the server detail in an alert when the action changed meanwhile (409)', async () => {
     await openFinding('bob', 'stale')
     await waitStatus('Open')
+    await waitEnabled('Start')
     await setStatus('alice', 'stale', 'done', 'closed elsewhere')
     expect(enabled('Start')).toBe(true) // the page still shows the old state
     await user().click(btn('Start')!)

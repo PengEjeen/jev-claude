@@ -66,8 +66,14 @@ export class Session {
   log: Logged[] = []
   failIf: RegExp | null = null // network error for matching paths
   delayMs = 0 // delay for non-login requests
+  pending = 0 // requests in flight
 
   fetch = async (input: any, init: any = {}): Promise<Response> => {
+    this.pending++
+    try { return await this.send(input, init) } finally { this.pending-- }
+  }
+
+  private send = async (input: any, init: any): Promise<Response> => {
     let url: string = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     let method: string = (init.method || (typeof input === 'object' && input.method) || 'GET').toUpperCase()
     let bodyText: any = init.body
@@ -168,6 +174,17 @@ export async function apiAs(username: string) {
     put: (p: string, b?: any) => s.api('PUT', p, b),
     delete: (p: string, b?: any) => s.api('DELETE', p, b),
   }
+}
+
+/** Resolves once no request is in flight and none has started for `quiet` ms, so controls that change late (e.g. after
+ * the current user loads, or on a short timer) have changed. Use before asserting that something stays disabled or absent. */
+export async function settle(s: Session, quiet = 500) {
+  let seen = -1
+  let since = 0
+  await waitFor(() => {
+    if (s.pending || s.log.length !== seen) { seen = s.log.length; since = Date.now() }
+    expect(Date.now() - since).toBeGreaterThanOrEqual(quiet)
+  }, { timeout: 10000, interval: 50 })
 }
 
 export const user = () => userEvent.setup()
