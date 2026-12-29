@@ -13,9 +13,10 @@ describe("routeModel", () => {
     ["rename a variable in util.ts", "jev-builder", { effort: "low" }],
     ["fix the typo in the README", "jev-builder", { effort: "low" }],
     ["문서 오타 수정", "jev-builder", { effort: "low" }],
-    ["Fix the race condition in the queue", "jev-builder", { effort: "high" }],
-    ["Fix the race condition and the auth bypass", "jev-builder", { model: "opus", effort: "high", direction: "up" }],
-    ["동시성 문제와 보안 취약점 수정", "jev-builder", { model: "opus", effort: "high", direction: "up" }],
+    ["Fix the race condition in the queue", "jev-builder", {}],
+    ["Fix the race condition and the auth bypass", "jev-builder", {}],
+    ["동시성 문제와 보안 취약점 수정", "jev-builder", {}],
+    [`Fix the race condition, auth bypass and data migration? Why? How? ${"x ".repeat(1000)}`, "jev-builder", {}],
     ["Fix the failing parser test", "jev-builder", {}],
     ["find where foo is defined", "jev-explorer", { effort: "low" }],
     ["Where is X? Where is Y? Where is Z?", "jev-explorer", { effort: "high" }],
@@ -58,7 +59,7 @@ describe("routeModel", () => {
   });
 
   it("a single hard signal changes effort, never the model", () => {
-    for (const agent of ["jev-builder", "jev-explorer", "jev-researcher", "jev-architect"]) {
+    for (const agent of ["jev-explorer", "jev-researcher", "jev-architect"]) {
       expect(route(agent, "Look into the race condition").model).toBeUndefined();
     }
   });
@@ -77,19 +78,19 @@ describe("routeModel", () => {
   });
 
   it("respects an explicit model or effort per field", () => {
-    const prompt = "Fix the race condition and the auth bypass";
-    expect(route("jev-builder", prompt, { explicitModel: "haiku" })).toMatchObject({ effort: "high" });
-    expect(route("jev-builder", prompt, { explicitModel: "haiku" }).model).toBeUndefined();
-    expect(route("jev-builder", prompt, { explicitEffort: "low" })).toMatchObject({ model: "opus" });
-    expect(route("jev-builder", prompt, { explicitEffort: "low" }).effort).toBeUndefined();
+    expect(route("jev-researcher", research.prompt, { explicitModel: "haiku" })).toMatchObject({ effort: "xhigh" });
+    expect(route("jev-researcher", research.prompt, { explicitModel: "haiku" }).model).toBeUndefined();
+    expect(route("jev-researcher", research.prompt, { explicitEffort: "low" })).toMatchObject({ model: "opus" });
+    expect(route("jev-researcher", research.prompt, { explicitEffort: "low" }).effort).toBeUndefined();
+    expect(route("jev-builder", hard.prompt, { failStreak: 1, explicitModel: "sonnet" }).model).toBeUndefined();
   });
 
   it("skips what the environment fixes", () => {
-    const prompt = "Fix the race condition and the auth bypass";
-    const forced = routeModel({ agent: "jev-builder", prompt, env: { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1" } });
+    const { prompt } = research;
+    const forced = routeModel({ agent: "jev-researcher", prompt, env: { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1" } });
     expect(forced.model).toBeUndefined();
-    expect(forced.effort).toBe("high");
-    const leveled = routeModel({ agent: "jev-builder", prompt, env: { CLAUDE_CODE_EFFORT_LEVEL: "max" } });
+    expect(forced.effort).toBe("xhigh");
+    const leveled = routeModel({ agent: "jev-researcher", prompt, env: { CLAUDE_CODE_EFFORT_LEVEL: "max" } });
     expect(leveled.effort).toBeUndefined();
     expect(leveled.model).toBe("opus");
   });
@@ -139,12 +140,20 @@ function hook(script: string, input: object, env: Record<string, string> = {}) {
 }
 const events = () => readFileSync(join(config, "jev-router", "events.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
 const hard = { subagent_type: "jev-builder", description: "d", prompt: "Fix the race condition and the auth bypass", run_in_background: false };
+// Roles still routed by the prompt: these two get a stronger model and more effort.
+const explore = { ...hard, subagent_type: "jev-explorer", prompt: "Where is the auth check? Where is the race condition? Where is the lock?" };
+const research = { ...hard, subagent_type: "jev-researcher", prompt: "Compare auth and migration and crypto options? Which? Why? How?" };
 
 describe("fork hook model routing", () => {
   it("adds model and effort on the fallback route and keeps every field", () => {
-    const output = hook("bin/claude-fork.ts", { tool_input: hard });
-    expect(output.updatedInput).toEqual({ ...hard, model: "opus", effort: "high" });
-    expect(events().find(e => e.event === "fork")).toMatchObject({ source: "fallback", routedModel: "opus", routedEffort: "high", modelApplied: true });
+    const output = hook("bin/claude-fork.ts", { tool_input: explore });
+    expect(output.updatedInput).toEqual({ ...explore, model: "sonnet", effort: "high" });
+    expect(events().find(e => e.event === "fork")).toMatchObject({ source: "fallback", routedModel: "sonnet", routedEffort: "high", modelApplied: true });
+  }, 20_000);
+
+  it("leaves a builder on its default model and effort whatever the words", () => {
+    expect(hook("bin/claude-fork.ts", { tool_input: hard })).toBeNull();
+    expect(events().find(e => e.event === "fork")).toMatchObject({ source: "fallback", modelApplied: false });
   }, 20_000);
 
   it("changes only effort for a mechanical builder task", () => {
@@ -160,30 +169,30 @@ describe("fork hook model routing", () => {
   }, 30_000);
 
   it("leaves a caller's model, env-forced effort and fork-mode calls alone", () => {
-    expect(hook("bin/claude-fork.ts", { tool_input: { ...hard, model: "haiku", effort: "low" } })).toBeNull();
-    expect(hook("bin/claude-fork.ts", { tool_input: hard }, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1", CLAUDE_CODE_EFFORT_LEVEL: "low" })).toBeNull();
-    expect(hook("bin/claude-fork.ts", { tool_input: { description: "d", prompt: hard.prompt } })).toBeNull();
+    expect(hook("bin/claude-fork.ts", { tool_input: { ...explore, model: "haiku", effort: "low" } })).toBeNull();
+    expect(hook("bin/claude-fork.ts", { tool_input: explore }, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1", CLAUDE_CODE_EFFORT_LEVEL: "low" })).toBeNull();
+    expect(hook("bin/claude-fork.ts", { tool_input: { description: "d", prompt: explore.prompt } })).toBeNull();
   }, 30_000);
 
   it("never rewrites in auto mode and records the decision as not applied", () => {
-    const output = hook("bin/claude-fork.ts", { tool_input: hard, permission_mode: "auto" });
+    const output = hook("bin/claude-fork.ts", { tool_input: explore, permission_mode: "auto" });
     expect(output?.updatedInput).toBeUndefined();
-    expect(events().find(e => e.event === "fork")).toMatchObject({ routedModel: "opus", routedEffort: "high", direction: "up", modelApplied: false, appliedReason: "auto-mode" });
+    expect(events().find(e => e.event === "fork")).toMatchObject({ routedModel: "sonnet", routedEffort: "high", direction: "up", modelApplied: false, appliedReason: "auto-mode" });
   }, 20_000);
 });
 
 describe("result hook", () => {
   const post = (response: unknown, extra: object = {}) => hook("bin/claude-result.ts", {
-    hook_event_name: "PostToolUse", tool_name: "Agent", tool_input: hard, tool_response: response, ...extra,
+    hook_event_name: "PostToolUse", tool_name: "Agent", tool_input: research, tool_response: response, ...extra,
   });
   const applied = () => events().filter(e => e.event === "agent_applied");
 
   it("records the resolved model next to what the fork hook requested", () => {
-    hook("bin/claude-fork.ts", { tool_input: hard, tool_use_id: "toolu_x" });
+    hook("bin/claude-fork.ts", { tool_input: research, tool_use_id: "toolu_x" });
     post({ resolvedModel: "claude-opus", modelsUsed: ["claude-opus"], totalTokens: 12, totalDurationMs: 34, totalToolUseCount: 5, status: "completed", agentId: "a1" }, { tool_use_id: "toolu_x" });
     expect(applied()).toMatchObject([{
-      agent: "jev-builder", resolvedModel: "claude-opus", modelsUsed: ["claude-opus"], totalTokens: 12,
-      durationMs: 34, toolUses: 5, status: "completed", agentId: "a1", requestedModel: "opus", requestedEffort: "high",
+      agent: "jev-researcher", resolvedModel: "claude-opus", modelsUsed: ["claude-opus"], totalTokens: 12,
+      durationMs: 34, toolUses: 5, status: "completed", agentId: "a1", requestedModel: "opus", requestedEffort: "xhigh",
     }]);
     expect(events().filter(e => e.event === "agent_result")).toHaveLength(1);
   }, 30_000);
@@ -194,7 +203,7 @@ describe("result hook", () => {
     [{ modelsUsed: ["claude-opus-5-1"] }, true],
     [{ status: "async_launched" }, "unknown"],
   ])("marks applied from the model that ran: %j", (response, expected) => {
-    hook("bin/claude-fork.ts", { tool_input: hard, tool_use_id: "toolu_a" });
+    hook("bin/claude-fork.ts", { tool_input: research, tool_use_id: "toolu_a" });
     post(response, { tool_use_id: "toolu_a" });
     expect(applied()[0].applied).toBe(expected);
   }, 30_000);
@@ -205,7 +214,7 @@ describe("result hook", () => {
   }, 20_000);
 
   it("is unknown for a request made in auto mode, as nothing was applied", () => {
-    hook("bin/claude-fork.ts", { tool_input: hard, tool_use_id: "toolu_b", permission_mode: "auto" });
+    hook("bin/claude-fork.ts", { tool_input: research, tool_use_id: "toolu_b", permission_mode: "auto" });
     post({ resolvedModel: "claude-opus-5-1" }, { tool_use_id: "toolu_b" });
     expect(applied()[0].applied).toBe("unknown");
   }, 30_000);

@@ -68,9 +68,8 @@ export function routeModel(input: ModelRouteInput): ModelRoute {
 
   // Role and model are judged apart: a model is set only when it differs from the role's default tier.
   if (role === "jev-builder" && !readOnly) {
+    // Words in the prompt never raise a builder; only a failure does.
     if (failStreak >= 1) [model, why] = ["opus", "repeated capability failure"];
-    else if (hard >= 2) [model, effort, why] = ["opus", "high", `${hard} independent hard signals`];
-    else if (hard === 1) [effort, why] = ["high", "one hard signal: effort only"];
     else if (mechanical && text.length < SHORT) [effort, why] = ["low", "mechanical task"];
   } else if (role === "jev-explorer") {
     if (hard >= 2 || (hard >= 1 && multi)) [model, effort, why] = ["sonnet", "high", "hard multi-signal lookup"];

@@ -532,12 +532,8 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
       const agentType = readOnly ? "jev-explorer" : "jev-builder";
       const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
-      // the bundle is as hard as its hardest member: high difficulty or risk raises a builder's effort, both high also its model
-      const hi = (x?: Level) => x === "high";
-      if (!readOnly && (hi(difficulty[i]) || hi(risk[i]))) {
-        if (!locks.effort && !r.effort) r.effort = "high";
-        if (!locks.model && !r.model && hi(difficulty[i]) && hi(risk[i])) r.model = "opus";
-      }
+      // the bundle is as hard as its hardest member: the planner's high difficulty or risk raises a builder's effort, never its model
+      if (!readOnly && !locks.effort && !r.effort && (difficulty[i] === "high" || risk[i] === "high")) r.effort = "high";
       pieces.push({
         id: ids[i]!, title: ts.map(t => t.title).join(" + "), prompt: lines.join("\n\n"), agentType,
         ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }),
@@ -550,14 +546,14 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
   }
 }
 
-/** One bounded retry: only a capability or implementation failure on the first attempt, one tier up for builders. */
-export function recoveryFor(input: { text: string; agentType: string; attempts: number; locks?: { model?: string; effort?: string } }): { retry: boolean; model?: string; effort?: string; reason: string } {
+/** One bounded retry: only a capability or implementation failure, and only a capability failure moves a builder to opus; the effort stays the piece's own. `attempts` counts retries already made. */
+export function recoveryFor(input: { text: string; agentType: string; attempts: number; locks?: { model?: string; effort?: string } }): { retry: boolean; model?: string; reason: string } {
   const kind = classifyFailure(input.text);
   if (input.attempts >= 1) return { retry: false, reason: `already retried once (${kind})` };
   if (kind !== "capability" && kind !== "implementation") return { retry: false, reason: `${kind} failure: a stronger model or retry would not help` };
   const l = input.locks ?? {};
-  const r = routeModel({ agent: input.agentType, prompt: "", failStreak: 1, explicitModel: l.model, explicitEffort: l.effort, env: {} });
-  return { retry: true, ...(r.model && { model: r.model }), ...(r.effort && { effort: r.effort }), reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
+  const r = routeModel({ agent: input.agentType, prompt: "", failStreak: kind === "capability" ? 1 : 0, explicitModel: l.model, env: {} });
+  return { retry: true, ...(r.model && { model: r.model }), reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
 }
 
 type Row = { id: string; status: string; checks?: unknown[]; result?: string; reason?: string; contract?: string; assumptions?: string[] };

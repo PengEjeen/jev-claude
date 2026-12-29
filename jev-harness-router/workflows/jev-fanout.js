@@ -89,8 +89,6 @@ var JEV = (() => {
     let why = "default tier";
     if (role === "jev-builder" && !readOnly) {
       if (failStreak >= 1) [model, why] = ["opus", "repeated capability failure"];
-      else if (hard >= 2) [model, effort, why] = ["opus", "high", `${hard} independent hard signals`];
-      else if (hard === 1) [effort, why] = ["high", "one hard signal: effort only"];
       else if (mechanical && text.length < SHORT) [effort, why] = ["low", "mechanical task"];
     } else if (role === "jev-explorer") {
       if (hard >= 2 || hard >= 1 && multi) [model, effort, why] = ["sonnet", "high", "hard multi-signal lookup"];
@@ -643,11 +641,7 @@ For each check you run set checks[].criterion to that [id], checks[].state to pa
         if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
         const agentType = readOnly ? "jev-explorer" : "jev-builder";
         const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
-        const hi = (x) => x === "high";
-        if (!readOnly && (hi(difficulty[i]) || hi(risk[i]))) {
-          if (!locks.effort && !r.effort) r.effort = "high";
-          if (!locks.model && !r.model && hi(difficulty[i]) && hi(risk[i])) r.model = "opus";
-        }
+        if (!readOnly && !locks.effort && !r.effort && (difficulty[i] === "high" || risk[i] === "high")) r.effort = "high";
         pieces.push({
           id: ids[i],
           title: ts.map((t) => t.title).join(" + "),
@@ -673,8 +667,8 @@ For each check you run set checks[].criterion to that [id], checks[].state to pa
     if (input.attempts >= 1) return { retry: false, reason: `already retried once (${kind})` };
     if (kind !== "capability" && kind !== "implementation") return { retry: false, reason: `${kind} failure: a stronger model or retry would not help` };
     const l = input.locks ?? {};
-    const r = routeModel({ agent: input.agentType, prompt: "", failStreak: 1, explicitModel: l.model, explicitEffort: l.effort, env: {} });
-    return { retry: true, ...r.model && { model: r.model }, ...r.effort && { effort: r.effort }, reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
+    const r = routeModel({ agent: input.agentType, prompt: "", failStreak: kind === "capability" ? 1 : 0, explicitModel: l.model, env: {} });
+    return { retry: true, ...r.model && { model: r.model }, reason: `${kind} failure: one retry${r.model ? ` on ${r.model}` : ""}` };
   }
   var STATES = ["pass", "fail", "not-run", "env-blocked"];
   function summarizeVerification(pieces, rows) {
@@ -858,6 +852,8 @@ for (let j = 1; j < writers.length; j++) for (let i = 0; i < j; i++) {
   ;(l.serializedBy ||= []).push(e.id)
 }
 
+// What a worker asks the user to confirm; the code keeps every entry, the lead cuts the list.
+const ASSUMPTION_RULE = 'Report an assumption only when the request leaves it open and a different choice would change who may see, open or do something, what data is stored, changed, deleted, lost or exposed, an external contract others rely on, or a main behaviour most users would notice at once. Always report a choice about access or data, even when the server already enforces it or it only hides or disables a control for a role, for example "The Import CSV button is shown only to managers"; saying it only in decisions is wrong, and it does not count against the limit. Wording, singular or plural, whitespace, empty states, default selections, button disabling in edge cases, status-code choices and leftover selections are not assumptions: put them in decisions. At most 2 others per task (also per task when you do several), most important first; none is a normal answer'
 // Workers return {ok, summary, files, checks, followups}; ok:true is the only success signal we trust.
 const SCHEMA = {
   type: 'object',
@@ -868,7 +864,7 @@ const SCHEMA = {
     followups: { type: 'array', items: { type: 'string' } },
     contract: { type: 'string', description: 'the exact endpoints, field names and response shapes you implemented that dependent steps rely on' },
     decisions: { type: 'string', description: 'implementation choices the next step or the lead should know, one short line each; leave out when there were none' },
-    assumptions: { type: 'array', items: { type: 'string' }, description: 'gaps of the request you filled yourself: behaviour a user would notice that it does not state (who sees or may do something, limits, defaults). One plain sentence each, understandable without the code; no implementation details; leave out when there were none' },
+    assumptions: { type: 'array', items: { type: 'string' }, description: `gaps of the request you filled yourself. ${ASSUMPTION_RULE}. One plain sentence each, understandable without the code; no implementation details; leave out when there were none` },
     open: { type: 'string', description: 'what is unresolved or untested: anything the next step or the lead must check; leave out when there is nothing' },
   },
   required: ['ok', 'summary'],
@@ -920,7 +916,7 @@ const inject = p => {
 const prompt = p =>
   p.prompt + '\n\n' + inject(p) +
   (p.readOnly ? 'Read-only: do not edit any file. Report what you found.' : `${p.prompt.includes('Edit only these files') ? '' : `Edit only these files: ${p.files.join(', ')}. `}Report commands run, results, files changed.\nBash: one plain command per call; avoid compound commands, brace expansion and shell variables. Never \`sleep\` to wait for other workers, and test only your own module unless your task says otherwise.`) +
-  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (implementation choices), assumptions (behaviour the request does not state and you decided, for the user to confirm; keep these apart from decisions), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.'
+  '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (implementation choices), assumptions (behaviour the request does not state and you decided, for the user to confirm; ' + ASSUMPTION_RULE + '; keep these apart from decisions), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.'
 
 let active = 0
 const waiters = []
@@ -928,11 +924,11 @@ const acquire = async () => { if (active < MAX_RUN) { active++; return } await n
 const release = () => { const w = waiters.shift(); if (w) w(); else active-- }
 
 const agentOf = p => p.agentType || (p.readOnly ? 'jev-explorer' : 'jev-builder')
-// retry = {model?, effort?, why} for the single recovery run of a failed piece
+// retry = {model?, why} for the single recovery run of a failed piece
 const run = async (p, retry) => {
   // agent() takes no tool list, so the server a piece was planned with comes with its agent definition
   const o = { label: p.title, phase: 'Run', agentType: request && p.mcp ? JEV.mcpAgentType(agentOf(p), p.mcp) : agentOf(p), schema: SCHEMA }
-  const model = (retry && retry.model) || p.model, effort = (retry && retry.effort) || p.effort
+  const model = (retry && retry.model) || p.model, effort = p.effort
   if (model) o.model = model
   if (effort) o.effort = effort
   await acquire()
@@ -973,8 +969,8 @@ const execute = async p => {
     let s = await run(p)
     // Request mode only: one bounded retry when the failure looks like a capability gap; env/spec/unknown are never retried.
     if (request && s.status === 'failed') {
-      const rec = JEV.recoveryFor({ text: s.summary || s.reason || '', agentType: agentOf(p), attempts: 1, locks })
-      if (rec && rec.retry) s = { ...await run(p, { model: rec.model, effort: rec.effort, why: (s.summary || s.reason || '').slice(0, 200) }), retried: true, retryReason: rec.reason }
+      const rec = JEV.recoveryFor({ text: s.summary || s.reason || '', agentType: agentOf(p), attempts: 0, locks })
+      if (rec && rec.retry) s = { ...await run(p, { model: rec.model, why: (s.summary || s.reason || '').slice(0, 200) }), retried: true, retryReason: rec.reason }
     }
     state.set(p.id, s)
   }

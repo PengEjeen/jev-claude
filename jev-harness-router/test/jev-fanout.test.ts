@@ -190,6 +190,17 @@ describe("jev-fanout results and progress", () => {
     expect(calls[0]!.prompt).toMatch(/assumptions \(behaviour the request does not state.*keep these apart from decisions/);
     expect(JSON.stringify(calls[0]!.opts.schema)).toContain('"assumptions":{"type":"array"');
     expect(calls[1]!.prompt).not.toContain("Bash:");
+    const { description } = (calls[0]!.opts.schema as { properties: { assumptions: { description: string } } }).properties.assumptions;
+    for (const text of [calls[0]!.prompt, description]) {
+      expect(text).toMatch(/only when the request leaves it open and a different choice would change who may see, open or do something.*stored, changed, deleted, lost or exposed.*external contract.*main behaviour/);
+      expect(text).toMatch(/Always report a choice about access or data, even when the server already enforces it.*hides or disables a control for a role.*"The Import CSV button is shown only to managers"; saying it only in decisions is wrong, and it does not count against the limit/);
+      expect(text).toMatch(/default selections.*leftover selections are not assumptions: put them in decisions/);
+      expect(text).toMatch(/At most 2 others per task \(also per task when you do several\), most important first; none is a normal answer/);
+    }
+  });
+  it("keeps every assumption a worker reports, even over its limit", async () => {
+    const out = await run({ pieces: [w("a", ["a"])] }, { reply: () => okR("a", { assumptions: ["one", "two", "three"] }) }) as { assumptions?: string[] }[];
+    expect(out[0]!.assumptions).toEqual(["one", "two", "three"]);
   });
   it("marks a decisions or open note over 600 characters as cut and omits empty fields from the row", async () => {
     const out = await run({ pieces: [w("a", ["a"]), w("b", ["b"])] }, { reply: l => l === "a" ? okR("a", { decisions: "d".repeat(900) }) : okR(l) }) as { id: string; decisions?: string; open?: string; contract?: string }[];
@@ -282,7 +293,7 @@ const STUB = `var JEV = {
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
     pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.shared ? ' [shared:' + o.shared + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
   summarizeVerification: (ps, rows) => ({ unverified: [], interfaces: [], seen: rows.map(r => r.id) }),
-  recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', effort: 'high', reason: 'capability gap' } : { retry: false, reason: 'env' },
+  recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', reason: 'capability gap' } : { retry: false, reason: 'env' },
 };`;
 const reqSrc = src.replace(/\/\/ <jev-core:begin>[\s\S]*?\/\/ <jev-core:end>/, () => STUB);
 const task = (id: string, extra: object = {}) => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}.ts`], ...extra });
@@ -404,7 +415,7 @@ describe("jev-fanout request mode", () => {
       reply: l => { if (l === "a" && n++ === 0) return { ok: false, summary: "capability: too hard" }; if (l === "b") return { ok: false, summary: "EACCES denied" }; return okR(l); } });
     const ran = (l: string) => calls.filter(c => c.opts.label === l);
     expect(ran("a")).toHaveLength(2);
-    expect(ran("a")[1]!.opts).toMatchObject({ model: "opus", effort: "high" });
+    expect(ran("a")[1]!.opts.model).toBe("opus");
     expect(ran("b")).toHaveLength(1);
     expect(ran("c")).toHaveLength(1);
     expect(st(out.results)).toEqual({ a: "ok", b: "failed", c: "ok" });
@@ -481,6 +492,19 @@ describe("jev-fanout direct outcome (real core)", () => {
     const out = await runReal({ request: "x" }, { tasks: ["a", "b"].map(id => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}/`], size: "large" })) }, calls);
     expect(out.plan.strategy).toBe("parallel");
     expect(calls.filter(c => c.opts.agentType === "jev-builder")).toHaveLength(2);
+  });
+  it("starts a builder on its default model whatever the words, and retries a capability failure once on opus", async () => {
+    const calls: Calls = [];
+    const plan = { tasks: [{ id: "a", title: "a", requirement: "fix the auth race condition in the payment migration", writes: ["a/"], size: "large", difficulty: "high", risk: "high" }] };
+    const out: Req = await new AsyncFunction("args", "agent", "parallel", "log", src)({ request: "x" }, async (prompt: string, opts: Opts) => {
+      calls.push({ prompt, opts });
+      return opts.label === "plan" ? plan : calls.length === 2 ? { ok: false, summary: "tests still fail after the fix" } : okR("a");
+    }, () => {}, () => {});
+    expect(calls.map(c => c.opts.agentType)).toEqual(["jev-explorer", "jev-builder", "jev-builder"]);
+    expect(calls[1]!.opts.model).toBeUndefined();
+    expect(calls[2]!.opts.model).toBe("opus");
+    expect(calls[2]!.opts.effort).toBe(calls[1]!.opts.effort);
+    expect(out.results[0]).toMatchObject({ status: "ok", retried: true });
   });
   it("a planner failure still falls back to one builder", async () => {
     const calls: Calls = [];

@@ -185,6 +185,13 @@ and its `jev-builder` calls; subagents are never blocked, and the next prompt re
 lead to do it itself, naming a direct builder or forbidding agents skips the routing. Not enforced:
 Bash writes, edits made while a background workflow still runs, and sessions without a Workflow tool.
 
+#### Model of a worker
+
+`jev-builder` starts on its default model (Sonnet) whatever the prompt says: neither its words nor its length raise the model or
+the effort. It runs on Opus only after a capability failure (tests or logic still wrong: the one `jev-fanout` retry, or a failed
+Codex QA run) or when the caller names the model. Any other retry stays on the same model. A task the planner rates high in
+difficulty or risk gets effort `high`, and a short mechanical one effort `low`. The other roles are still routed by the prompt.
+
 #### Skills and MCP servers of a worker
 
 - **Role and policy skills** are fixed: `jev-builder` preloads `ponytail:ponytail`, and by the delegation rule in
@@ -205,8 +212,12 @@ Bash writes, edits made while a background workflow still runs, and sessions wit
   `events.jsonl` holds what was `selected`, the planner's `reasons` and what it really `used` (calls that failed do not count).
 
 A worker reports behaviour that the request does not state and that it decided itself as `assumptions`, apart from its other
-`decisions`. The result collects them in `verification.assumptions` (`{task, assumption}`), and the routed text has the lead list
-them to the user as choices to confirm. They start no extra check or agent.
+`decisions`, and only when another choice would change permissions, data, an external contract or a main behaviour. A choice
+about who may see, open or do something ("The Import CSV button is shown only to managers"), or about what data is stored,
+changed, deleted or exposed, is always reported, even when the server already enforces it; of the others at most 2 per task,
+most important first. The result keeps every reported entry in `verification.assumptions` (`{task, assumption}`), and
+the routed text has the lead show at most 5 as choices to confirm (all permission, security and data ones even beyond 5),
+saying how many were left out. They start no extra check or agent.
 
 #### Full suite after a code change
 

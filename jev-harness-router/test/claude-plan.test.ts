@@ -138,12 +138,15 @@ describe("registerPlan routing and output", () => {
     const hard = { requirement: "Fix the race condition and deadlock in the auth token refresh." };
     const r = ok(plan("parallel", [task("a", hard), task("b", { ...hard, model: "claude-haiku-5-5", effort: "low" }), task("c", { requirement: "Rename a variable (typo)." })]));
     const t = (id: string) => r.tasks.find(x => x.id === id)!;
-    expect(t("a")).toMatchObject({ model: "opus", effort: "high" });
+    expect(t("a").model).toBeUndefined();
+    expect(t("a").effort).toBeUndefined();
     expect(t("b")).toMatchObject({ model: "haiku", effort: "low" });
     expect(t("c").effort).toBe("low");
+    const research = task("a", { requirement: "Compare auth and migration options? Which? Why? How?", readOnly: true, files: [], agent: "jev-researcher" });
+    expect(ok(plan("delegate", [research])).tasks[0]!.model).toBe("opus");
     process.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE = "1";
     sessionId = "locked";
-    expect(ok(plan("delegate", [task("a", hard)])).tasks[0]!.model).toBeUndefined();
+    expect(ok(plan("delegate", [research])).tasks[0]!.model).toBeUndefined();
   });
 
   it("puts the marker first and the requirement verbatim, with done and file scope", () => {

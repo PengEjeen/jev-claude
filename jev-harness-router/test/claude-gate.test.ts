@@ -281,7 +281,8 @@ describe("gate: simple passes, unknown scope routes", () => {
     expect(r.text).toContain("rerun only the tests related to the fix");
     expect(r.text).toContain("no reviewer or other verification agent");
     expect(r.text).toContain("what you checked and what you fixed");
-    expect(r.text).toMatch(/verification\.assumptions.*list every one of them to the user, in plain language, as choices to confirm.*even when nothing else is left.*no check and start no agent/);
+    expect(r.text).toMatch(/verification\.assumptions.*list them to the user as choices to confirm.*at most 5 across all tasks, one short plain sentence each, most important first, merging duplicates.*how many smaller ones were left out and offer them on request.*even when nothing else is left.*no check and start no agent/i);
+    expect(r.text).toMatch(/Never drop a choice about permissions \(who may see, open or do something, also when it only hides or disables a control for a role.*security.*stored, changed, deleted, lost or exposed: if more than 5 such exist, show them all/);
     expect(r.text).not.toContain("Nothing else");
     expect(r.text.startsWith(MARKER)).toBe(true);
     expect(r.text.match(/Call the Workflow tool/g)).toHaveLength(1);

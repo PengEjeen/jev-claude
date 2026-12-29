@@ -303,9 +303,13 @@ describe("feature bundles and worker prompt", () => {
 
 describe("routing and catalog", () => {
   const hard = [{ id: "s", title: "s", requirement: "fix the race condition deadlock in the concurrent payment queue", writes: ["q/"], size: "large" }];
-  it("routes by task text and honours locks", () => {
+  it("never raises a builder by task text, only its effort by planner rating, and honours locks", () => {
     const p = plan(hard);
-    expect(p.pieces[0]!.model).toBe("opus");
+    expect(p.pieces[0]!.model).toBeUndefined();
+    expect(p.pieces[0]!.effort).toBeUndefined();
+    const rated = plan([{ ...hard[0], difficulty: "high", risk: "high" }]);
+    expect(rated.pieces[0]!.model).toBeUndefined();
+    expect(rated.pieces[0]!.effort).toBe("high");
     const locked = plan(hard, { locks: { model: "sonnet", effort: "low" } });
     expect(locked.pieces[0]!.model).toBeUndefined();
     expect(locked.pieces[0]!.effort).toBeUndefined();
@@ -410,6 +414,12 @@ describe("recoveryFor", () => {
   it("retries a capability failure one tier up, once", () => {
     expect(recoveryFor({ text: "tests still fail: expected 1 but received 2", agentType: "jev-builder", attempts: 0 })).toMatchObject({ retry: true, model: "opus" });
     expect(recoveryFor({ text: "tests still fail", agentType: "jev-builder", attempts: 1 }).retry).toBe(false);
+  });
+  it("retries an implementation failure on the same model", () => {
+    const r = recoveryFor({ text: "error TS2345", agentType: "jev-builder", attempts: 0 });
+    expect(r.retry).toBe(true);
+    expect(r.model).toBeUndefined();
+    expect(recoveryFor({ text: "tests still fail", agentType: "jev-explorer", attempts: 0 })).not.toHaveProperty("effort");
   });
   it("does not retry env or spec failures, and respects locks", () => {
     expect(recoveryFor({ text: "EACCES permission denied", agentType: "jev-builder", attempts: 0 })).toMatchObject({ retry: false, reason: expect.stringContaining("env") });
