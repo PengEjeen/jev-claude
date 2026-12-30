@@ -6,7 +6,7 @@ import { banKey } from "../src/claude-ban.ts";
 import { writeTurn } from "../src/claude-turn.ts";
 import { beginPlanTurn } from "../src/claude-plan-state.ts";
 import { pickStrategy, strategyLine } from "../src/claude-strategy.ts";
-import { isRouted, needsPlanFor, NO_WORKFLOW } from "../src/claude-gate.ts";
+import { isGoAhead, isRouted, needsPlanFor, NO_WORKFLOW, USER_REQUEST } from "../src/claude-gate.ts";
 import { statSync } from "node:fs";
 import { boardDisabled, formatEntries, openItems } from "./board-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -69,8 +69,8 @@ async function main() {
   if (isRouted(prompt)) {
     let requestFile: string | undefined;
     try { requestFile = JSON.parse(/"requestFile":("(?:[^"\\]|\\.)*")/.exec(prompt)![1]!); } catch { /* the reason then names no file */ }
-    // Without a Workflow tool there is nothing to wait for.
-    try { beginPlanTurn(sessionId, cwd, false, { transcript, routed: !prompt.includes(NO_WORKFLOW), requestFile }); } catch { /* never fails on plan state */ }
+    // Without a Workflow tool there is nothing to wait for. The user's own words do not count.
+    try { beginPlanTurn(sessionId, cwd, false, { transcript, routed: !prompt.split(USER_REQUEST)[0]!.includes(NO_WORKFLOW), requestFile }); } catch { /* never fails on plan state */ }
     record("route_context", { sessionId, injectedChars: 0, routed: true, complex: false, needsPlan: false });
     return;
   }
@@ -133,6 +133,9 @@ async function main() {
       decided ?? "Strategy undecided. Probe first: read only the scope you need, then pick. Direct: trivial one-file edit or no file change. Delegate: one read-heavy piece to one worker. Parallel: 2+ independent, sizeable pieces with disjoint files, one jev-builder each. Pipeline: B needs A's output. Code changes: Workflow jev-fanout {request}, not the lead.",
       ...(needsPlan === true ? [
         `The first edit needs a plan. Direct: ${planCommand} direct "<why>" --session ${sessionId}. Else Write .jev-plan.json {"strategy":"delegate|parallel|pipeline","reason","tasks":[{id,title,requirement,files,readOnly,dependsOn}]}, then ${planCommand} register --file .jev-plan.json --session ${sessionId}; it prints the call to run.`,
+      ] : []),
+      ...(isGoAhead(prompt) ? [
+        "This reply is a go-ahead for your own last proposal: if that is code work, call Workflow jev-fanout yourself with it as the request; for commit, push, install or running something, act directly.",
       ] : []),
       "Workers must not share files; if unavoidable, ask the user before using worktree isolation.",
       "Before reporting done, map each requirement to a check; run existing tests of touched modules too; widen to the whole suite only for shared/public interfaces or high risk; on failure fix and rerun at most twice, then report what still fails.",

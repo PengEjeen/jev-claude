@@ -259,7 +259,7 @@ function fakeInstall(claude: "missing" | "ok" | "fail", env: Record<string, stri
   writeFileSync(join(base, "skills/creative-web-development/SKILL.md"), "skill\n");
   writeFileSync(join(fake, "package.json"), "{}\n");
   writeFileSync(join(fake, ".env"), "INFERENCE_API_KEY=test\n");
-  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts", "board-post-tool.mjs", "board-send-policy.mjs", "claude-checkpoint.ts"]) writeFileSync(join(fake, "bin", script), "");
+  for (const script of ["claude-hook.ts", "claude-fork.ts", "claude-result.ts", "claude-handoff.ts", "board-post-tool.mjs", "board-send-policy.mjs", "claude-checkpoint.ts", "test-guard.mjs"]) writeFileSync(join(fake, "bin", script), "");
   for (const name of ["jev-explorer", "jev-builder", "jev-architect", "jev-researcher", "jev-reviewer"]) {
     writeFileSync(join(fake, ".claude/agents", `${name}.md`), readFileSync(join(repo, ".claude/agents", `${name}.md`)));
   }
@@ -381,6 +381,29 @@ describe("install.sh install", () => {
     });
     expect(result.status).toBe(0);
     expect(groups("PreToolUse", "claude-checkpoint.ts")).toHaveLength(0);
+  }, 30_000);
+});
+
+describe("install.sh test guard", () => {
+  it("registers it before Bash and after Bash and edits, reports it, and uninstall removes it", () => {
+    expect(fakeInstall("ok").status).toBe(0);
+    const groups = (): { event: string; matcher?: string; command: string; timeout: number }[] =>
+      Object.entries(JSON.parse(readFileSync(join(config, "settings.json"), "utf8")).hooks ?? {}).flatMap(([event, list]) =>
+        (list as { matcher?: string; hooks: { command: string; timeout: number }[] }[]).flatMap(g => g.hooks
+          .filter(h => h.command.includes("bin/test-guard.mjs")).map(h => ({ event, matcher: g.matcher!, command: h.command, timeout: h.timeout }))));
+    expect(groups()).toMatchObject([
+      { event: "PreToolUse", matcher: "Bash", timeout: 5 },
+      { event: "PostToolUse", matcher: "Bash|Edit|Write|NotebookEdit", timeout: 5 },
+    ]);
+    expect(groups()[0]!.command).toContain("exec node bin/test-guard.mjs");
+    const run = (action: string) => spawnSync("bash", [join(temp, `checkout-${runs}`, "install.sh"), action], {
+      env: { ...process.env, HOME: temp, CLAUDE_CONFIG_DIR: config }, encoding: "utf8", timeout: 20_000,
+    });
+    const status = run("status").stdout;
+    expect(status).toContain("PreToolUse (Bash): OK");
+    expect(status).toContain("PostToolUse (Bash|Edit|Write|NotebookEdit): OK");
+    expect(run("uninstall").status).toBe(0);
+    expect(groups()).toEqual([]);
   }, 30_000);
 });
 

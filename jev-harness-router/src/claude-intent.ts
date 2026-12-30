@@ -16,7 +16,7 @@ const qaOn = /\bqa\b\s*(?:는|를|도)?\s*(?:켜|실행해|다시\s*해|on\b)|\b
 // Asking to be told something is worded as a request but is a question.
 const explainRequest = /(?:알려|설명(?:해)?|말해|가르쳐)\s*(?:줘|줄래|줄\s*수\s*있어|주세요|달라)|\b(?:(?:can|could|would|will) you (?:please )?|please )(?=explain\b|tell me\b|describe\b|clarify\b)/gi;
 // A false match here only costs a router call.
-const requestForm = /줘|줄래|줄\s*수|주라|주세요|주시|주겠|부탁|해라|하라|하세요|해\s*봐|하자|해\s*(?=[.!,~]|$)|고쳐(?![졌져지진])|(?:바꿔|만들어|지워|넣어)(?![졌져지진])|[할칠]\s*수\s*있(?:어|나|니|을까|겠)|시[켜키]|(?:하는|하면|해\s*보는)\s*(?:게|건|거)?\s*어때|\b(?:can|could|would|will) you\b|\bplease\b|\blet'?s\b|\b(?:need|want) you to\b|\bhow about\b|\bwhy (?:don't|not)\b/i;
+export const requestForm = /줘|줄래|줄\s*수|주라|주세요|주시|주겠|부탁|해라|하라|하세요|해\s*봐|하자|해\s*(?=[.!,~]|$)|고쳐(?![졌져지진])|(?:바꿔|만들어|지워|넣어)(?![졌져지진])|[할칠]\s*수\s*있(?:어|나|니|을까|겠)|시[켜키]|(?:하는|하면|해\s*보는)\s*(?:게|건|거)?\s*어때|\b(?:can|could|would|will) you\b|\bplease\b|\blet'?s\b|\b(?:need|want) you to\b|\bhow about\b|\bwhy (?:don't|not)\b/i;
 // Korean asks at the end of a sentence. A question word elsewhere ("뭐해 계속 작업시켜") shows nothing.
 const koreanQuestion = /(?:[?？]|뭐야|뭐지|뭐임|뭔데|뭐냐|뭔가요|어때|어때요|까|까요|나요|가요|냐|냐고|알려|설명)[.~\s]*$|^질문(?:입니다)?[.]?$/;
 const englishQuestion = /^(?:what|why|how|which|where|when|who|is|are|am|was|were|do|does|did|has|have|had|can|could|would|will|should|shall|may|might|any)\b.*\?$/i;
@@ -49,7 +49,10 @@ const koreanGeneral = "수정|변경|편집";
 const koreanAll = String.raw`(?:${koreanGeneral}|생성|추가|삭제|제거|작성)`;
 const koreanSep = String.raw`(?:하거나|하고|이나|나)?\s*(?:[,/·]|또는|및|혹은)?\s*`;
 const koreanItem = String.raw`${koreanAll}${koreanSep}`;
-const koreanVerb = String.raw`(?:(?:${koreanItem})*(?:(?:${koreanGeneral})하지|고치지|바꾸지|건드리지|건들지|손대지)|(?:${koreanItem})*(?:${koreanGeneral})${koreanSep}(?:${koreanItem})*${koreanAll}하지)\s*(?:는\s*)?(?:마|말)(?![^\n]{0,40}(?<!qa\s*)(?:빼고|빼곤|제외하고|말고는))`;
+const koreanDont = String.raw`(?:(?:${koreanItem})*(?:(?:${koreanGeneral})하지|고치지|바꾸지|건드리지|건들지|손대지)|(?:${koreanItem})*(?:${koreanGeneral})${koreanSep}(?:${koreanItem})*${koreanAll}하지)\s*(?:는\s*)?(?:마|말)`;
+// "~면 안 돼" bans only after a verb that changes files or code: "멈추면 안 돼" or "느리면 안 돼" bans nothing. Nor does asking "~면 안 돼?".
+const koreanMustNot = String.raw`(?:${koreanItem})*(?:(?:${koreanGeneral}|삭제|제거)하면|고치면|바꾸면|건드리면|건들면|손대면|지우면)\s*안\s*(?:돼요?|됨|된다|됩니다|되(?:고|니까?))(?=\s*(?:$|[.!,~;])|\s+[^?\s])`;
+const koreanVerb = String.raw`(?:${koreanDont}|${koreanMustNot})(?![^\n]{0,40}(?<!qa\s*)(?:빼고|빼곤|제외하고|말고는))`;
 const noChanges = new RegExp([
   String.raw`${noScopeBefore}\b(?:do not|don't|dont|never)\s+(?:${verbs}\s+(?:(?:to|into|in)\s+)?${target}|make\s+(?:any\s+)?(?:(?:file|code)\s+)?changes(?:\s+to\s+${target})?)\b${unnarrowed}`,
   String.raw`${noScopeBefore}\bwithout\s+(?:${verbsIng}\s+${target}|making\s+(?:any\s+)?changes)\b${unnarrowed}`,
@@ -96,9 +99,16 @@ function qaSwitchedOff(sentences: readonly string[]): boolean {
   return off;
 }
 
-/** Whether what the user typed forbids all changes. Quoted text does not count. */
+export const MARKER = "[JEV-WF]";
+/** True when the mod already routed this prompt (leading marker only). */
+export const isRouted = (text: string): boolean => text.trimStart().startsWith(MARKER);
+
+/**
+ * Whether what the user typed forbids all changes. Quoted text does not count. A routed prompt never does: the gate
+ * routes no request that bans changes, and its own instructions ("do not edit files ...") are not the user's.
+ */
 export function hardBan(message: string): boolean {
-  return bansChanges(unquoted(userText(message)));
+  return !isRouted(message) && bansChanges(unquoted(userText(message)));
 }
 
 /**
@@ -191,7 +201,7 @@ export function claudeIntent(message: string, cwd: string, latestUser = message)
   const explicitLookup = /https?:\/\/|웹\s*검색|검색해|찾아봐|최신|\b(?:web search|look up|browse|latest)\b/i.test(typed);
   const onlyAsks = !explicitLookup && sentences.length > 0 && questions.length === sentences.length;
   const statusQuery = onlyAsks && (completionQuestion.test(typed) || statusRequest.test(typed));
-  const readOnly = bansChanges(own) || toggleOnly || onlyAsks;
+  const readOnly = hardBan(latestUser) || toggleOnly || onlyAsks;
   const djangoReview = !readOnly && /리뷰|검토|\breview(?:er)?\b/i.test(message)
     && (/\bdjango\b/i.test(message) || ["manage.py", "backend/manage.py"].some(file => existsSync(join(cwd, file))));
   return { disableQa, readOnly, djangoReview, statusQuery };
@@ -204,7 +214,7 @@ export function claudeIntent(message: string, cwd: string, latestUser = message)
  */
 export function claudeForkIntent(task: string, cwd: string, latestUser?: string) {
   const own = claudeIntent(task, cwd);
-  const readOnly = own.readOnly || bansChanges(unquoted(userText(latestUser ?? "")));
+  const readOnly = own.readOnly || hardBan(latestUser ?? "");
   return {
     disableQa: latestUser !== undefined && claudeIntent(latestUser, cwd).disableQa,
     readOnly,

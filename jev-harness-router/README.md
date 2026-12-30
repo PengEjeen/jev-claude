@@ -176,14 +176,30 @@ sources, so the lead plans from them. `jev-reviewer` reviews a finished change a
 
 ### Routed requests: code work goes to workers
 
-The `jev-gate` mod turns a work request, or a go-ahead reply to a proposal (`ㅇㅇ`, `해`, `1번`),
-into one `jev-fanout` call, with the last few messages saved beside the request as context and
-attached images saved for the workers. The plan is `direct` (the lead does it) only for a trivial
-one-file edit or no file change; otherwise one `jev-builder` runs it, or several when parallel.
+The `jev-gate` mod turns a work request into one `jev-fanout` call, with the last few messages saved beside the request as
+context and attached images saved for the workers. The routed text opens with that call and ends with the user's own words,
+marked as theirs (the first 800 characters when longer), so the transcript still shows what was asked. Some prompts pass
+through as typed: a reply made only of go-ahead words (`ㅇㅇ`, `해`, `1번`: the lead knows its own proposal, so it calls
+`jev-fanout` itself for code work and runs a commit, push or install directly), a prompt that asks only for commit, push,
+install or a status, and a remark with no request in it (`~잖아`, `~는데`, `~네`). The plan is `direct` (the lead does it) only
+for a trivial one-file edit or no file change; otherwise one `jev-builder` runs it, or several when parallel.
 Until the lead has called the workflow, the `PreToolUse` hooks deny its file edits in the project
 and its `jev-builder` calls; subagents are never blocked, and the next prompt resets it. Telling the
 lead to do it itself, naming a direct builder or forbidding agents skips the routing. Not enforced:
 Bash writes, edits made while a background workflow still runs, and sessions without a Workflow tool.
+
+#### The plan points at the request
+
+The planner does not copy the request into its plan. Per task it returns `refs`: line ranges of the request file, or
+exact headings (their whole sections) for an inline `args.request`, plus `common` references for what applies to every
+task, and a short `requirement` only for what the request does not say in one place. A worker is told to read its lines
+and the common ones before editing; for an inline request the code cuts that text into the prompt. A reference that is
+missing or matches nothing sends the worker to the whole request. Text no reference names is listed in `plan.notes` and
+given to every worker as not assigned; in an inline request blank lines and headings do not count. For a request file
+the code has no text, so it relies on the planner's `requestEnd` and `fileLines`, and counts every line up to
+`requestEnd`; without `requestEnd` the workers read the whole file. Findings are a few pointers, `contract` is returned
+only when another task depends on it, and one coupled unit is reported early as a single task. The planner is asked
+for at most about 1,500 output tokens for one task and 4,000 for four or more; nothing is truncated to get there.
 
 #### Model of a worker
 
@@ -197,7 +213,7 @@ difficulty or risk gets effort `high`, and a short mechanical one effort `low`. 
 - **Role and policy skills** are fixed: `jev-builder` preloads `ponytail:ponytail`, and by the delegation rule in
   `rules/superpowers.md` a bug fix is told to use systematic debugging. Test-driven development is given only when the planner
   sets the task's `tdd` field: `money`, `auth` (as the main purpose), `security`, `data-deletion`, `data-migration` or
-  `user-request`. Ordinary code work writes its tests and runs the touched module's tests once at the end, again only after a fix.
+  `user-request`. Ordinary code work writes its tests and runs them once at the end, again only after a fix (which tests: see below).
 - **Extra skills and one MCP server** are picked per task by the planner while it splits the work; none is the normal answer.
   Each pick is `{key, reason}` and one without a reason is dropped. An MCP server is only for work that needs an external
   service or when the user names it. The planner reads
@@ -221,12 +237,28 @@ saying how many were left out. They start no extra check or agent.
 
 #### Full suite after a code change
 
-Workers test only their own module, on a tree the others are still editing. So the planner also returns
-`fullSuite`: the repository's test commands and, where it has them, type check and build, each `{cmd, cwd?}`,
-confirmed in the repository, `[]` when there is none. Compound commands and `cwd`s outside the repository are dropped.
-When at least one worker changed files the result carries them as `verification.fullSuite`, and the routed text has the
-lead run each once after all rows are back, rerun a failure it caused at most twice, and report the results. No agent
-runs them. A `direct` or read-only plan has none; after a failed planner the lead looks for the suite itself.
+The planner returns `fullSuite`: the repository's test commands and, where it has them, type check and build, each
+`{cmd, cwd?, kind?, scoped?}`, confirmed in the repository, `[]` when there is none. Compound commands and `cwd`s outside
+the repository are dropped, and code renders each to one string `cd '<dir>' && <cmd>` (absolute only when the request file
+is in the planner's `root`). The result always carries them as `verification.fullSuite`, also for a `direct` plan, and the
+routed text has the lead run each once after a change; after a failed planner the lead looks for the suite itself.
+
+A single writing worker gets the same commands and runs them once instead of a separate scoped run. Several writers test
+only what they changed (a type check is allowed); the full test run and build are the lead's. When dependencies are
+missing the planner also returns `install`: a single writer installs first, and for several writers one low-effort step per
+directory installs beside them. Workers prove requirements with kept tests or by reading the code. The done criteria are
+made by code, one per writing task (`<task>.1`, its title and request lines), and `verification.unverified` lists every
+check that did not pass with its note.
+
+#### Test guard
+
+`bin/test-guard.mjs` (registered by `../install.sh`) refuses a test, build, lint or type-check command that already passed
+when nothing changed since: no edit, no other command (a short read-only list aside), the same git state including
+ignored `.env*` files, the same user turn, less than 30 minutes. It guards a `jev-builder` of a request run and the lead of a
+routed turn, so a single worker's pass counts for the lead. Among several writers it also refuses the full test run and
+build. Only a plain command (optionally after `cd <dir> &&`) counts as a pass, and the same command a second time is always
+allowed. It fails open, keeps only hashes under `handoffs/<session id>/guard`, and `JEV_DISABLED=1` turns it off.
+Changes outside git that no command or edit shows (a database changed by another process) are not seen.
 
 `args.request` (a call without the gate) has only the user-level catalog embedded at install time.
 

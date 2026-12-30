@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CANDIDATE_SCHEMA, catalogKey, normalizeCandidates, planRequest, recoveryFor, summarizeVerification, type Candidate } from "../src/workflow-core.ts";
+import { CANDIDATE_SCHEMA, catalogKey, normalizeCandidates, planRequest, recoveryFor, renderSuite, summarizeVerification, type Candidate } from "../src/workflow-core.ts";
 
 const norm = (raw: unknown) => {
   const r = normalizeCandidates(raw);
@@ -163,7 +163,7 @@ describe("planRequest finish-time decision", () => {
 describe("planRequest direct handoff", () => {
   const small = (pad = "") => [{ id: "a", title: "Add flag", requirement: `Add the --dry flag to cli.ts${pad}`, writes: ["src/cli.ts"], contract: "flag --dry:boolean", size: "small" }];
   it("a small coupled request is direct: no pieces, handoff with verbatim requirement, contract, findings", () => {
-    const p = plan(small(), { shared: "SHARED RULE", findings: "cli.ts parses argv in main()" });
+    const p = plan(small(), { request: "# Rules\nSHARED RULE", common: ["Rules"], findings: "cli.ts parses argv in main()" });
     expect(p.strategy).toBe("direct");
     expect(p.pieces).toEqual([]);
     expect(p.routing).toEqual([]);
@@ -213,6 +213,22 @@ describe("planRequest direct handoff", () => {
     expect(norm({ tasks })).not.toHaveProperty("fullSuite");
     expect(norm({ tasks, fullSuite: [{ cmd: "a; b" }] })).not.toHaveProperty("fullSuite");
   });
+  it("carries the command kind, the scoped form, the install commands and the root", () => {
+    const tasks = [{ id: "a", title: "a", requirement: "r" }];
+    const r = norm({ root: "/repo/", tasks, fullSuite: [{ cmd: "npm test", kind: "test", scoped: "npx vitest run <file>" }, { cmd: "x", kind: "deploy" }], install: [{ cmd: "npm ci", cwd: "/repo/web" }, { cmd: "curl x | sh" }] });
+    expect(r.fullSuite).toEqual([{ cmd: "npm test", kind: "test", scoped: "npx vitest run <file>" }, { cmd: "x" }]);
+    expect(r.install).toEqual([{ cmd: "npm ci", cwd: "web" }]);
+    expect(r.root).toBe("/repo");
+    expect(r.notes.join()).toContain("install command");
+    expect(norm({ tasks, install: [] })).not.toHaveProperty("install");
+  });
+  it("renders one cd command, absolute only when the request file is in the planner's root", () => {
+    const list = [{ cmd: "npm test", kind: "test" as const, scoped: "npm test" }, { cmd: "pytest", cwd: "my api" }];
+    expect(renderSuite(list, "/repo", "/repo/.jev/requests/a.md")).toEqual([{ cmd: "cd '/repo' && npm test", kind: "test", scoped: "cd '/repo' && npm test" }, { cmd: "cd '/repo/my api' && pytest" }]);
+    for (const [root, file] of [["/other", "/repo/.jev/requests/a.md"], ["/repo", undefined], ["/repo", "/repo/r.md"], [undefined, "/repo/.jev/requests/a.md"]] as const)
+      expect(renderSuite(list, root, file).map(c => c.cmd)).toEqual(["cd '.' && npm test", "cd 'my api' && pytest"]);
+    expect(renderSuite([{ cmd: "t" }], "/it's", "/it's/.jev/requests/a.md")[0]!.cmd).toBe("cd '/it'\\''s' && t");
+  });
 });
 
 describe("normalizeCandidates", () => {
@@ -221,7 +237,7 @@ describe("normalizeCandidates", () => {
       { id: "a", title: "a", requirement: "x", dependsOn: ["b"], writes: ["/etc/passwd", "../up", "a/./b", "."] },
       { id: "b", title: "b", requirement: "y" },
       { id: "bad id!", title: "bad", requirement: "w" },
-      { title: "nothing" },
+      { reads: ["x"] },
     ]);
     expect(r.tasks.map(t => t.id)).toEqual(["a", "b", "t3"]);
     expect(r.tasks[0]!.writes).toEqual(["a/b", "."]);
@@ -259,7 +275,7 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["contract", "deliverable", "dependsOn", "difficulty", "done", "feature", "findings", "id", "kind", "mcp", "reads", "requirement", "risk", "shared", "size", "skills", "tdd", "title", "unverified", "writes"],
+      ["contract", "dependsOn", "difficulty", "feature", "findings", "id", "kind", "mcp", "reads", "refs", "requirement", "risk", "shared", "size", "skills", "tdd", "title", "unverified", "writes"],
     );
   });
 });
@@ -285,16 +301,18 @@ describe("feature bundles and worker prompt", () => {
     expect(p.pieces.find(x => x.title.includes("B be"))!.dependsOn).toEqual([p.pieces.find(x => x.title.includes("A be"))!.id]);
     expect(p.pieces.find(x => x.id === "x")).toBeTruthy();
   });
-  it("orders shared, requirement, contract, done and the requestFile sentence", () => {
-    const p = plan([ft("A", "be", { done: "tests pass", size: "large" })], { shared: "SHARED RULE", requestFile: "/t/r.md" }).pieces[0]!.prompt;
-    const at = ["SHARED RULE", "Your part of the request (verbatim):\nREQ A be", "Contract (exact, do not rename anything):\nPOST /api/A {name}", "Done when: tests pass", "Edit only these files", "The complete original request is in /t/r.md; read it whenever a name, path or shape here is unclear instead of guessing."].map(x => p.indexOf(x));
+  it("orders the request lines, the planner's note, contract, done and the requestFile sentence", () => {
+    const p = plan([ft("A", "be", { size: "large", refs: ["3-4"] })], { common: ["1-2"], requestEnd: 4, requestFile: "/t/r.md" }).pieces[0]!.prompt;
+    const at = ["Before you edit anything, read these lines of the request file /t/r.md", "Your part: lines 3-4\nPlanner's note: REQ A be", "Common to every task: lines 1-2", "Contract (exact, do not rename anything):\nPOST /api/A {name}", "A be: request lines 3-4 [A-be.1]", "Edit only these files", "The complete original request is in /t/r.md; read it whenever a name, path or shape here is unclear instead of guessing."].map(x => p.indexOf(x));
     expect(at.every(i => i >= 0)).toBe(true);
     expect([...at].sort((a, b) => a - b)).toEqual(at);
     const bare = plan([{ id: "q", title: "q", requirement: "REQ Q", writes: ["q/"], size: "large" }]).pieces[0]!.prompt;
     expect(bare).not.toMatch(/Contract|complete original/);
   });
-  it("returns shared from normalizeCandidates", () => {
-    expect(norm({ shared: " use camelCase ", tasks: [{ id: "a", title: "a", requirement: "r" }] }).shared).toBe("use camelCase");
+  it("returns the request references from normalizeCandidates; a task needs no requirement", () => {
+    const r = norm({ common: ["1-2"], requestEnd: 9, fileLines: 12, tasks: [{ id: "a", title: "a", refs: ["3-9"] }] });
+    expect(r).toMatchObject({ common: ["1-2"], requestEnd: 9, fileLines: 12, tasks: [{ id: "a", refs: ["3-9"] }] });
+    expect(r.tasks[0]).not.toHaveProperty("requirement");
   });
   it("keeps feature and contract on normalized tasks", () => {
     expect(norm([{ id: "a", title: "a", requirement: "r", feature: "F", contract: "C" }]).tasks[0]).toMatchObject({ feature: "F", contract: "C" });
@@ -357,7 +375,7 @@ describe("per-task skills and MCP", () => {
   });
   it("tells ordinary code work to test once at the end, and scopes TDD to the marked tasks of a bundle", () => {
     const line = (tasks: object[]) => /^Tests: .*$/m.exec(plan(tasks).pieces[0]!.prompt)?.[0];
-    expect(line([big()])).toMatch(/^Tests: write the tests the change needs.*once at the end, again only after a fix/);
+    expect(line([big()])).toBe("Tests: write the tests the change needs.");
     for (const o of [{ tdd: "money" }, { kind: "bug" }, { kind: "other" }, { writes: undefined, reads: ["src/"] }]) expect(line([big(o)]), JSON.stringify(o)).toBeUndefined();
     const t = (id: string, o: object = {}) => ({ id, title: `Do ${id}`, requirement: id, writes: [`${id}.ts`], size: "small", ...o });
     expect(line([t("a", { tdd: "money" }), t("b")])).toContain('test-driven development is only for "Do a"; for the rest, write');
@@ -456,7 +474,7 @@ describe("normalizeCandidates root", () => {
   });
   it("schema allows an optional string root", () => {
     expect(CANDIDATE_SCHEMA.properties.root).toEqual({ type: "string" });
-    expect(CANDIDATE_SCHEMA.properties.shared).toEqual({ type: "string" });
+    expect(CANDIDATE_SCHEMA.properties.common).toMatchObject({ type: "array", items: { type: "string" } });
     expect(CANDIDATE_SCHEMA.required).toEqual(["tasks"]);
   });
 });
@@ -466,16 +484,29 @@ describe("done criteria ids and verification summary", () => {
   const piece = (id: string, texts: string[], dependsOn: string[] = []) => ({ id, title: id, prompt: "", agentType: "jev-builder" as const, readOnly: false, files: [], dependsOn, criteria: texts.map((text, k) => ({ id: `${id}.${k + 1}`, text })) });
   const ps = [piece("a", ["x works", "y works"]), piece("b", ["z works"], ["a"])];
   const ok = (id: string, checks: object[], extra = {}) => ({ id, status: "ok", checks, ...extra });
-  it("gives each criterion a stable id shown to the worker and kept on the piece; bundles keep member ids", () => {
-    const r = planRequest([t("a", { done: "x works; y works" }), t("b", { done: "z works" })], { request: "r" });
-    expect(r.pieces.flatMap(p => p.criteria!.map(c => c.id))).toEqual(["a.1", "a.2", "b.1"]);
-    expect(r.pieces[0]!.prompt).toContain("Done when: x works [a.1]; y works [a.2]");
+  it("makes one criterion per writing task from its title and request references, whatever the planner calls done", () => {
+    const r = planRequest([t("a", { refs: ["2-3"], done: "extra work" } as Partial<Candidate>), t("b"), t("c", { writes: [], reads: ["x/"] })], { request: "(request stored in /t/r.md)", requestFile: "/t/r.md", requestEnd: 3, common: ["1"] });
+    expect(r.pieces.flatMap(p => p.criteria ?? [])).toEqual([{ id: "a.1", text: "a: request lines 2-3" }, { id: "b.1", text: "b" }]);
+    expect(r.pieces[0]!.prompt).toContain("a: request lines 2-3 [a.1]");
+    expect(r.pieces[0]!.prompt).not.toContain("extra work");
+    const inline = planRequest([t("a", { refs: ["Ticket A"] })], { request: "# Ticket A\nDo it." });
+    expect(inline.pieces[0]!.criteria).toEqual([{ id: "a.1", text: "a: request sections Ticket A" }]);
+  });
+  it("lists every failed check with its note, also under a missing or unknown criterion id", () => {
+    const one = [piece("a", ["x works"])];
+    const v = summarizeVerification(one, [ok("a", [{ cmd: "t", pass: true, criterion: "a.1" }, { cmd: "read x.ts:1", pass: false, state: "fail", criterion: "a.1", note: "R1" }, { cmd: "t", pass: false, criterion: "a.9", note: "R2" }, { cmd: "npm test", pass: false, state: "not-run" }])]);
+    expect(v.unverified).toEqual([
+      { task: "a", id: "a.1", criterion: "x works", state: "fail", note: "R1" },
+      { task: "a", id: "a.9", criterion: "a", state: "fail", note: "R2" },
+      { task: "a", id: "a", criterion: "a", state: "not-run", note: "npm test" },
+    ]);
+    expect(summarizeVerification(one, [ok("a", [{ cmd: "t", pass: true }])]).unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "not-run" }]);
   });
   it("lists only non-pass criteria and unconfirmed interfaces, empty when all passed", () => {
     const all = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: true, criterion: "a.1" }, { cmd: "t", pass: true, criterion: "a.2" }], { contract: "GET /a" }), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
     expect(all).toEqual({ unverified: [], interfaces: [], assumptions: [] });
     const some = summarizeVerification(ps, [ok("a", [{ cmd: "t", pass: false, criterion: "a.1", state: "env-blocked" }], { contract: "GET /a" }), { id: "b", status: "failed", result: "boom", checks: [] }]);
-    expect(some.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }, { task: "a", id: "a.2", criterion: "y works", state: "not-run" }, { task: "b", id: "b.1", criterion: "z works", state: "fail" }]);
+    expect(some.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked", note: "t" }, { task: "a", id: "a.2", criterion: "y works", state: "not-run" }, { task: "b", id: "b.1", criterion: "z works", state: "fail" }]);
     expect(some.interfaces).toEqual([{ from: "a", to: "b", contract: "GET /a" }]);
   });
   it("lists the task itself when a row without criteria did not finish ok", () => {
@@ -491,7 +522,7 @@ describe("done criteria ids and verification summary", () => {
   });
   it("treats a failed check whose note shows a denied command as env-blocked", () => {
     const v = summarizeVerification(ps, [ok("a", [{ cmd: "npx vitest", pass: false, criterion: "a.1", note: "permission denied" }, { cmd: "t", pass: true, criterion: "a.2" }]), ok("b", [{ cmd: "t", pass: true, criterion: "b.1" }])]);
-    expect(v.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked" }]);
+    expect(v.unverified).toEqual([{ task: "a", id: "a.1", criterion: "x works", state: "env-blocked", note: "permission denied" }]);
   });
 });
 
@@ -509,5 +540,80 @@ describe("planRequest: a file change goes to a worker", () => {
   it("one small one-file edit, or no file change, stays with the lead", () => {
     expect(one({ size: "small", writes: ["src/a.ts"] }).strategy).toBe("direct");
     expect(one({ size: "medium", reads: ["src/"] }).strategy).toBe("direct");
+  });
+});
+
+describe("request references", () => {
+  const big = (id: string, refs?: string[], extra: object = {}) => ({ id, title: id, writes: [`src/${id}/`], size: "large", ...(refs && { refs }), ...extra });
+  const DOC = ["Intro line.", "", "# Rules", "Keep names.", "", "# Ticket A", "Do alpha.", "```", "# not a heading", "```", "", "# Ticket B", "Do beta."].join("\n");
+  const inline = (tasks: unknown, common: string[] = ["# Rules"], request = DOC) => plan(tasks, { request, common });
+  const prompts = (p: { pieces: { prompt: string }[] }) => p.pieces.map(x => x.prompt);
+  const file = (tasks: unknown, o: object = {}) => plan(tasks, { requestFile: "/t/r.md", request: "(stored)", requestEnd: 20, fileLines: 30, ...o });
+
+  it("cuts the referenced heading sections of an inline request into each worker prompt, and reports the rest", () => {
+    const p = inline([big("a", ["Ticket A"]), big("b", ["# Ticket B"])]);
+    const [a, b] = prompts(p);
+    expect(a).toContain("Do alpha.\n```\n# not a heading\n```");
+    expect(a).not.toContain("Do beta.");
+    expect(b).toContain("Do beta.");
+    expect(b).not.toContain("Do alpha.");
+    for (const x of [a, b]) {
+      expect(x).toContain("Common to every task:\n# Rules\nKeep names.");
+      expect(x).toMatch(/Not assigned to any task[^\n]*:\nIntro line\./);
+    }
+    expect(p.notes).toContain("request text not assigned to any task: lines 1");
+    expect(p.notes.join()).not.toContain("whole request");
+  });
+  it("names file line ranges; uncovered lines are told to every worker, lines past the request end are not", () => {
+    const p = file([big("a", ["3-9"]), big("b", ["lines 12-18", "25-30"])], { common: ["1-2"] });
+    const [a, b] = prompts(p);
+    expect(a).toContain("Your part: lines 3-9");
+    expect(b).toContain("Your part: lines 12-18, 25-30");
+    for (const x of [a, b]) expect(x).toContain("name the rest in open): lines 10-11, 19-20");
+    expect(p.notes).toContain("request text not assigned to any task: lines 10-11, 19-20");
+  });
+  it("merges overlapping ranges without losing lines, and notes it", () => {
+    const p = file([big("a", ["1-8", "5-12"]), big("b", ["12-20"])]);
+    expect(prompts(p)[0]).toContain("Your part: lines 1-12");
+    expect(p.notes.join("\n")).toMatch(/overlap \(no text is lost\): a and a at lines 5-8; a and b at lines 12/);
+    expect(p.notes.join()).not.toContain("not assigned");
+  });
+  it.each([["out of range", ["3-31"]], ["reversed", ["9-3"]], ["a heading in file mode", ["Ticket A"]], ["blank", [" "]], ["empty", []], ["missing", undefined]])("a %s reference sends that worker to the whole request file", (_n, refs) => {
+    const p = file([big("a", refs as string[] | undefined), big("b", ["1-20"])]);
+    const [a, b] = prompts(p);
+    expect(a).toContain("read the whole request file /t/r.md");
+    expect(a).not.toContain("Your part: lines");
+    expect(b).toContain("Your part: lines 1-20");
+    expect(p.notes.join("\n")).toMatch(/a: (no )?request reference.*whole request/);
+  });
+  it("sends everyone to the whole request when a common reference is bad or the request end is unknown", () => {
+    for (const o of [{ common: ["40-41"] }, { requestEnd: undefined, fileLines: undefined }]) {
+      const p = file([big("a", ["1-10"]), big("b", ["11-20"])], o);
+      for (const x of prompts(p)) expect(x).toContain("read the whole request file /t/r.md");
+      expect(p.notes.join("\n")).toMatch(/whole request/);
+    }
+  });
+  it("includes the whole inline request when a heading matches nothing or the request has none", () => {
+    const bad = inline([big("a", ["Ticket Z"]), big("b", ["Ticket B"])]);
+    expect(prompts(bad)[0]).toContain("so this is the whole request:\nIntro line.");
+    expect(prompts(bad)[1]).not.toContain("Do alpha.\n```\n# not a heading\n```\n\nPlanner");
+    expect(bad.notes.join()).toContain('a: request reference "Ticket Z" matches nothing');
+    const none = inline([big("a", []), big("b", [])], [], "please do alpha and beta");
+    for (const x of prompts(none)) expect(x).toContain("so this is the whole request:\nplease do alpha and beta");
+    expect(none.notes.join()).not.toContain("not assigned");
+  });
+  it("lists each task's lines when several tasks share one worker, and in the direct handoff", () => {
+    const small = (id: string, refs: string[]) => ({ id, title: id, refs, writes: [`${id}.ts`], size: "small" });
+    const p = file([small("a", ["1-4"]), small("b", ["5-20"])]);
+    expect(p.pieces).toHaveLength(1);
+    expect(prompts(p)[0]).toContain("Step 1 (a):\nYour part: lines 1-4\n\nStep 2 (b):\nYour part: lines 5-20");
+    const d = file([small("a", ["1-20"])]);
+    expect(d.strategy).toBe("direct");
+    expect(d.handoff!.text).toContain("Your part: lines 1-20");
+    expect(d.handoff!.tasks[0]!.requirement).toBe("");
+  });
+  it("does not read a short note as proof that a larger task is mechanical", () => {
+    expect(file([big("a", ["1-20"], { requirement: "rename only" })]).pieces[0]!.effort).toBeUndefined();
+    expect(inline([big("a", ["Ticket B"], { requirement: "simple" })], [], "# Ticket B\nfix the race condition in the queue").pieces[0]!.effort).toBeUndefined();
   });
 });

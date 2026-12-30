@@ -41,12 +41,12 @@ When a skill names general-purpose or another agent, use these jev-* agents inst
 - Report: commands run and results, files changed. Cite earlier saved reports by agent name, do not paste
 
 ## Verification gate (lead only)
-- Verify per unit, only checks covering changed files; full suite once after a jev-fanout code change and before commit or merge.
+- Verify per unit, only checks covering changed files; full suite once after a jev-fanout code change (a refused repeat counts as passed) and before commit or merge.
 - jev-reviewer only when independent review is needed: security/auth/money/concurrency, data deletion or migration, public API, or doubt the lead cannot settle by running tests. File or diff counts alone never decide; never to repeat tests already run. Otherwise `review skipped: <reason>`. Fix Must-fix findings first.
 - Codex QA only when the policy block shows 'QA GATE'; follow it there, never claim QA passed if Codex did not run. A human approves merge, push, deploy.
 
 ## Failure recovery
-- Check each requirement with its proving check; workers test only touched modules, the gate above owns the full suite.
+- Prove requirements by kept tests or code; no worker but a sole jev-fanout writer runs the suite.
 - On failure fix only the failing part and rerun at most twice; report failing checks and attempts.
 - A worker returning without commands run and results is sent back once, naming the gap.
 - A trivial change needs no plan, outside research, review or second verification.

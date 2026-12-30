@@ -289,10 +289,11 @@ describe("jev-fanout source", () => {
 // Request mode runs against a stub of the bundled core, so these tests do not depend on src/workflow-core.ts.
 const STUB = `var JEV = {
   CANDIDATE_SCHEMA: { type: 'object', title: 'stub' },
-  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], shared: raw.shared, fullSuite: raw.fullSuite } : { ok: false, error: ['bad', 'worse'] },
+  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], common: raw.common, requestEnd: raw.requestEnd, fileLines: raw.fileLines, fullSuite: raw.fullSuite } : { ok: false, error: ['bad', 'worse'] },
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
-    pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.shared ? ' [shared:' + o.shared + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
+    pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.common ? ' [common:' + o.common + ' end:' + o.requestEnd + ' of:' + o.fileLines + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
   summarizeVerification: (ps, rows) => ({ unverified: [], interfaces: [], seen: rows.map(r => r.id) }),
+  renderSuite: list => list,
   recoveryFor: o => /capability/.test(o.text) ? { retry: true, model: 'opus', reason: 'capability gap' } : { retry: false, reason: 'env' },
 };`;
 const reqSrc = src.replace(/\/\/ <jev-core:begin>[\s\S]*?\/\/ <jev-core:end>/, () => STUB);
@@ -314,14 +315,14 @@ describe("jev-fanout request mode", () => {
     expect(out.verification).toMatchObject({ unverified: [], interfaces: [], seen: ["a", "b"] });
     expect(JSON.stringify(calls[2]!.opts.schema)).toMatch(/criterion[\s\S]*env-blocked/);
   });
-  it("returns the planner's full-suite commands only when a writer changed files, with no extra agent", async () => {
+  it("returns the planner's full-suite commands whether or not a file changed, with no extra agent", async () => {
     const fullSuite = [{ cmd: "npm test" }];
     const calls: Calls = [];
     const run = async (files: string[], tasks = [task("a")], c?: Calls) => (await runReq({ request: "x" }, { ...(c && { calls: c }), plan: { tasks, fullSuite }, reply: l => okR(l, { files }) }) as { verification: { fullSuite?: unknown } }).verification;
     expect((await run(["a.ts"], [task("a")], calls)).fullSuite).toEqual(fullSuite);
     expect(calls.map(c => c.opts.label)).toEqual(["plan", "a"]);
     expect(calls[0]!.prompt).toMatch(/return fullSuite[\s\S]*confirmed[\s\S]*empty list[\s\S]*No compound commands/);
-    expect(await run([])).not.toHaveProperty("fullSuite");
+    expect((await run([])).fullSuite).toEqual(fullSuite);
     const failed = await runReq({ request: "x" }, { plan: null, reply: l => okR(l, { files: ["a.ts"] }) }) as { verification: object };
     expect(failed.verification).not.toHaveProperty("fullSuite");
   });
@@ -378,16 +379,17 @@ describe("jev-fanout request mode", () => {
     expect(none.plan).toMatchObject({ errors: ["bad", "worse"], planner: { ok: false, attempts: 2 } });
     expect(none.plan.reason).toContain("candidates invalid");
   });
-  it("hands shared text and the requestFile path to planRequest", async () => {
+  it("hands the common references and the requestFile path to planRequest", async () => {
     const calls: Calls = [];
-    await runReq({ requestFile: "/t/r.md" }, { calls, plan: { shared: "NO RENAMES", tasks: [task("a")] } });
-    expect(calls[1]!.prompt).toContain("[shared:NO RENAMES] [file:/t/r.md]");
+    await runReq({ requestFile: "/t/r.md" }, { calls, plan: { common: ["1-2"], requestEnd: 8, fileLines: 9, tasks: [task("a")] } });
+    expect(calls[1]!.prompt).toContain("[common:1-2 end:8 of:9] [file:/t/r.md]");
   });
-  it("the planner prompt asks for feature grouping, verbatim copying and own-list dependsOn", async () => {
+  it("the planner prompt asks for feature grouping, references instead of copies and own-list dependsOn", async () => {
     for (const a of [{ request: "x" }, { requestFile: "/t/r.md" }]) {
       const calls: Calls = [];
       await runReq(a, { calls });
-      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "copy requirements and contracts verbatim", "ids from your own list", "feature", "contract", "shared", "return findings", "Read only as far as the decomposition and the dependency judgment need", "unverified"]) expect(calls[0]!.prompt, t).toContain(t);
+      for (const t of ["Investigate the repository first", "Not knowing the scope is a reason to read the code", "Bundle tightly coupled work into ONE task", "truly independent work as separate tasks", "difficulty, risk", "Never copy or retell the request", "ids from your own list", "feature", "contract: only when another task depends on it", "common:", "stop exploring", "confirm every writes path", "At most 5 per task", "about 1,500 output tokens", "about 4,000", "return findings", "Read only as far as the decomposition and the dependency judgment need", "unverified"]) expect(calls[0]!.prompt.toLowerCase(), t).toContain(t.toLowerCase());
+      expect(calls[0]!.prompt).toContain("requestFile" in a ? "line ranges of the request file" : "exact headings of the request");
     }
   });
   it("a dependent receives the predecessor's contract", async () => {
@@ -479,13 +481,52 @@ describe("jev-fanout direct outcome (real core)", () => {
     expect(out.plan.strategy).toBe("delegate");
     expect(out.plan.handoff).toBeUndefined();
   });
-  it("a direct or read-only plan carries no full suite", async () => {
-    const fullSuite = [{ cmd: "npm test" }];
+  it("a direct or read-only plan carries the full suite too", async () => {
+    const fullSuite = [{ cmd: "npm test", kind: "test", scoped: "npm test" }];
+    const rendered = [{ cmd: "cd '.' && npm test", kind: "test" }];
     const direct = await runReal({ request: "x" }, { ...small(), fullSuite });
-    expect(JSON.stringify(direct)).not.toContain("npm test");
+    expect(direct.verification.fullSuite).toEqual(rendered);
     const read = await runReal({ request: "x" }, { fullSuite, tasks: [{ id: "a", title: "a", requirement: "read", reads: ["a/"], size: "large" }] });
     expect(read.results).toHaveLength(1);
-    expect(read.verification).not.toHaveProperty("fullSuite");
+    expect(read.verification.fullSuite).toEqual(rendered);
+  });
+  const guardOf = (prompt: string) => JSON.parse(/\n\[JEV guard\] (.+)$/.exec(prompt)![1]!);
+  const suite = { fullSuite: [{ cmd: "npm test", kind: "test" }], install: [{ cmd: "npm ci", cwd: "web" }], root: "/repo" };
+  const big = (id: string) => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}/`], size: "large" });
+  it("a single writer gets the lead's suite commands and installs first; the guard line comes last", async () => {
+    const calls: Calls = [];
+    const out = await runReal({ requestFile: "/repo/.jev/requests/r.md" }, { ...suite, requestEnd: 1, fileLines: 1, tasks: [big("a")] }, calls);
+    expect(out.verification.fullSuite).toEqual([{ cmd: "cd '/repo' && npm test", kind: "test" }]);
+    expect(calls.map(c => c.opts.label)).toEqual(["plan", "a"]);
+    const prompt = calls[1]!.prompt;
+    expect(prompt).toContain("\ncd '/repo' && npm test\n");
+    expect(prompt).toContain("\ncd '/repo/web' && npm ci\n");
+    expect(prompt).toContain("only worker");
+    expect(guardOf(prompt)).toEqual({ writers: "one", suite: [{ cmd: "cd '/repo' && npm test", kind: "test" }] });
+  });
+  it("several writers leave the suite to the lead and get one install step per directory that holds nobody", async () => {
+    const calls: Calls = [], logs: string[] = [];
+    const plan = { ...suite, tasks: [big("a"), big("b")] };
+    await new AsyncFunction("args", "agent", "parallel", "log", src)({ request: "x" }, async (prompt: string, opts: Opts) => {
+      calls.push({ prompt, opts });
+      return opts.label === "plan" ? plan : opts.label === "install" ? { ok: false, summary: "no network" } : okR(opts.label);
+    }, () => {}, (line: string) => logs.push(line));
+    expect(calls.map(c => c.opts.label)).toEqual(["plan", "install", "a", "b"]);
+    expect(calls[1]!.opts).toMatchObject({ agentType: "jev-builder", effort: "low" });
+    expect(calls[1]!.prompt).toContain("cd 'web' && npm ci");
+    expect(calls[1]!.prompt).not.toContain("[JEV guard]");
+    for (const c of calls.slice(2)) {
+      expect(c.prompt).not.toContain("only worker");
+      expect(c.prompt).toContain("env-blocked");
+      expect(guardOf(c.prompt).writers).toBe("several");
+    }
+    expect(logs.some(l => l.includes("dependency install failed (cd 'web' && npm ci): no network"))).toBe(true);
+  });
+  it("args.pieces and read-only workers get no guard line", async () => {
+    const calls: Calls = [];
+    await runReal({ pieces: [w("a", ["a"])] }, undefined, calls);
+    await runReal({ request: "x" }, { ...suite, tasks: [{ id: "a", title: "a", requirement: "read", reads: ["a/"], size: "large" }] }, calls);
+    for (const c of calls) expect(c.prompt).not.toContain("[JEV guard]");
   });
   it("independent heavy tasks still run in parallel, one builder each", async () => {
     const calls: Calls = [];
@@ -505,6 +546,17 @@ describe("jev-fanout direct outcome (real core)", () => {
     expect(calls[2]!.opts.model).toBe("opus");
     expect(calls[2]!.opts.effort).toBe(calls[1]!.opts.effort);
     expect(out.results[0]).toMatchObject({ status: "ok", retried: true });
+  });
+  it("a retried worker gets the same request references again, with the failure", async () => {
+    const calls: Calls = [];
+    const plan = { requestEnd: 9, fileLines: 9, tasks: [{ id: "a", title: "a", refs: ["1-9"], writes: ["a/"], size: "large" }] };
+    await new AsyncFunction("args", "agent", "parallel", "log", src)({ requestFile: "/t/r.md" }, async (prompt: string, opts: Opts) => {
+      calls.push({ prompt, opts });
+      return opts.label === "plan" ? plan : calls.length === 2 ? { ok: false, summary: "tests still fail" } : okR("a");
+    }, () => {}, () => {});
+    expect(calls).toHaveLength(3);
+    for (const c of calls.slice(1)) expect(c.prompt).toContain("Your part: lines 1-9");
+    expect(calls[2]!.prompt).toContain("A previous attempt failed: tests still fail");
   });
   it("a planner failure still falls back to one builder", async () => {
     const calls: Calls = [];
@@ -558,7 +610,7 @@ describe("jev-fanout skills and MCP (real core)", () => {
     const calls: Calls = [];
     const out = await new AsyncFunction("args", "agent", "parallel", "log", src)({ requestFile: PATH }, async (prompt: string, opts: Opts) => {
       calls.push({ prompt, opts });
-      return opts.label === "plan" ? tasks({}) : okR("a", { decisions: "reused the csv helper", assumptions: ["Members do not see the button", " "] });
+      return opts.label === "plan" ? tasks({}) : okR("a", { checks: [{ cmd: "t", pass: true, criterion: "a.1" }], decisions: "reused the csv helper", assumptions: ["Members do not see the button", " "] });
     }, () => {}, () => {});
     expect(out.verification).toEqual({ unverified: [], interfaces: [], assumptions: [{ task: "a", assumption: "Members do not see the button" }] });
     expect(calls).toHaveLength(2);

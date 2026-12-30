@@ -105,10 +105,12 @@ scripts = [
     ("PreToolUse", "SendMessage", "board-send-policy.mjs"),
     ("PreToolUse", "Edit|Write|NotebookEdit", "claude-checkpoint.ts"),
     ("PostToolUse", "Skill", "claude-result.ts"),
+    ("PreToolUse", "Bash", "test-guard.mjs"),
+    ("PostToolUse", "Bash|Edit|Write|NotebookEdit", "test-guard.mjs"),
 ]
 
-# Per-script hook timeout in seconds; the first-edit checkpoint must answer fast. Default 12.
-timeouts = {"claude-checkpoint.ts": 5}
+# Per-script hook timeout in seconds; the first-edit checkpoint and the test guard must answer fast. Default 12.
+timeouts = {"claude-checkpoint.ts": 5, "test-guard.mjs": 5}
 
 # The rule is read, written and removed only through a descriptor of its directory that was
 # opened without following a symlink, so a symlink swapped in after the checks is not followed

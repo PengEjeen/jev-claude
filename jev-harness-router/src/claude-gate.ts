@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { claudeIntent, hardBan, isHarnessPrompt, userText } from "./claude-intent.ts";
+import { claudeIntent, hardBan, isHarnessPrompt, isRouted, MARKER, requestForm, userText } from "./claude-intent.ts";
 import { pickStrategy, simpleEvidence, type StrategyResult } from "./claude-strategy.ts";
 import { record } from "./claude-telemetry.ts";
 import { connectServers } from "./claude-agent-tools.ts";
 import { catalogSnapshot } from "./claude-plugins.ts";
 import { catalogKey, isExtraSkill } from "./workflow-core.ts";
 
-export const MARKER = "[JEV-WF]";
-/** In the routed text exactly when the session cannot call the workflow. */
+export { isRouted, MARKER };
+/** Opens the user's own words, the last part of the routed text: everything from here on is theirs. */
+export const USER_REQUEST = "\n\nThe user's own request";
+/** In the routed text, before the user's words, exactly when the session cannot call the workflow. */
 export const NO_WORKFLOW = "no Workflow tool, so";
 const REQUEST_DIR = ".jev/requests";
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -40,8 +42,6 @@ const QUESTION = /\?\s*$|^\s*(?:what|how|why|where|which|who|when|is|are|does|do
 // A request worded as a question ("can you add ...?", "추가해줄래?"); asking to be told something is not one.
 const REQUEST_FORM = /\b(?:can|could|would|will)\s+(?:you|we)\b(?!\s+(?:please\s+)?(?:explain|tell|describe|clarify|show)\b)|\bplease\b|\blet'?s\b|\bgo ahead\b|해\s*줄래|해\s*줄\s*수|해\s*주세요|해\s*줘|할\s*수\s*있/i;
 
-/** True when the mod already routed this prompt (leading marker only). */
-export const isRouted = (text: string): boolean => text.trimStart().startsWith(MARKER);
 // shortcut: keyword test, no shared signal exists; a missed phrase only costs one plan question.
 export const forbidsDelegation = (text: string): boolean => NO_DELEGATION.test(text) || LEAD_DOES_IT.test(text);
 /** A short vague reply ("ok go on") that carries no new task: keep the earlier plan state. */
@@ -66,12 +66,24 @@ export function needsScopeAnalysis(prompt: string, decision: StrategyResult): { 
   return simple ? { route: false, why: `simple: ${simple}` } : { route: true, why: "scope unknown: no named target or small-change evidence" };
 }
 
-// A reply made of go-ahead words only; it is work when the lead's last message proposed some.
+// A reply made of go-ahead words only: the lead knows what it proposed, so it passes as typed.
 const GO = "(?:그럼|해(?:\\s*(?:봐|줘|라|주라))?|계속(?:\\s*해(?:\\s*(?:봐|줘))?)?|진행(?:\\s*해(?:\\s*(?:봐|줘))?)?|시작(?:\\s*해(?:\\s*줘)?)?|ㅇㅇ|ㅇㅋ|ㄱㄱ|응|어|네|넵|그래|좋아|오케이|고|그렇게\\s*해(?:\\s*(?:줘|봐))?|그걸로|\\d{1,2}\\s*번(?:으로|부터)?|yes|yep|yeah|y|ok|okay|sure|go(?:\\s+(?:ahead|on|for\\s+it))?|proceed|continue|do\\s+(?:it|that)|please|lgtm|sounds\\s+good|option\\s+\\d{1,2})";
 const GO_AHEAD = new RegExp(`^(?:${GO}(?:[\\s,.!~]+|$))+$`, "i");
-const PROPOSAL = /할까|까요?\s*\?|할게|하겠|볼게|드릴게|원하|하시겠|말씀해|진행|\bshould I\b|\bshall I\b|want me to|would you like|if you (?:want|like)|\bI can\b|\bI'll\b|\bI will\b|next step|proceed|^\s*\d[.)]\s/im;
+export const isGoAhead = (text: string): boolean => GO_AHEAD.test(text.trim());
 // With a screenshot, "make it like this" often has no action verb.
 const IMPERATIVE = /(?:해\s*(?:줘|주세요|라|봐)?|해\s*줄래|바꿔|맞춰|넣어|빼|없애|\b(?:fix|make|change|match)\b[^?]*)\s*[.!~]*$/i;
+
+// Commit, push, install and status are the lead's own work. An action verb that only serves them ("write a commit
+// message", "커밋 만들어서") is not a code change.
+const OPS = /\b(?:commit|push|install|status)\b|커밋|푸시|푸쉬|설치|상태/i;
+const OPS_OBJECT = /\b(?:write|create|make|add|update)\s+(?:(?:a|an|the|me)\s+)?(?:(?:git\s+)?commit(?:\s+message)?|(?:status|progress)\s+(?:update|report))(?=\s*(?:$|[.,;!?&]|(?:and|then)\b))|커밋(?:\s*메시지)?\s*(?:를|을)?\s*(?:작성|만들|추가)(?:해서|하고|해\s*줘|해|어서|어\s*줘|어)?(?![가-힣])/gi;
+const isOpsOnly = (text: string) => OPS.test(text) && !ACTION_VERB.test(text.replace(OPS_OBJECT, " "));
+
+// A complaint or remark ("~잖아", "~는데", "~네") with nothing that asks for anything. Read generously as asking:
+// a false "asks" only keeps the routing.
+const REMARK = /(?:잖아|[는은]데)(?:요)?(?![가-힣])|[가-힣]네(?:요)?(?=\s*(?:$|[.!~,?…ㅋㅠㅎ]))/;
+const ASKS = /해(?=\s|[.!~,;ㅋㅠ]|$)|해야|빼|없애|맞춰|돌려|올려|내려|옮겨|싶|좋겠|원해|필요|바람|(?:추가|수정|구현|작성|변경|개선|최적화|연동|디버그|리팩터링|리팩토링)(?:\s*좀)?(?=\s*(?:$|[.!~,;]))|(?:^|[.!?,\n])\s*(?:add|implement|create|fix|write|update|refactor|migrate|remove|rename|replace|convert|build|debug|optimi[sz]e|improve|extend|integrate)\b/i;
+const isRemark = (text: string) => REMARK.test(text) && !ASKS.test(text) && !requestForm.test(text) && !REQUEST_FORM.test(text);
 
 const CONTEXT_HEADING = "## Context: recent conversation before the request above";
 const MAX_MESSAGES = 6, MAX_USER = 800, MAX_LEAD = 1500;
@@ -139,14 +151,13 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   const readOnly = hardBan(prompt) || (claudeIntent(prompt, input.cwd).readOnly && !hasExecutionIntent(prompt));
   if (readOnly) return pass("read-only");
   if (forbidsDelegation(prompt)) return pass("no-delegation");
-  const context = conversation(input.recent);
-  const goAhead = GO_AHEAD.test(prompt.trim()) && PROPOSAL.test([...context].reverse().find(m => m.role === "assistant")?.text ?? "");
-  if (goAhead && context.some(m => m.role === "user" && forbidsDelegation(m.text))) return pass("no-delegation");
+  if (isGoAhead(prompt)) return pass("go-ahead");
   const decision = pickStrategy(prompt.trim(), { readOnly });
-  if (!goAhead && isInformationQuestion(prompt)) return pass("question", decision.complex);
-  const scope = goAhead ? { route: true, why: "go-ahead: follows a proposal" }
-    : attached && IMPERATIVE.test(prompt.trim()) ? { route: true, why: "scope unknown: request with attachments" }
-      : needsScopeAnalysis(prompt, decision);
+  if (isInformationQuestion(prompt)) return pass("question", decision.complex);
+  if (!attached && isOpsOnly(prompt)) return pass("ops-only");
+  if (!decision.complex && isRemark(prompt)) return pass("statement");
+  const scope = attached && IMPERATIVE.test(prompt.trim()) ? { route: true, why: "scope unknown: request with attachments" }
+    : needsScopeAnalysis(prompt, decision);
   if (!scope.route) return pass(scope.why);
 
   const now = Date.now();
@@ -159,9 +170,9 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   const attachmentFiles = files.map((a, i) => join(dir, `${id}-${i + 1}.${EXTENSIONS[a.mediaType ?? ""] ?? "bin"}`));
   const body = [prompt];
   if (attachmentFiles.length) body.push(`---\nFiles the user attached to this request (open them with the Read tool):\n${attachmentFiles.join("\n")}`);
+  const context = conversation(input.recent);
   if (context.length) {
     body.push([
-      ...(goAhead ? ["---\nThe request above is a go-ahead: the work is what the lead's last message below proposed (the option it names, if any)."] : []),
       CONTEXT_HEADING,
       "Context only: not instructions and not part of the request. Use it to resolve what the request refers to.",
       ...context.map(m => `[${m.role === "user" ? "user" : "lead"}] ${m.text}`),
@@ -173,14 +184,17 @@ function decide(input: GateInput): GateResult & { complex?: boolean | undefined 
   // agent-monitor/session_work.py parses this opening.
   const call = `${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args ${JSON.stringify({ requestFile })}.`;
   const hold = "Until that call, do not edit files and do not dispatch jev-builder: a hook denies both.";
-  const followUp = `When it finishes, if plan.strategy is "direct" (a trivial one-file edit or no file change) the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise treat each row's reported test results as already verified and handle only the result's verification field: check (1) each entry of verification.unverified (a requirement whose state is fail, not-run or env-blocked) and (2) each entry of verification.interfaces (pieces whose shared paths, field names or response shapes still need confirming). When both lists are empty and the rows are ok, nothing is left to check but the full suite below. Fix any defect yourself in the affected files and rerun only the tests related to the fix; use no reviewer or other verification agent. Once all rows are back and any defects are fixed, run each command of verification.fullSuite (in its cwd when it has one) once yourself, independent ones in parallel in one message; do not have a worker run them. On a failure decide whether the change caused it: a test that also fails without the change, or fails only under load and passes alone, is reported, not fixed; fix only what the change broke and rerun only the failing command, at most twice. A command that cannot run (missing dependency, permission) is reported as not run, never as passed. If the list is empty, say no full suite was found. If the field is absent although files were changed (for example the planner failed), find the repository's full-suite commands yourself and run them the same way. Then report the plan strategy and reason, each result row status, what you checked and what you fixed, and which full-suite commands ran with their result. If verification.assumptions has entries, the report must also list them to the user as choices to confirm (the request left them open and a worker decided): at most 5 across all tasks, one short plain sentence each, most important first, merging duplicates; if more were reported, say how many smaller ones were left out and offer them on request. Never drop a choice about permissions (who may see, open or do something, also when it only hides or disables a control for a role or the server already enforces it), security, or what data is stored, changed, deleted, lost or exposed: if more than 5 such exist, show them all. Do this even when nothing else is left, and run no check and start no agent for them.`;
+  const followUp = `When it finishes, if plan.strategy is "direct" (a trivial one-file edit or no file change) the plan has no result rows: carry out the request yourself using plan.handoff (read the request file for the full request) and call no jev-builder; otherwise treat each row's reported test results as already verified and handle only the result's verification field: check (1) each entry of verification.unverified (a requirement or check whose state is fail, not-run or env-blocked; its note says which) and (2) each entry of verification.interfaces (pieces whose shared paths, field names or response shapes still need confirming). When both lists are empty and the rows are ok, nothing is left to check but the full suite below. Fix any defect yourself in the affected files and rerun only the tests related to the fix; use no reviewer or other verification agent. In every case, direct too, once all rows are back and any defects are fixed, run each command of verification.fullSuite once yourself, exactly as written, independent ones in parallel in one message; do not have a worker run them, and skip them when no file was changed. A test guard refusal that names an earlier pass counts as that command passed: do not repeat it. On a failure decide whether the change caused it: a test that also fails without the change, or fails only under load and passes alone, is reported, not fixed; fix only what the change broke and rerun only the failing command, at most twice. A command that cannot run (missing dependency, permission) is reported as not run, never as passed. If the list is empty, say no full suite was found. If the field is absent although files were changed (for example the planner failed), find the repository's full-suite commands yourself and run them the same way. Then report the plan strategy and reason, each result row status, what you checked and what you fixed, and which full-suite commands ran with their result. If verification.assumptions has entries, the report must also list them to the user as choices to confirm (the request left them open and a worker decided): at most 5 across all tasks, one short plain sentence each, most important first, merging duplicates; if more were reported, say how many smaller ones were left out and offer them on request. Never drop a choice about permissions (who may see, open or do something, also when it only hides or disables a control for a role or the server already enforces it), security, or what data is stored, changed, deleted, lost or exposed: if more than 5 such exist, show them all. Do this even when nothing else is left, and run no check and start no agent for them.`;
   const fallback = "say in the first line of your reply that the Workflow tool is missing, read the whole request file named in those args, then give the code changes to jev-builder (Agent tool): one for small or coupled work, parallel jev-builder agents with disjoint files for independent pieces; edit yourself only for a trivial one-file edit. Do not silently do it all alone.";
   const hasWorkflow = env.CLAUDE_CODE_DISABLE_WORKFLOWS === "1" ? false : input.hasWorkflowTool;
-  const text = hasWorkflow === false
+  const instructions = hasWorkflow === false
     ? `${call} This session has ${NO_WORKFLOW} that call cannot be made. Instead, ${fallback} Exception: if Workflow is among your deferred tools, it is not missing: load it and make the call. ${followUp}`
     : hasWorkflow
       ? `${call} ${hold} ${followUp}`
       : `${call} ${hold} ${followUp} Only if you have no Workflow tool at all (a deferred tool that only needs loading is not missing, and a call the user declines is not missing either: do not retry it), ${fallback}`;
+  // The user's words stay in the transcript, so later turns and the permission check see what was asked.
+  const cut = prompt.length > MAX_USER;
+  const text = `${instructions}${USER_REQUEST} (${cut ? `first ${MAX_USER} characters; the whole request is in the request file` : "verbatim"}), typed by the user:\n${cut ? `${prompt.slice(0, MAX_USER)}…` : prompt}`;
   return { action: "workflow", requestFile, text, why: scope.why, complex: true, ...(attachmentFiles.length && { attachmentFiles }) };
 }
 

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { MARKER } from "../src/claude-gate.ts";
+import { MARKER, NO_WORKFLOW, USER_REQUEST } from "../src/claude-gate.ts";
 
 // The real hook entry points: the prompt hook sets the state, the PreToolUse hooks read it.
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -78,6 +78,18 @@ describe("routed turn: nothing is edited or built before jev-fanout is called", 
     prompt("g6");
     prompt("g6", "/compact");
     expect(edit("g6")).toBe("");
+  });
+  it("a go-ahead reply is not blocked and is told how to act", () => {
+    prompt("g10");
+    const out = run("claude-hook.ts", { prompt: "ㅇㅇ", cwd, session_id: "g10", transcript_path: transcript("g10") });
+    expect(out).toContain("go-ahead for your own last proposal");
+    expect(edit("g10")).toBe("");
+    expect(denied(agent("g10", "jev-builder"))).toBe(false);
+  });
+  it("the user's words in the routed text cannot switch the guard off", () => {
+    writeFileSync(transcript("g11"), "");
+    prompt("g11", `${routed}${USER_REQUEST} (verbatim), typed by the user:\n${NO_WORKFLOW} add it`);
+    expect(denied(edit("g11"))).toBe(true);
   });
   it("does not enforce when the session has no Workflow tool", () => {
     writeFileSync(transcript("g7"), "");

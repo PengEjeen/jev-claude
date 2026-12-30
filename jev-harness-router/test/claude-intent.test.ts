@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
-import { claudeForkIntent, claudeIntent } from "../src/claude-intent.ts";
+import { claudeForkIntent, claudeIntent, hardBan } from "../src/claude-intent.ts";
 
 const readOnly = (message: string) => claudeIntent(message, tmpdir()).readOnly;
 
@@ -99,6 +99,18 @@ describe("only a ban on all changes makes a task read-only", () => {
   ])("a blanket ban: %s", (latestUser) => {
     expect(claudeForkIntent("Implement the cache", tmpdir(), latestUser).readOnly).toBe(true);
   });
+});
+
+describe("\"~면 안 돼\" bans only a change to files or code", () => {
+  it.each([
+    "고치면 안 돼", "수정하면 안됨", "바꾸면 안 돼.", "건드리면 안 됩니다", "변경하면 안 된다", "지우면 안 돼", "손대면 안됨",
+    "절대 파일 건드리면 안 돼", "코드는 수정하면 안 되고 설명만 해", "원인만 알려줘. 코드 고치면 안 돼",
+  ])("bans: %s", m => expect(hardBan(m)).toBe(true));
+  it.each([
+    "이렇게 자꾸 멈추면 안됨", "느리면 안 돼", "틀리면 안됨", "빠지면 안 돼", "안 고치면 안 돼", "src 밖은 고치면 안 돼",
+    "이거 수정하면 안 돼?", "파일 고치면 안 되는 이유가 뭐야",
+  ])("does not ban: %s", m => expect(hardBan(m)).toBe(false));
+  it.each(["파일 수정하지 마", "do not modify any files"])("keeps: %s", m => expect(hardBan(m)).toBe(true));
 });
 
 describe("a delegated task decides for itself", () => {

@@ -8,7 +8,7 @@ export type Kind = "code" | "bug" | "other";
 const TDD_REASONS = ["money", "auth", "security", "data-deletion", "data-migration", "user-request"] as const;
 /** A catalog key the planner picked and its one-line reason; without a reason the pick is dropped. */
 export type Pick = { key: string; reason?: string };
-export type Candidate = { id: string; title: string; requirement: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; deliverable?: string; done?: string; feature?: string; contract?: string; findings?: string; unverified?: string; kind?: Kind; tdd?: (typeof TDD_REASONS)[number]; skills?: Pick[]; mcp?: Pick };
+export type Candidate = { id: string; title: string; refs?: string[]; requirement?: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; feature?: string; contract?: string; findings?: string; unverified?: string; kind?: Kind; tdd?: (typeof TDD_REASONS)[number]; skills?: Pick[]; mcp?: Pick };
 export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[]; criteria?: Criterion[]; skills?: Skills; mcp?: string };
 /** role: preloaded by the agent definition; policy: from the Superpowers delegation rule; extra: picked by the planner for this work. */
 export type Skills = { role?: string[]; policy?: string[]; extra?: string[] };
@@ -16,12 +16,13 @@ export type Skills = { role?: string[]; policy?: string[]; extra?: string[] };
 export type Criterion = { id: string; text: string };
 export type CheckState = "pass" | "fail" | "not-run" | "env-blocked";
 /** What the lead still has to settle: only criteria that are not "pass", and producer/consumer pairs whose contract is not yet confirmed. assumptions: gaps of the request the workers filled, for the user to confirm; nothing to check. */
-export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass"> }[]; interfaces: { from: string; to: string; contract?: string }[]; assumptions: { task: string; assumption: string }[] };
+export type Verification = { unverified: { task: string; id: string; criterion: string; state: Exclude<CheckState, "pass">; note?: string }[]; interfaces: { from: string; to: string; contract?: string }[]; assumptions: { task: string; assumption: string }[] };
 export type Strategy = "single" | "direct" | "delegate" | "parallel" | "dag";
-/** One full-suite command of the repository; cwd is repo-relative, left out for the root. */
-export type SuiteCommand = { cmd: string; cwd?: string };
+/** One command the planner found (full suite or dependency install); cwd is repo-relative, left out for the root. scoped: the same check on named files only, equal to cmd when it cannot be narrowed. */
+export type SuiteCommand = { cmd: string; cwd?: string; kind?: (typeof SUITE_KINDS)[number]; scoped?: string };
+const SUITE_KINDS = ["test", "build", "typecheck", "lint"] as const;
 export type Catalog = { skills?: Record<string, string>; servers?: Record<string, string> };
-export type PlanOptions = { request: string; shared?: string; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
+export type PlanOptions = { request: string; common?: string[]; requestEnd?: number; fileLines?: number; requestFile?: string; findings?: string; locks?: { model?: string; effort?: string }; catalog?: Catalog };
 /** What the lead needs to do a "direct" plan itself: no worker ran. */
 export type Handoff = { text: string; tasks: { id: string; title: string; requirement: string; files: string[]; contract?: string; skills?: string[]; mcp?: string }[] };
 export type PlanResult = { strategy: Strategy; candidateStrategy: Strategy; reason: string; bundles: { id: string; taskIds: string[]; weight: number; difficulty?: Level; risk?: Level }[]; pieces: Piece[]; routing: { id: string; model?: string; effort?: string; reason: string; skills?: Skills; mcp?: string; reasons?: Record<string, string> }[]; notes: string[]; handoff?: Handoff };
@@ -70,24 +71,28 @@ export const CANDIDATE_SCHEMA = {
       items: {
         type: "object",
         properties: {
-          id: { type: "string" }, title: { type: "string" }, requirement: { type: "string" },
+          id: { type: "string" }, title: { type: "string" },
+          refs: { ...PATHS, description: "where this task's part is in the request: line ranges of the request file such as \"12-20\", or exact headings of an inline request; never the text itself" },
+          requirement: { type: "string", description: "short, and only what the referenced text does not say in one place: an interpretation, the boundary to another task, a constraint from elsewhere in the request; normally left out" },
           reads: PATHS, writes: PATHS, dependsOn: PATHS, shared: PATHS,
           size: { type: "string", enum: ["small", "medium", "large"] }, difficulty: LEVEL, risk: LEVEL,
-          deliverable: { type: "string" }, done: { type: "string" },
           feature: { type: "string" }, contract: { type: "string" },
-          findings: { type: "string", description: "what you learned reading the repository that this task needs: its files, the functions, classes and interfaces to reuse (name them with their file), conventions, pitfalls; facts only" },
+          findings: { type: "string", description: "at most 5 pointers, one line each: file, symbol, why; nothing the worker sees at once in the files it must read" },
           unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" },
           kind: { type: "string", enum: ["code", "bug", "other"], description: "bug: fix wrong behaviour; code: any other change of program code; other: documents, configuration, reading" },
           tdd: { type: "string", enum: [...TDD_REASONS], description: "why this task needs test-driven development; leave out for ordinary code, also when it only checks permissions or adds a new table" },
           skills: { type: "array", items: PICK, description: "extra skills from the catalog this task clearly needs; normally left out" },
           mcp: { ...PICK, description: "the one MCP server from the catalog, only when this task needs an external service or the user names the server; normally left out" },
         },
-        required: ["id", "title", "requirement"],
+        required: ["id", "title", "refs"],
       },
     },
     findings: { type: "string", description: "what you learned reading the repository that the person doing the work needs: where the code lives, conventions to follow, interfaces to reuse, pitfalls; short, facts only" },
-    fullSuite: { type: "array", description: "the repository's full-suite commands (tests, plus type check and build where the project has them), each confirmed in the repository; [] when there is none", items: { type: "object", properties: { cmd: { type: "string", description: "one plain command" }, cwd: { type: "string", description: "repository-relative directory it runs in; leave out for the root" } }, required: ["cmd"] } },
-    shared: { type: "string" }, // cross-cutting constraints copied verbatim from the request
+    fullSuite: { type: "array", description: "the repository's full-suite commands (tests, plus type check and build where the project has them), each confirmed in the repository; [] when there is none", items: { type: "object", properties: { cmd: { type: "string", description: "one plain command" }, cwd: { type: "string", description: "repository-relative directory it runs in; leave out for the root" }, kind: { type: "string", enum: [...SUITE_KINDS] }, scoped: { type: "string", description: "test commands: the form that runs only named test files; the same as cmd when it cannot be narrowed" } }, required: ["cmd"] } },
+    install: { type: "array", description: "only when a manifest exists and its installed dependencies are missing: the install command, one per such directory; otherwise leave out", items: { type: "object", properties: { cmd: { type: "string" }, cwd: { type: "string" } }, required: ["cmd"] } },
+    common: { ...PATHS, description: "references, written like refs, to the parts of the request that apply to every task" },
+    fileLines: { type: "integer", description: "request file only: its last line number" },
+    requestEnd: { type: "integer", description: "request file only: the last line of the request itself, before any list of attached files or context section" },
     root: { type: "string" }, // repository root as an absolute path, so absolute task paths can be made relative
   },
   required: ["tasks"],
@@ -101,6 +106,7 @@ const pick = (v: unknown): Pick | undefined => {
   const key = str(isObj(v) ? v.key : v), reason = isObj(v) ? str(v.reason) : undefined;
   return key ? { key, ...(reason && { reason }) } : undefined;
 };
+const count = (v: unknown) => (Number.isInteger(v) && (v as number) > 0 ? (v as number) : undefined);
 const oneOf = <T extends string>(v: unknown, set: readonly T[]) => (set as readonly string[]).includes(v as string) ? (v as T) : undefined;
 
 /** Repo-relative normalized path, "." for the whole checkout, null when absolute or escaping. */
@@ -114,7 +120,7 @@ function normPath(p: string): string | null {
 const overlaps = (a: string, b: string) => a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const anyOverlap = (xs: string[], ys: string[]) => xs.some(x => ys.some(y => overlaps(x, y)));
 
-export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; shared?: string; findings?: string; fullSuite?: SuiteCommand[] } | { ok: false; error: string[] } {
+export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; common?: string[]; requestEnd?: number; fileLines?: number; findings?: string; fullSuite?: SuiteCommand[]; install?: SuiteCommand[]; root?: string } | { ok: false; error: string[] } {
   const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
   if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
   const notes: string[] = [];
@@ -132,8 +138,8 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
   const idMap = new Map<string, string>(); // given id -> final id (first holder wins)
   const rawDeps: string[][] = [];
   list.forEach((item, i) => {
-    const requirement = isObj(item) ? str(item.requirement) : undefined;
-    if (!isObj(item) || !requirement) return void notes.push(`dropped candidate ${i + 1}: no requirement text`);
+    // a task without a usable reference still runs: its worker gets the whole request
+    if (!isObj(item) || !(str(item.title) || str(item.requirement) || (Array.isArray(item.refs) && item.refs.length))) return void notes.push(`dropped candidate ${i + 1}: no title, reference or requirement`);
     const given = str(item.id);
     if (given && used.has(given)) errors.push(`duplicate task id ${JSON.stringify(given)}`);
     let id = given && new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_ID}}$`).test(given) && !used.has(given) ? given : "";
@@ -157,10 +163,10 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
     };
     rawDeps.push(Array.isArray(item.dependsOn) ? item.dependsOn.filter((d): d is string => typeof d === "string") : []);
     tasks.push(clean({
-      id, title: str(item.title) ?? id, requirement,
+      id, title: str(item.title) ?? id, refs: Array.isArray(item.refs) ? item.refs.map(String) : undefined, requirement: str(item.requirement),
       reads: paths("reads"), writes: paths("writes"), shared: paths("shared"),
       size: oneOf(item.size, ["small", "medium", "large"]), difficulty: oneOf(item.difficulty, ["low", "medium", "high"]), risk: oneOf(item.risk, ["low", "medium", "high"]),
-      deliverable: str(item.deliverable), done: str(item.done), feature: str(item.feature), contract: str(item.contract), findings: str(item.findings), unverified: str(item.unverified),
+      feature: str(item.feature), contract: str(item.contract), findings: str(item.findings), unverified: str(item.unverified),
       kind: oneOf(item.kind, ["code", "bug", "other"]), tdd: oneOf(item.tdd, TDD_REASONS), skills: Array.isArray(item.skills) ? item.skills.flatMap(s => pick(s) ?? []) : undefined, mcp: pick(item.mcp),
     }));
   });
@@ -214,19 +220,40 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
   tasks.forEach(t => state.has(t.id) || visit(t.id));
   if (errors.length) return { ok: false, error: errors };
   for (const t of tasks) for (const k of ["reads", "writes", "shared"] as const) if (t[k] && !t[k]!.length) delete t[k];
-  const shared = isObj(raw) ? str(raw.shared) : undefined;
+  const common = isObj(raw) && Array.isArray(raw.common) && raw.common.length ? raw.common.map(String) : undefined;
+  const requestEnd = isObj(raw) ? count(raw.requestEnd) : undefined;
+  const fileLines = isObj(raw) ? count(raw.fileLines) : undefined;
   const findings = isObj(raw) ? str(raw.findings) : undefined;
-  // the lead runs these, so only a single plain command in a directory inside the repository gets through
-  const given = isObj(raw) && Array.isArray(raw.fullSuite) ? raw.fullSuite : undefined;
-  const fullSuite = given?.flatMap((c): SuiteCommand[] => {
-    const cmd = isObj(c) ? str(c.cmd) : undefined;
-    const dir = isObj(c) ? str(c.cwd) : undefined;
-    const cwd = dir ? normPath(rel(dir)) : ".";
-    if (!cmd || cwd === null || /[;&|<>`${}\r\n]/.test(cmd)) { notes.push(`full-suite command ${JSON.stringify(c)} rejected`); return []; }
-    return [{ cmd, ...(cwd !== "." && { cwd }) }];
-  });
+  // agents run these, so only a single plain command in a directory inside the repository gets through
+  const commands = (key: "fullSuite" | "install") => {
+    const given = isObj(raw) && Array.isArray(raw[key]) ? raw[key] as unknown[] : undefined;
+    const out = given?.flatMap((c): SuiteCommand[] => {
+      const cmd = isObj(c) ? str(c.cmd) : undefined;
+      const dir = isObj(c) ? str(c.cwd) : undefined;
+      const cwd = dir ? normPath(rel(dir)) : ".";
+      if (!isObj(c) || !cmd || cwd === null || /[;&|<>`${}\r\n]/.test(cmd)) { notes.push(`${key === "install" ? "install" : "full-suite"} command ${JSON.stringify(c)} rejected`); return []; }
+      const kind = oneOf(c.kind, SUITE_KINDS), scoped = str(c.scoped);
+      return [{ cmd, ...(cwd !== "." && { cwd }), ...(kind && { kind }), ...(scoped && !/[\r\n]/.test(scoped) && { scoped: scoped.slice(0, MAX_REASON) }) }];
+    });
+    return { out, none: !given?.length };
+  };
+  const suite = commands("fullSuite"), install = commands("install").out;
   // all rejected: leave the field out, so the lead looks for the suite instead of reporting that there is none
-  return { ok: true, tasks, notes, ...(shared && { shared }), ...(findings && { findings }), ...(fullSuite && (fullSuite.length || !given!.length) && { fullSuite }) };
+  return { ok: true, tasks, notes, ...(common && { common }), ...(requestEnd && { requestEnd }), ...(fileLines && { fileLines }), ...(findings && { findings }), ...(suite.out && (suite.out.length || suite.none) && { fullSuite: suite.out }), ...(install?.length && { install }), ...(root.startsWith("/") && { root }) };
+}
+
+/**
+ * Each command as the one string an agent runs: `cd <dir> && <cmd>`. The absolute directory is used only when the
+ * request file's checkout is the planner's root; otherwise the directory stays relative.
+ */
+export function renderSuite(list: SuiteCommand[], root?: string, requestFile?: string | null): SuiteCommand[] {
+  const [base, inside] = requestFile?.split("/.jev/requests/") ?? [];
+  const absolute = root && inside && base === root ? root : "";
+  return list.map(({ cmd, cwd, kind, scoped }) => {
+    const dir = absolute ? [absolute, cwd].filter(Boolean).join("/") : cwd ?? ".";
+    const run = `cd '${dir.replaceAll("'", "'\\''")}' && ${cmd}`;
+    return { cmd: run, ...(kind && { kind }), ...(scoped && { scoped: scoped === cmd ? run : scoped }) };
+  });
 }
 
 const LV = ["low", "medium", "high"] as const;
@@ -264,13 +291,12 @@ function mergeFeatures(input: Candidate[]): { tasks: Candidate[]; weights: Map<s
     const ids = new Set(ms.map(t => t.id));
     const b = clean({
       id, title: ordered.map(t => t.title).join(" + "), feature: f,
-      requirement: ordered.map(t => t.requirement).join("\n\n"),
+      requirement: ordered.map(t => t.requirement).filter(Boolean).join("\n\n") || undefined,
       contract: uniq(ordered.map(t => t.contract)).join("\n\n") || undefined,
       findings: uniq(ordered.map(t => t.findings)).join("\n") || undefined,
       unverified: uniq(ordered.map(t => t.unverified)).join("\n") || undefined,
       reads: union("reads"), writes: union("writes"), shared: union("shared"),
       dependsOn: uniq(ordered.flatMap(t => t.dependsOn ?? [])).filter(d => !ids.has(d)),
-      done: uniq(ordered.map(t => t.done ?? t.deliverable)).join("; ") || undefined,
       difficulty: top(ordered.map(t => t.difficulty)), risk: top(ordered.map(t => t.risk)),
     });
     for (const k of ["reads", "writes", "shared"] as const) if (!b[k]!.length) delete b[k];
@@ -289,12 +315,114 @@ function mergeFeatures(input: Candidate[]): { tasks: Candidate[]; weights: Map<s
   return { tasks, weights, members };
 }
 
-const criteriaOf = (t: Candidate): Criterion[] => (t.done ?? t.deliverable ?? "").split(/;|\n/).map(x => x.trim()).filter(Boolean).map((text, k) => ({ id: `${t.id}.${k + 1}`, text }));
+type Span = [number, number]; // request lines, 1-based, both included
+const union = (spans: Span[]) => [...spans].sort((a, b) => a[0] - b[0]).reduce<Span[]>((out, [a, b]) => {
+  const last = out[out.length - 1];
+  if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+  else out.push([a, b]);
+  return out;
+}, []);
+const show = (spans: Span[]) => `lines ${spans.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(", ")}`;
+
+/**
+ * Resolves the planner's references against the request: line ranges of a request file, headings (their whole
+ * section) of an inline request. A part that cannot be resolved means the whole request, never less of it.
+ */
+function requestParts(input: Candidate[], opts: PlanOptions) {
+  const file = opts.requestFile;
+  const lines = file ? [] : opts.request.split(/\r?\n/);
+  const heads = new Map<number, number>(); // line -> heading level, outside code fences
+  let fence = false;
+  lines.forEach((l, i) => {
+    if (/^\s*(?:```|~~~)/.test(l)) fence = !fence;
+    const level = fence ? 0 : (/^ {0,3}(#{1,6})(?:\s|$)/.exec(l)?.[1]!.length ?? 0);
+    if (level) heads.set(i + 1, level);
+  });
+  const max = opts.fileLines ?? opts.requestEnd;
+  const spansOf = (ref: string): Span[] => {
+    const want = ref.trim();
+    if (file) {
+      const m = /^(?:lines? )?(\d+)(?:\s*-\s*(\d+))?$/i.exec(want);
+      const a = Number(m?.[1]), b = Number(m?.[2] ?? m?.[1]);
+      return m && a >= 1 && b >= a && !(max && b > max) ? [[a, b]] : [];
+    }
+    return [...heads].flatMap(([n, level]): Span[] => {
+      const l = lines[n - 1]!.trim();
+      if (l !== want && l.replace(/^#+\s*/, "").replace(/\s+#+$/, "") !== want) return [];
+      const next = [...heads].find(([m, other]) => m > n && other <= level);
+      return [[n, next ? next[0] - 1 : lines.length]];
+    });
+  };
+  const notes: string[] = [];
+  const seen: { owner: string; span: Span }[] = [];
+  const overlapping: string[] = [];
+  /** The lines these references name, or null when one of them names nothing. */
+  const resolveRefs = (owner: string, refs: string[]): Span[] | null => {
+    const found = refs.map(ref => ({ ref, spans: spansOf(ref) }));
+    for (const { spans } of found) for (const span of spans) {
+      for (const o of seen) if (span[0] <= o.span[1] && o.span[0] <= span[1]) overlapping.push(`${o.owner} and ${owner} at ${show([[Math.max(span[0], o.span[0]), Math.min(span[1], o.span[1])]])}`);
+      seen.push({ owner, span });
+    }
+    const bad = found.filter(f => !f.spans.length).map(f => JSON.stringify(f.ref));
+    if (bad.length) notes.push(`${owner}: request reference ${bad.join(", ")} matches nothing, so ${owner === "common" ? "every worker" : "its worker"} gets the whole request`);
+    return bad.length ? null : union(found.flatMap(f => f.spans));
+  };
+  const common = resolveRefs("common", opts.common ?? []);
+  const own = new Map(input.map(t => {
+    if (!t.refs?.length) notes.push(`${t.id}: no request reference, so its worker gets the whole request`);
+    return [t.id, t.refs?.length ? resolveRefs(t.id, t.refs) : null] as const;
+  }));
+  if (overlapping.length) notes.push(`request references overlap (no text is lost): ${[...new Set(overlapping)].join("; ")}`);
+  // Line coverage: what no reference names is told to every worker, so nothing disappears silently.
+  const covered = union(seen.map(o => o.span));
+  const unassigned: Span[] = [];
+  const end = file ? (opts.requestEnd ?? 0) : lines.length;
+  let open: Span | undefined;
+  for (let n = 1; covered.length && n <= end; n++) {
+    if (covered.some(([a, b]) => n >= a && n <= b)) open = undefined;
+    else if (file || (lines[n - 1]!.trim() && !heads.has(n))) {
+      if (open) open[1] = n;
+      else unassigned.push((open = [n, n]));
+    }
+  }
+  if (unassigned.length) notes.push(`request text not assigned to any task: ${show(unassigned)}`);
+  const unchecked = !!file && !opts.requestEnd;
+  if (unchecked) notes.push("the planner did not report where the request ends, so unassigned text could not be checked: workers read the whole request file");
+
+  const cut = (spans: Span[]) => spans.map(([a, b]) => lines.slice(a - 1, b).join("\n").trim()).join("\n\n");
+  const whole = (ts: Candidate[]) => unchecked || !common || ts.some(t => !own.get(t.id));
+  return {
+    notes,
+    /** Where this task's part of the request is, when its references resolved. */
+    where: (t: Candidate) => own.get(t.id) && (file ? `request ${show(own.get(t.id)!)}` : `request sections ${t.refs!.join(", ")}`),
+    /** The request text the code itself holds for these tasks (none in request-file mode). */
+    text: (ts: Candidate[]) => (file ? "" : whole(ts) ? opts.request : ts.map(t => cut(own.get(t.id)!)).join("\n\n")),
+    /** What a worker (or the lead of a direct plan) is told about its part of the request. */
+    block(ts: Candidate[], readOnly: boolean): string {
+      const all = whole(ts);
+      const out = [file
+        ? `Before you ${readOnly ? "start" : "edit anything"}, read ${all ? "the whole request file" : "these lines of the request file"} ${file}. It is the request itself and the authority over the planner's notes.`
+        : "Your part of the request, cut from it verbatim; it is the authority over the planner's notes."];
+      if (!file && all) out.push(`The planner's references could not be relied on, so this is the whole request:\n${opts.request}`);
+      ts.forEach((t, k) => {
+        const part = [
+          ...(all ? [] : [file ? `Your part: ${show(own.get(t.id)!)}` : cut(own.get(t.id)!)]),
+          ...(t.requirement ? [`Planner's note: ${t.requirement}`] : []),
+        ];
+        if (part.length) out.push([...(ts.length > 1 ? [`Step ${k + 1} (${t.title}):`] : []), ...part].join("\n"));
+      });
+      if (!all && common?.length) out.push(file ? `Common to every task: ${show(common)}` : `Common to every task:\n${cut(common)}`);
+      if (unassigned.length) out.push(`Not assigned to any task (read it too; do what in it concerns your part and name the rest in open):${file ? ` ${show(unassigned)}` : `\n${cut(unassigned)}`}`);
+      return out.join("\n\n");
+    },
+  };
+}
 
 export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
   const { tasks, weights, members } = mergeFeatures(input.map(t => ({ ...t })));
   const inputById = new Map(input.map(t => [t.id, t]));
-  const notes: string[] = [];
+  const request = requestParts(input, opts);
+  const notes: string[] = [...request.notes];
   const byId = new Map(tasks.map(t => [t.id, t]));
   const order = new Map(tasks.map((t, i) => [t.id, i]));
   const weight = new Map(tasks.map(t => [t.id, weights.get(t.id) ?? weightOf(t)]));
@@ -447,11 +575,11 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
     const tasks = ts.map(t => {
       const { extra, servers, reasons } = selected(origins([t.id]));
       if (reasons[TDD]) extra.unshift(TDD);
-      return { id: t.id, title: t.title, requirement: t.requirement, files: [...new Set([...(t.reads ?? []), ...writes(t)])], ...(t.contract && { contract: t.contract }), ...(extra.length && { skills: extra }), ...(servers[0] && { mcp: servers[0] }) };
+      return { id: t.id, title: t.title, requirement: t.requirement ?? "", files: [...new Set([...(t.reads ?? []), ...writes(t)])], ...(t.contract && { contract: t.contract }), ...(extra.length && { skills: extra }), ...(servers[0] && { mcp: servers[0] }) };
     });
     const lines = ["Do this work yourself: the plan is a trivial one-file edit or changes no file, so no worker was started."];
-    if (opts.shared) lines.push(`Shared constraints:\n${opts.shared}`);
-    tasks.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks.length}: ${t.id} (${t.title})`, `Requirement (verbatim):\n${t.requirement}`, ...(t.contract ? [`Contract (exact, do not rename anything):\n${t.contract}`] : []), ...(t.files.length ? [`Files: ${t.files.join(", ")}`] : []), ...(t.skills ? [`Skills that fit: ${t.skills.join(", ")}`] : []), ...(t.mcp ? [`MCP server that fits: ${t.mcp}`] : [])].join("\n")));
+    lines.push(request.block(origins(ts.map(t => t.id)), false));
+    tasks.forEach((t, k) => lines.push([`Task ${k + 1} of ${tasks.length}: ${t.id} (${t.title})`, ...(t.contract ? [`Contract (exact, do not rename anything):\n${t.contract}`] : []), ...(t.files.length ? [`Files: ${t.files.join(", ")}`] : []), ...(t.skills ? [`Skills that fit: ${t.skills.join(", ")}`] : []), ...(t.mcp ? [`MCP server that fits: ${t.mcp}`] : [])].join("\n")));
     if (opts.findings) lines.push(`Findings from reading the repository:\n${opts.findings}`);
     if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape is unclear.`);
     return { text: lines.join("\n\n"), tasks };
@@ -485,10 +613,9 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       const ts = topo(g).map(id => byId.get(id)!);
       const files = [...new Set(ts.flatMap(writes))];
       const readOnly = !files.length;
-      const body = ts.map((t, k) => (ts.length > 1 ? `Step ${k + 1} (${t.title}): ` : "") + t.requirement).join("\n\n");
-      const done = ts.map(t => t.done ?? t.deliverable).filter(Boolean).join("; ");
+      const sources = origins(topo(g));
       const contract = [...new Set(ts.map(t => t.contract).filter(Boolean))].join("\n\n");
-      const lines = [...(opts.shared ? [opts.shared] : []), `Your part of the request (verbatim):\n${body}`];
+      const lines = [request.block(sources, readOnly)];
       if (contract) lines.push(`Contract (exact, do not rename anything):\n${contract}`);
       // the planner already read the repository: pass what it found (shared and for this task) so the worker does not explore it again
       const shared = opts.findings ? cutAtLine(opts.findings, SHARED_FINDINGS) : "";
@@ -504,16 +631,15 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
           ...(unverified ? [`Not verified by the planner (check before relying on it):\n${unverified}`] : []),
         ].join("\n"));
       }
-      const sources = origins(topo(g));
-      const criteria = sources.flatMap(criteriaOf);
-      if (criteria.length) lines.push(`Done when: ${criteria.map(c => `${c.text} [${c.id}]`).join("; ")}\nFor each check you run set checks[].criterion to that [id], checks[].state to pass, fail, not-run or env-blocked, and checks[].note to the reason when it is not pass.`);
-      else if (done) lines.push(`Done when: ${done}`);
+      // one criterion per writing task, made here so the planner cannot add requirements the request does not have
+      const criteria: Criterion[] = sources.filter(t => t.writes?.length).map(t => ({ id: `${t.id}.1`, text: [t.title, request.where(t)].filter(Boolean).join(": ") }));
+      if (criteria.length) lines.push(`Done when the request's requirements for these hold: ${criteria.map(c => `${c.text} [${c.id}]`).join("; ")}\nReport one check per requirement: set checks[].criterion to that [id], name the requirement in checks[].note (and why, when it is not pass) and set checks[].state to pass, fail, not-run or env-blocked. For a requirement proved by reading the code, checks[].cmd is "read <file:line>".`);
       lines.push(readOnly ? "Report findings only; leave all files as they are." : `Edit only these files: ${files.join(", ")}`);
       const { extra, servers, reasons: why } = selected(sources);
       const writing = sources.filter(t => t.writes?.length);
       const strict = writing.filter(t => t.tdd);
       const policy = [...(writing.some(t => t.kind === "bug") ? [DEBUGGING] : []), ...(strict.length ? [TDD] : [])];
-      if (writing.some(t => !t.tdd && (t.kind ?? "code") === "code")) lines.push(`Tests: ${strict.length ? `test-driven development is only for ${strict.map(t => `"${t.title}"`).join(", ")}; for the rest, ` : ""}write the tests the change needs and run the tests of the touched module once at the end, again only after a fix.`);
+      if (writing.some(t => !t.tdd && (t.kind ?? "code") === "code")) lines.push(`Tests: ${strict.length ? `test-driven development is only for ${strict.map(t => `"${t.title}"`).join(", ")}; for the rest, ` : ""}write the tests the change needs.`);
       // shortcut: one MCP server per piece, because each needs its own agent definition; generate definitions for pairs if real plans need two
       const mcp = readOnly ? undefined : servers[0];
       if (readOnly && servers.length) notes.push(`${ids[i]}: read-only work gets no MCP server, ${servers.join(", ")} not granted`);
@@ -531,7 +657,10 @@ export function planRequest(input: Candidate[], opts: PlanOptions): PlanResult {
       }
       if (opts.requestFile) lines.push(`The complete original request is in ${opts.requestFile}; read it whenever a name, path or shape here is unclear instead of guessing.`);
       const agentType = readOnly ? "jev-explorer" : "jev-builder";
-      const r = routeModel({ agent: agentType, prompt: body, readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
+      const known = request.text(sources);
+      const r = routeModel({ agent: agentType, prompt: [known, ...sources.map(t => t.requirement)].filter(Boolean).join("\n\n"), readOnly, explicitModel: locks.model, explicitEffort: locks.effort, env: {} });
+      // with a request file the code sees only the planner's note, which cannot show that a larger task is mechanical
+      if (!known && !locks.effort && r.effort === "low" && w(g) > SMALL_WEIGHT) { delete r.effort; r.reason = "default tier"; }
       // the bundle is as hard as its hardest member: the planner's high difficulty or risk raises a builder's effort, never its model
       if (!readOnly && !locks.effort && !r.effort && (difficulty[i] === "high" || risk[i] === "high")) r.effort = "high";
       pieces.push({
@@ -564,21 +693,27 @@ export function summarizeVerification(pieces: Piece[], rows: Row[]): Verificatio
   const clean = new Set<string>(); // rows with every criterion passed
   for (const p of pieces) {
     const row = rows.find(r => r.id === p.id);
-    let ok = !!row && row.status === "ok";
+    const finished = !!row && row.status === "ok";
     // a row that did not finish ok: failed (env when the text says so) or held / unknown / missing = not run
     const rowState: Exclude<CheckState, "pass"> = row?.status === "failed" ? (classifyFailure(`${row.result ?? ""} ${row.reason ?? ""}`) === "env" ? "env-blocked" : "fail") : "not-run";
+    const stateOf = (k: Record<string, unknown>): CheckState => oneOf(k.state, STATES) ?? (k.pass === true ? "pass" : classifyFailure(String(k.note ?? "")) === "env" ? "env-blocked" : "fail");
+    const checks = (row?.checks ?? []).filter(isObj);
+    const before = unverified.length;
+    const add = (id: string, criterion: string, state: Exclude<CheckState, "pass">, note?: string) => unverified.push({ task: p.id, id, criterion, state, ...(note && { note: note.slice(0, 300) }) });
+    const addCheck = (k: Record<string, unknown>, id: string, criterion: string) => {
+      const state = stateOf(k);
+      if (state !== "pass") add(id, criterion, state, str(k.note) ?? str(k.cmd));
+    };
     for (const c of p.criteria ?? []) {
-      const own = (row?.checks ?? []).filter((k): k is Record<string, unknown> => isObj(k) && k.criterion === c.id);
-      const stateOf = (k: Record<string, unknown>): CheckState => oneOf(k.state, STATES) ?? (k.pass === true ? "pass" : classifyFailure(String(k.note ?? "")) === "env" ? "env-blocked" : "fail");
-      let state: CheckState;
-      if (!row || row.status !== "ok") state = rowState;
-      else if (!own.length) state = "not-run";
-      else { const all = own.map(stateOf); state = (["fail", "env-blocked", "not-run"] as const).find(x => all.includes(x)) ?? "pass"; }
-      if (state !== "pass") { ok = false; unverified.push({ task: p.id, id: c.id, criterion: c.text, state }); }
+      const own = checks.filter(k => k.criterion === c.id);
+      own.forEach(k => addCheck(k, c.id, c.text));
+      if (own.every(k => stateOf(k) === "pass") && (!finished || !own.length)) add(c.id, c.text, finished ? "not-run" : rowState);
     }
+    // a failure reported under a missing or unknown id is listed too, never dropped
+    for (const k of checks) if (!(p.criteria ?? []).some(c => c.id === k.criterion)) addCheck(k, str(k.criterion) ?? p.id, p.title);
     // without criteria a failed or unfinished row would leave the lead nothing to look at, so the task itself is listed
-    if (!ok && !(p.criteria ?? []).length) unverified.push({ task: p.id, id: p.id, criterion: `${p.title}: ${(row?.reason ?? row?.result ?? "no result").slice(0, 160)}`, state: rowState });
-    if (ok) clean.add(p.id);
+    if (!finished && unverified.length === before) add(p.id, `${p.title}: ${(row?.reason ?? row?.result ?? "no result").slice(0, 160)}`, rowState);
+    if (finished && unverified.length === before) clean.add(p.id);
   }
   const interfaces: Verification["interfaces"] = [];
   for (const q of pieces) for (const d of q.dependsOn) {

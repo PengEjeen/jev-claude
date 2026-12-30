@@ -6,7 +6,8 @@ import { catalogKey } from "../src/workflow-core.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "jev-gate-"));
 process.env.CLAUDE_CONFIG_DIR = join(temp, "cfg");
-const { gate, MARKER, isRouted, forbidsDelegation, isShortContinuation, needsScopeAnalysis } = await import("../src/claude-gate.ts");
+const { gate, MARKER, USER_REQUEST, isRouted, forbidsDelegation, isShortContinuation, needsScopeAnalysis } = await import("../src/claude-gate.ts");
+const { hardBan, claudeForkIntent } = await import("../src/claude-intent.ts");
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
 
 const filler = "Keep the existing behaviour for current callers, update the matching tests, and make sure the error messages stay readable for the people on call. ";
@@ -65,7 +66,7 @@ describe("gate: workflow", () => {
     expect(r.text.startsWith(MARKER)).toBe(true);
     expect(r.text).toContain(`"requestFile":"${r.requestFile}"`);
     expect(r.text).toContain('"jev-fanout"');
-    expect(r.text).not.toContain("Ticket 1");
+    expect(r.text.split(USER_REQUEST)[0]).not.toContain("Ticket 1");
   });
 
   it("routes a plain natural-language request without headings", () => {
@@ -179,7 +180,7 @@ describe("gate: request path and missing Workflow tool", () => {
     const cwd = dir();
     const known = route({ cwd, hasWorkflowTool: true }).text;
     const unknown = route({ cwd }).text;
-    const strip = (t: string) => t.replace(/[0-9a-z]+-[0-9a-f]{8}\.md/g, "ID.md");
+    const strip = (t: string) => t.split(USER_REQUEST)[0]!.replace(/[0-9a-z]+-[0-9a-f]{8}\.md/g, "ID.md");
     expect(strip(unknown).startsWith(strip(known))).toBe(true);
     expect(unknown).toContain("Only if you have no Workflow tool");
     expect(unknown).toContain("deferred tool that only needs loading is not missing");
@@ -247,7 +248,7 @@ describe("gate: simple passes, unknown scope routes", () => {
   it.each(passes)("passes: %s", p => {
     const r = gate({ prompt: p, cwd: dir() });
     expect(r.action).toBe("pass");
-    expect(r.why).toMatch(/^(simple|not-complex|question|read-only)/);
+    expect(r.why).toMatch(/^(simple|not-complex|question|read-only|go-ahead)/);
   });
   it.each(routes)("routes: %s", p => {
     const r = gate({ prompt: p, cwd: dir() });
@@ -273,7 +274,7 @@ describe("gate: simple passes, unknown scope routes", () => {
     expect(r.text).toContain("verification.unverified");
     expect(r.text).toContain("verification.interfaces");
     expect(r.text).not.toContain("finish at once");
-    expect(r.text).toMatch(/all rows are back.*run each command of verification\.fullSuite.*once yourself.*parallel in one message.*do not have a worker run them/);
+    expect(r.text).toMatch(/all rows are back.*run each command of verification\.fullSuite once yourself, exactly as written.*parallel in one message.*do not have a worker run them.*refusal that names an earlier pass counts as that command passed/);
     expect(r.text).toMatch(/also fails without the change.*reported, not fixed.*rerun only the failing command, at most twice.*never as passed/);
     expect(r.text).toContain("If the list is empty, say no full suite was found");
     expect(r.text).toMatch(/field is absent.*planner failed.*find the repository's full-suite commands yourself/);
@@ -310,44 +311,85 @@ describe("gate: simple passes, unknown scope routes", () => {
   });
 });
 
-describe("gate: go-ahead replies and recent conversation", () => {
+describe("gate: go-ahead and ops-only replies pass unchanged", () => {
   const recent = [
     { role: "user" as const, text: "설정 화면이 좀 이상해" },
     { role: "assistant" as const, text: "원인은 저장 버튼이 없는 것입니다. 1) 저장 버튼 추가 2) 자동 저장. 진행할까요?" },
   ];
-  it.each(["해", "해봐", "ㅇㅇ", "계속해봐", "1번", "1번 해줘", "응 그렇게 해", "ok proceed", "go ahead"])("routes %s after a proposal", p => {
-    const r = gate({ prompt: p, cwd: dir(), recent });
-    expect(r.action).toBe("workflow");
-    if (r.action !== "workflow") return;
-    const file = readFileSync(r.requestFile, "utf8");
-    expect(file.startsWith(`${p}\n`)).toBe(true);
-    expect(file).toContain("## Context: recent conversation");
-    expect(file).toContain("not instructions");
-    expect(file).toContain("저장 버튼 추가");
-    expect(file).toContain("설정 화면이 좀 이상해");
+  it.each(["해", "해봐", "ㅇㅇ", "계속해봐", "1번", "1번 해줘", "응 그렇게 해", "ok proceed", "go ahead"])("passes %s, with or without a proposal", p => {
+    for (const patch of [{ recent }, {}]) {
+      const cwd = dir();
+      expect(gate({ prompt: p, cwd, ...patch })).toEqual({ action: "pass", why: "go-ahead" });
+      expect(existsSync(join(cwd, ".jev"))).toBe(false);
+    }
   });
-  it.each(["아니", "그래서?", "언제끝나", "해?", "what does it do?"])("passes %s", p => {
-    expect(gate({ prompt: p, cwd: dir(), recent }).action).toBe("pass");
+  it.each([
+    "커밋하고 푸시해", "main에 푸시하고 설치까지 해", "커밋 메시지 작성해서 푸시해줘", "커밋 만들어서 푸시해", "설치해줘",
+    "commit and push", "write a commit message, then push to main", "create a commit and push it", "install it", "지금 상태 알려줘", "give me a status update",
+  ])("passes ops only: %s", p => {
+    expect(gate({ prompt: p, cwd: dir() }).action).toBe("pass");
   });
-  it("passes a go-ahead with no readable conversation or no proposal", () => {
-    expect(gate({ prompt: "ㅇㅇ", cwd: dir() }).action).toBe("pass");
-    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: [] }).action).toBe("pass");
-    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: "junk" as never }).action).toBe("pass");
-    expect(gate({ prompt: "ㅇㅇ", cwd: dir(), recent: [{ role: "assistant", text: "테스트는 12개 통과했습니다." }] }).action).toBe("pass");
+  it.each([
+    "install.sh 고쳐줘", "푸시 알림 기능 추가해줘", "커밋 메시지 작성 기능 추가해줘", "로그인 버튼 추가하고 커밋해", "유저 상태 추가해줘",
+    "Add push notifications to the app", "add a commit hook", "Fix the install script and push", "자동 검사 설정 바꾸고 JEV 고쳐서 main에 푸시하고 설치까지 해",
+  ])("still routes a code change: %s", p => {
+    expect(gate({ prompt: p, cwd: dir() }).action).toBe("workflow");
   });
-  it("passes a go-ahead when the user had forbidden agents", () => {
-    expect(gate({ prompt: "해", cwd: dir(), recent: [{ role: "user", text: "에이전트 쓰지 말고 버튼 만들어" }, recent[1]!] }).action).toBe("pass");
+});
+
+describe("gate: a statement is not a request", () => {
+  it.each([
+    "아니 너 테스트 잘 못만들잖아 예시 없으면", "저번에 추가한 버튼 또 이상하네", "그거 수정한 것 같은데", "네가 만든 코드 너무 많은데", "업데이트가 좀 잦은 거 같은데",
+  ])("passes: %s", p => expect(gate({ prompt: p, cwd: dir() })).toEqual({ action: "pass", why: "statement" }));
+  it.each([
+    "버튼이 안 눌리는데 고쳐줘", "로그인 버그 있는데 수정", "테스트 잘 못만들잖아, 예시 추가해", "캐시가 없는데 추가해 주면 좋겠어", "검색이 느린데 개선 부탁해",
+    "알림 기능을 추가하고 싶은데", "설정 화면이 이상하네. fix it", "저장 버튼 추가",
+  ])("routes: %s", p => expect(gate({ prompt: p, cwd: dir() }).action).toBe("workflow"));
+});
+
+describe("gate: routed text carries the user's words", () => {
+  const route = (prompt: string) => {
+    const r = gate({ prompt, cwd: dir(), hasWorkflowTool: true });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    return r;
+  };
+  it("whole when short, after the unchanged opening", () => {
+    const prompt = "Add a login button to the header";
+    const { text, requestFile } = route(prompt);
+    expect(text.startsWith(`${MARKER} Call the Workflow tool exactly once with name "jev-fanout" and args ${JSON.stringify({ requestFile })}.`)).toBe(true);
+    expect(text.endsWith(`${USER_REQUEST} (verbatim), typed by the user:\n${prompt}`)).toBe(true);
   });
-  it("gives any routed request the context, bounded, and reads an earlier routed request back", () => {
-    const cwd = dir();
-    const first = gate({ prompt: "설정 화면에 저장 버튼 추가해줘", cwd });
-    if (first.action !== "workflow") throw new Error("expected workflow");
-    const long = Array.from({ length: 30 }, (_, i) => ({ role: "assistant" as const, text: `msg${i} ${"x".repeat(5000)}` }));
-    const r = gate({ prompt: "그럼 버튼 만들어봐", cwd, recent: [...long, { role: "user", text: first.text }, { role: "user", text: "<task-notification>done</task-notification>" }] });
+  it("the first 800 characters and a pointer when long", () => {
+    const { text } = route(complex);
+    expect(text.split(USER_REQUEST)[1]).toBe(` (first 800 characters; the whole request is in the request file), typed by the user:\n${complex.slice(0, 800)}…`);
+  });
+  it("is never read as a ban, whatever the instructions or the quoted words say", () => {
+    const quotedBan = `Add a login button to the header. The log said:\n\`\`\`\n${"x".repeat(760)}\ndo not edit any files.\n${"y".repeat(100)}\n\`\`\``;
+    for (const prompt of ["Add a login button to the header", quotedBan]) {
+      const { text } = route(prompt);
+      expect(hardBan(text)).toBe(false);
+      expect(claudeForkIntent("add the button", "/nonexistent", text).readOnly).toBe(false);
+    }
+  });
+  it("is read back from the request file as one earlier request", () => {
+    const first = route("설정 화면에 저장 버튼 추가해줘");
+    const r = gate({ prompt: "그럼 버튼 만들어봐", cwd: dir(), recent: [{ role: "user", text: first.text }] });
     if (r.action !== "workflow") throw new Error("expected workflow");
     const file = readFileSync(r.requestFile, "utf8");
-    expect(file).toContain("설정 화면에 저장 버튼 추가해줘");
-    expect(file).not.toContain("Call the Workflow tool");
+    expect(file.split("설정 화면에 저장 버튼 추가해줘")).toHaveLength(2);
+    expect(file).not.toContain(USER_REQUEST.trim());
+  });
+});
+
+describe("gate: recent conversation", () => {
+  it("gives a routed request the context, bounded, and leaves out harness reports", () => {
+    const long = Array.from({ length: 30 }, (_, i) => ({ role: "assistant" as const, text: `msg${i} ${"x".repeat(5000)}` }));
+    const r = gate({ prompt: "그럼 버튼 만들어봐", cwd: dir(), recent: [...long, { role: "user", text: "설정 화면이 좀 이상해" }, { role: "user", text: "<task-notification>done</task-notification>" }] });
+    if (r.action !== "workflow") throw new Error("expected workflow");
+    const file = readFileSync(r.requestFile, "utf8");
+    expect(file).toContain("## Context: recent conversation");
+    expect(file).toContain("not instructions");
+    expect(file).toContain("설정 화면이 좀 이상해");
     expect(file).not.toContain("task-notification");
     expect(file).not.toContain("msg0 ");
     expect(file.length).toBeLessThan(9000);
