@@ -31,8 +31,7 @@ describe("policy context budget", () => {
     expect(ctx).toContain("Probe first");
     for (const word of ["Direct:", "Delegate:", "Parallel:", "Pipeline:"]) expect(ctx).toContain(word);
     expect(ctx).not.toContain("whole test collection");
-    expect(ctx).toContain("existing tests of touched modules");
-    expect(ctx).toContain("widen to the whole suite only for shared/public interfaces or high risk");
+    expect(ctx).toContain("full suite before push/merge");
     expect(ctx).toContain("Strategy undecided");
     expect(ctx).not.toMatch(/3\+ files|~150 lines/);
     expect(ctx).toContain("rerun at most twice");

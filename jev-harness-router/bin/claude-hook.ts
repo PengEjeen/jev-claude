@@ -118,7 +118,7 @@ async function main() {
       "Wait for Codex's result before running other workers on the same files. Verify changes and report the checks that actually ran.",
       "If Codex is unavailable or fails, inspect any partial work and continue in Claude within the user's permissions. Honor user restrictions on delegation and writes.",
     ] : hasQaGate ? [
-      `QA GATE: verify one unit of change at a time: run ${codexCommand} verify --unit <name> via Bash from the target checkout, passing only checks covering the changed files as --check '<command>' (the wrapper runs them; Codex cannot) and the requirements and diff scope on stdin through a quoted heredoc with the delimiter JEV_TASK_EOF (<<'JEV_TASK_EOF'). Run the full suite once before commit or merge.`,
+      `QA GATE: verify one unit of change at a time: run ${codexCommand} verify --unit <name> via Bash from the target checkout, passing only checks covering the changed files as --check '<command>' (the wrapper runs them; Codex cannot) and the requirements and diff scope on stdin through a quoted heredoc with the delimiter JEV_TASK_EOF (<<'JEV_TASK_EOF'). Run the full suite and build once, right before a push or merge or on request.`,
       'The task is done only when Codex ends with "VERDICT: PASS". On "VERDICT: FAIL", fix the findings and rerun it, at most twice; then report the findings still open.',
       "If Codex cannot run or returns no verdict, say so. Do not claim that QA passed.",
     ] : []),
@@ -138,7 +138,7 @@ async function main() {
         "This reply is a go-ahead for your own last proposal: if that is code work, call Workflow jev-fanout yourself with it as the request; for commit, push, install or running something, act directly.",
       ] : []),
       "Workers must not share files; if unavoidable, ask the user before using worktree isolation.",
-      "Before reporting done, map each requirement to a check; run existing tests of touched modules too; widen to the whole suite only for shared/public interfaces or high risk; on failure fix and rerun at most twice, then report what still fails.",
+      "Before reporting done, map each requirement to a check; test only what changed plus a type check; full suite before push/merge, or now for auth, money, deletion or migration; on failure fix and rerun at most twice, then report what still fails.",
       ...(djangoReview ? [] : [
         `jev-reviewer only when independent review is needed (security/auth/money/concurrency/data deletion/migration/public API, or doubt tests cannot settle), never to repeat tests already run${hasQaGate ? ", before the QA gate" : ""}; else say "review skipped: <reason>". Fix Must-fix.`,
       ]),

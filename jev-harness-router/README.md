@@ -102,7 +102,7 @@ MOCK=1 npm run route
 
 ### Claude Code and Codex
 
-The workspace's `../install.sh` registers the Claude Code hooks. With the Codex CLI
+The workspace's `../install.sh` registers the Claude Code hooks; it skips its test run when this folder's content already passed it (`JEV_FORCE_TESTS=1` runs it anyway). With the Codex CLI
 installed and signed in, JEV can recommend Codex for independent verification, bug
 reproduction, and focused repairs. Claude launches the task from the target checkout
 using `bin/codex-task.sh`, passing the requirements and relevant changes on stdin;
@@ -235,16 +235,18 @@ most important first. The result keeps every reported entry in `verification.ass
 the routed text has the lead show at most 5 as choices to confirm (all permission, security and data ones even beyond 5),
 saying how many were left out. They start no extra check or agent.
 
-#### Full suite after a code change
+#### Full suite before a push
 
 The planner returns `fullSuite`: the repository's test commands and, where it has them, type check and build, each
 `{cmd, cwd?, kind?, scoped?}`, confirmed in the repository, `[]` when there is none. Compound commands and `cwd`s outside
 the repository are dropped, and code renders each to one string `cd '<dir>' && <cmd>` (absolute only when the request file
-is in the planner's `root`). The result always carries them as `verification.fullSuite`, also for a `direct` plan, and the
-routed text has the lead run each once after a change; after a failed planner the lead looks for the suite itself.
+is in the planner's `root`). The result carries them as `verification.fullSuite`, also for a `direct` plan. After a request
+only the tests of what changed run (plus a type check); the lead runs the full suite and the production build once, right
+before a push or merge, or when the user asks. Exception: a task marked `sensitive` (or with a `tdd` reason other than
+`user-request`) covers authentication or permissions, money, data deletion or a database migration; the result then has
+`verification.runFullSuite: true` and the lead runs the suite in the same request.
 
-A single writing worker gets the same commands and runs them once instead of a separate scoped run. Several writers test
-only what they changed (a type check is allowed); the full test run and build are the lead's. When dependencies are
+Every writing worker, one or several, tests only what it changed. When dependencies are
 missing the planner also returns `install`: a single writer installs first, and for several writers one low-effort step per
 directory installs beside them. Workers prove requirements with kept tests or by reading the code. The done criteria are
 made by code, one per writing task (`<task>.1`, its title and request lines), and `verification.unverified` lists every
@@ -255,9 +257,9 @@ check that did not pass with its note.
 `bin/test-guard.mjs` (registered by `../install.sh`) refuses a test, build, lint or type-check command that already passed
 when nothing changed since: no edit, no other command (a short read-only list aside), the same git state including
 ignored `.env*` files, the same user turn, less than 30 minutes. It guards a `jev-builder` of a request run and the lead of a
-routed turn, so a single worker's pass counts for the lead. Among several writers it also refuses the full test run and
-build. Only a plain command (optionally after `cd <dir> &&`) counts as a pass, and the same command a second time is always
-allowed. It fails open, keeps only hashes under `handoffs/<session id>/guard`, and `JEV_DISABLED=1` turns it off.
+routed turn, so a worker's pass counts for the lead. It also refuses a worker the listed full test run and build, also
+piped, redirected or combined, unless `verification.runFullSuite` applies. Only a plain command (optionally after
+`cd <dir> &&`) counts as a pass, and the same command a second time is always allowed. It fails open, keeps only hashes under `handoffs/<session id>/guard`, and `JEV_DISABLED=1` turns it off.
 Changes outside git that no command or edit shows (a database changed by another process) are not seen.
 
 `args.request` (a call without the gate) has only the user-level catalog embedded at install time.

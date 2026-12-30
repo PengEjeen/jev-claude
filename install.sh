@@ -865,8 +865,24 @@ case "$ACTION" in
         echo "[JEV] Checking TypeScript..."
         npm run typecheck
 
-        echo "[JEV] Running tests..."
-        npm test
+        # The suite is skipped only when exactly this content passed it before; any doubt runs it.
+        passed="${XDG_CACHE_HOME:-$HOME/.cache}/jev-router/suite-passed"
+        content_hash() {
+            local list
+            list="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 -r sha256sum -- 2>/dev/null)" || return 1
+            [[ -n "$list" ]] && printf '%s' "$list" | sha256sum
+        }
+        content="$(content_hash)" || content=""
+        if [[ "${JEV_FORCE_TESTS:-}" != "1" && -n "$content" && "$(cat "$passed" 2>/dev/null)" == "$content" ]]; then
+            echo "[JEV] Tests skipped: this content already passed (JEV_FORCE_TESTS=1 runs them)"
+        else
+            rm -f "$passed"
+            echo "[JEV] Running tests..."
+            npm test
+            if [[ -n "$content" && "$(content_hash)" == "$content" ]]; then
+                { mkdir -p "${passed%/*}" && printf '%s\n' "$content" >"$passed"; } 2>/dev/null || true
+            fi
+        fi
 
         # Settings, agent and rule conflicts are found before the plugin is installed.
         jev_python preflight

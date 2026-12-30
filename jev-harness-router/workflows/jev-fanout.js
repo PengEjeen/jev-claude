@@ -173,6 +173,7 @@ var JEV = (() => {
             unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" },
             kind: { type: "string", enum: ["code", "bug", "other"], description: "bug: fix wrong behaviour; code: any other change of program code; other: documents, configuration, reading" },
             tdd: { type: "string", enum: [...TDD_REASONS], description: "why this task needs test-driven development; leave out for ordinary code, also when it only checks permissions or adds a new table" },
+            sensitive: { type: "boolean", description: "true when the task changes authentication or permissions, money, data deletion or a database migration; otherwise leave out" },
             skills: { type: "array", items: PICK, description: "extra skills from the catalog this task clearly needs; normally left out" },
             mcp: { ...PICK, description: "the one MCP server from the catalog, only when this task needs an external service or the user names the server; normally left out" }
           },
@@ -266,6 +267,7 @@ var JEV = (() => {
         unverified: str(item.unverified),
         kind: oneOf(item.kind, ["code", "bug", "other"]),
         tdd: oneOf(item.tdd, TDD_REASONS),
+        sensitive: item.sensitive === true || void 0,
         skills: Array.isArray(item.skills) ? item.skills.flatMap((s) => pick(s) ?? []) : void 0,
         mcp: pick(item.mcp)
       }));
@@ -342,7 +344,8 @@ var JEV = (() => {
       return { out, none: !given?.length };
     };
     const suite = commands("fullSuite"), install = commands("install").out;
-    return { ok: true, tasks, notes, ...common && { common }, ...requestEnd && { requestEnd }, ...fileLines && { fileLines }, ...findings && { findings }, ...suite.out && (suite.out.length || suite.none) && { fullSuite: suite.out }, ...install?.length && { install }, ...root.startsWith("/") && { root } };
+    const runFullSuite = tasks.some((t) => t.sensitive || t.tdd && t.tdd !== "user-request");
+    return { ok: true, tasks, notes, ...runFullSuite && { runFullSuite }, ...common && { common }, ...requestEnd && { requestEnd }, ...fileLines && { fileLines }, ...findings && { findings }, ...suite.out && (suite.out.length || suite.none) && { fullSuite: suite.out }, ...install?.length && { install }, ...root.startsWith("/") && { root } };
   }
   function renderSuite(list, root, requestFile) {
     const [base, inside] = requestFile?.split("/.jev/requests/") ?? [];
@@ -837,7 +840,7 @@ const request = requestFile ? `(request stored in ${requestFile})` : typeof a.re
 const locks = {}
 if (a.model) locks.model = a.model
 if (a.effort) locks.effort = a.effort
-let plan = null, fullSuite, suite = [], installs = []
+let plan = null, fullSuite, runFullSuite, suite = [], installs = []
 if (request) {
   let found = null, errors = null, attempts = 1
   // The gate writes the project's catalog beside the request file; args.request has only the snapshot embedded at install time.
@@ -847,7 +850,7 @@ if (request) {
   const rules = `Rules for this exploration:
 - Investigate the repository first: its structure, the change targets of the request, and the dependencies among them (who produces or consumes which interface, which tasks edit the same file or data model). Not knowing the scope is a reason to read the code, never to assume one task. Read only as far as the decomposition and the dependency judgment need; leave implementation details to the workers.
 - Build the work graph from that. Bundle tightly coupled work into ONE task (same file, same data model, or one side produces an interface the other consumes inside one feature; give such tasks the same feature id). Keep truly independent work as separate tasks with disjoint writes.
-- When the work is one coupled unit, say so as soon as you see it: stop exploring (read only what fullSuite still needs) and return one task with minimal fields (id, title, refs, writes, size and, where they apply, kind, tdd, difficulty, risk, skills, mcp), no contract and at most a pointer or two as findings. Its writes may name a directory you have not opened. With 2 or more tasks, confirm every writes path in the repository first: overlap between tasks is judged from them.
+- When the work is one coupled unit, say so as soon as you see it: stop exploring (read only what fullSuite still needs) and return one task with minimal fields (id, title, refs, writes, size and, where they apply, kind, tdd, sensitive, difficulty, risk, skills, mcp), no contract and at most a pointer or two as findings. Its writes may name a directory you have not opened. With 2 or more tasks, confirm every writes path in the repository first: overlap between tasks is judged from them.
 - Per task return: id, title, refs, requirement, reads, writes (real repository-relative paths you confirmed exist, or new files in existing directories; leave out only when the task changes no file), dependsOn, shared interface or foundation files, size (small|medium|large), difficulty, risk, feature, contract, findings, unverified (what you did not check or could not confirm; omit when nothing).
 - ${requestFile ? 'refs: the line ranges of the request file that hold the task\'s part, such as "12-20" or "7" (the line numbers the Read tool shows). The worker reads those lines itself. common: the ranges that apply to every task (constraints, compatibility, how to test), listed once there. Put every line of the request, headings and blank lines too, in some refs or in common. Also return fileLines (the last line number of the file) and requestEnd (the last line of the request itself, before any list of attached files or the context section); refs go past requestEnd only for something the work needs there (an attached file, the proposal a go-ahead points at).' : 'refs: the exact headings of the request whose sections hold the task\'s part; the workflow cuts those sections into the worker prompt. common: the headings that apply to every task, listed once there. Put every part of the request in some refs or in common. When the request has no headings, give empty refs: the worker then gets the whole request.'}
 - Never copy or retell the request. requirement is only what the referenced text does not say in one place: an interpretation, the boundary to another task, or a constraint from elsewhere in the request. One or two sentences; normally left out.
@@ -886,6 +889,7 @@ if (request) {
     suite = JEV.renderSuite(found.fullSuite || [], found.root, requestFile)
     installs = JEV.renderSuite(found.install || [], found.root, requestFile).map(c => c.cmd)
     fullSuite = found.fullSuite && suite.map(({ scoped, ...c }) => c)
+    runFullSuite = found.runFullSuite
   }
   // an invalid list never runs: the single builder gets the whole request instead
   plan = found ? JEV.planRequest(found.tasks, { request, common: found.common, requestEnd: found.requestEnd, fileLines: found.fileLines, findings: found.findings, ...(requestFile && { requestFile }), locks, catalog: JEV_CATALOG }) : {
@@ -908,7 +912,7 @@ const planOut = () => {
 // direct: the plan shows the work is small or coupled, so the lead does it; no worker starts and the plan carries the handoff
 if (plan && plan.strategy === 'direct') {
   log('jev-fanout: the lead executes this directly, no worker started')
-  return { plan: planOut(), results: [], verification: { ...JEV.summarizeVerification([], []), ...(fullSuite && { fullSuite }) } }
+  return { plan: planOut(), results: [], verification: { ...JEV.summarizeVerification([], []), ...(fullSuite && { fullSuite }), ...(runFullSuite && { runFullSuite }) } }
 }
 const MAX_RUN = 16, MAX_INJECT = 6000, MAX_DEP = 2000, MAX_CONTRACT = 2400, MAX_NOTE = 600, MIN_SUMMARY = 300
 if (a.mode != null && a.mode !== 'parallel' && a.mode !== 'pipeline') throw new Error("jev-fanout: args.mode must be 'parallel' or 'pipeline'")
@@ -1030,26 +1034,24 @@ const inject = p => {
   if (cutAny) log('jev-fanout: some dependency facts were cut to fit the injection budget; the full results are in the final rows')
   return out ? `Facts from the steps you depend on (trimmed to ${MAX_INJECT} chars total; not their full output):\n${out}\n` : ''
 }
-// Request mode only: how much a writer tests depends on whether it is the only one. args.pieces prompts stay as they were.
+// Request mode only: workers test what they changed; a single writer also installs missing dependencies. args.pieces prompts stay as they were.
 const alone = writers.length === 1
 const testing = () => [
   'A requirement is proved by the tests kept in the repository or by reading the code: no throwaway test, live server or browser harness unless the request asks for one (a small temporary script to debug a real failure is fine). Name in open what you did not check.',
   ...(installs.length ? [alone
     ? `Dependencies are missing: before you test, run each of these once, exactly as written:\n${installs.join('\n')}`
     : `A separate step is installing the missing dependencies (${installs.join('; ')}): do not install there; if they are still missing when you test, report env-blocked.`] : []),
-  !alone ? 'Other workers are editing too: run only the tests of what you changed, once at the end, again only after a fix; a type check is allowed. The full test run and the production build belong to the lead: report no check for them.'
-    : suite.length ? `You are the only worker editing files: instead of a separate scoped test run, run these commands once at the end (again only after a fix), each exactly as written:\n${suite.map(c => c.cmd).join('\n')}`
-      : 'Run the tests of what you changed once at the end, again only after a fix.',
+  `${alone ? '' : 'Other workers are editing too. '}Test only what you changed (the changed test files, the tests of the changed modules, or the runner's related mode such as \`vitest related\`), plus a type check where the project has one: once after your edits are complete, and after a failure rerun only what failed. The full test run and the production build belong to the lead: report no check for them.`,
 ].join('\n')
 // The plan marker is the prompt's first line, so p.prompt goes first, untouched.
 const prompt = p => {
   const guarded = request && !p.readOnly
-  const listed = guarded && alone && (suite.length || installs.length)
+  const listed = guarded && alone && installs.length
   return p.prompt + '\n\n' + inject(p) +
     (p.readOnly ? 'Read-only: do not edit any file. Report what you found.' : `${p.prompt.includes('Edit only these files') ? '' : `Edit only these files: ${p.files.join(', ')}. `}${guarded ? `${testing()}\n` : ''}Report commands run, results, files changed.\nBash: one plain command per call; avoid compound commands${listed ? ' (except the `cd ... && ...` commands listed above, which you run as written)' : ''}, brace expansion and shell variables. Never \`sleep\` to wait for other workers, and test only your own module unless your task says otherwise.`) +
     '\nReturn the structured result: ok (true only if the work is done and verified), summary, files changed, checks run (cmd, pass), followups; also decisions (implementation choices), assumptions (behaviour the request does not state and you decided, for the user to confirm; ' + ASSUMPTION_RULE + '; keep these apart from decisions), contract (exact interfaces) and open (unresolved or untested) as short separate fields, not inside the summary.' +
     // bin/test-guard.mjs reads the last such line of the first prompt: keep it last
-    (guarded ? `\n[JEV guard] ${JSON.stringify({ writers: alone ? 'one' : 'several', suite })}` : '')
+    (guarded ? `\n[JEV guard] ${JSON.stringify({ suite, ...(runFullSuite && { runFullSuite }) })}` : '')
 }
 
 let active = 0
@@ -1141,5 +1143,5 @@ if (a.reviewer) {
   out.push({ id: 'review', title: 'review', status: j.status, ...(j.summary ? { result: j.summary } : {}), ...(j.reason ? { reason: j.reason } : {}) })
 }
 if (!request) return out
-// the lead always gets the suite commands; the test guard refuses a repeat of one that already passed on this tree
-return { plan: planOut(), results: out, verification: { ...JEV.summarizeVerification(plan ? plan.pieces : [], out), ...(fullSuite && { fullSuite }) } }
+// the lead keeps the suite commands for the push; runFullSuite says to run them in this request already
+return { plan: planOut(), results: out, verification: { ...JEV.summarizeVerification(plan ? plan.pieces : [], out), ...(fullSuite && { fullSuite }), ...(runFullSuite && { runFullSuite }) } }

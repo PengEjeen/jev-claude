@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { boardDir } from "./board-lib.mjs";
 
 const PASS_MS = 30 * 60 * 1000;
@@ -27,6 +27,50 @@ function parse(command, cwd) {
     cmd = cmd.slice(cd[0].length);
   }
   return !cmd || /[;&|<>`$()\r\n]/.test(cmd) ? null : { dir, cmd };
+}
+
+// A redirection, an operator or a word of quotes, escapes and plain variables; $( ), backticks and ( ) match nothing.
+const TOKEN = /(?<gap>[ \t]+|\\\n)|(?<redirect>(?:\d*(?:>>|>\||>|<)|&>>?)(?:&[\d-]|[ \t]*(?:'[^']*'|"(?:\\.|[^"\\`])*"|[^\s'";&|<>`()]+))?)|(?<op>&&|\|\||[;&|\n])|(?<word>(?:'[^']*'|"(?:\\.|[^"\\`])*"|\\.|\$(?!\()|[^\s'"\\;&|<>`()$])+)/y;
+
+/** The {dir, cmd} parts of a piped, redirected or combined command; [] when it cannot be read (so it is allowed). */
+function segments(command, cwd) {
+  if (command.includes("<<")) return [];
+  const out = [];
+  let dir = cwd, words = [], comment = false;
+  const end = (op) => {
+    if (words[0] === "cd") {
+      // a cd in a pipeline or background job does not move the shell
+      if (op !== "|" && op !== "&") {
+        const to = words.length === 2 ? unquote(words[1]) : "~";
+        dir = /^[~-]|\$/.test(to) ? null : isAbsolute(to) ? to : dir && resolve(dir, to);
+      }
+    } else if (words.length && dir) out.push({ dir, cmd: words.join(" ") });
+    words = [];
+  };
+  for (let at = 0; at < command.length; at = TOKEN.lastIndex) {
+    TOKEN.lastIndex = at;
+    const m = TOKEN.exec(command);
+    if (!m) return [];
+    const { op, word } = m.groups;
+    if (op === "\n") comment = false;
+    else if (word?.startsWith("#")) comment = true;
+    if (comment) continue;
+    if (word) words.push(word);
+    if (op) end(op);
+  }
+  end("");
+  return out;
+}
+
+/** The part of a command that starts a listed full test run or production build. */
+function fullRun(command, cwd, suite) {
+  const full = suite
+    .filter((c) => (c?.kind === "test" || c?.kind === "build") && typeof c.cmd === "string" && c.scoped !== c.cmd)
+    .flatMap((c) => segments(c.cmd, cwd).map((s) => ({ ...s, kind: c.kind, scoped: c.scoped })));
+  for (const s of segments(command, cwd)) {
+    const hit = full.find((f) => f.dir === s.dir && f.cmd === s.cmd);
+    if (hit) return hit;
+  }
 }
 
 const READ_ONLY = /^(?:git(?:\s+-C\s+\S+)?\s+(?:status|diff|log|show)|ls|cat|rg|grep|head|tail)(?=\s|$)/;
@@ -170,12 +214,18 @@ function main() {
     return;
   }
 
+  let who;
+  try { who = scope(input); } catch { /* unknown scope: still counts as a command below */ }
+  const full = who?.guard && !who.guard.runFullSuite && fullRun(command, input.cwd, who.guard.suite);
+  if (full) {
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const instead = full.kind === "build" ? "Run a type check instead" : `Run only the tests of what you changed${full.scoped ? ` (${full.scoped})` : ""} or a type check`;
+    if (refuse(state, hash(input.cwd, command), fingerprint(full.dir) ?? "-", input.agent_id, `the full test run and the production build belong to the lead, right before a push or merge. ${instead}, and report no check for this command.`)) return;
+  }
   if (!plain) return touch(state);
   const key = hash(plain.dir, plain.cmd);
   const passFile = join(state, `pass-${key}.json`);
   // a repository's own check script is known from the builder's guard line or from an earlier pass
-  let who;
-  try { who = scope(input); } catch { /* unknown scope: still counts as a command below */ }
   const listed = who?.guard?.suite.find((c) => {
     const p = typeof c?.cmd === "string" ? parse(c.cmd, input.cwd) : null;
     return p && p.dir === plain.dir && p.cmd === plain.cmd;
@@ -185,10 +235,6 @@ function main() {
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const fp = fingerprint(plain.dir);
 
-  if (who.guard?.writers === "several" && (listed?.kind === "test" || listed?.kind === "build") && listed.scoped !== listed.cmd) {
-    const instead = listed.kind === "build" ? "Run a type check instead" : `Run only the tests of the files you changed${listed.scoped ? ` (${listed.scoped})` : ""} or a type check`;
-    if (refuse(state, key, fp ?? "-", input.agent_id, `several workers are editing, so the full test run and the production build belong to the lead. ${instead}, and report no check for this command.`)) return;
-  }
   const turn = planTurn(input.session_id);
   const turnId = turn ? `${turn.transcript}:${turn.since}` : String(input.prompt_id ?? "");
   const pass = readJson(passFile);

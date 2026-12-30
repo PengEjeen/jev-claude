@@ -35,10 +35,10 @@ function turn(since: number) {
 type Agent = { agent_id?: string; agent_type?: string };
 const LEAD: Agent = {};
 /** A workflow jev-builder whose first prompt carries the guard line. */
-function builder(id: string, writers: "one" | "several" = "one", suite: object[] = []): Agent {
+function builder(id: string, suite: object[] = [], extra: object = {}): Agent {
   const dir = join(temp, "project", SESSION, "subagents/workflows/wf_1");
   mkdirSync(dir, { recursive: true });
-  const prompt = `  do it\n  [JEV guard] {"writers":"quoted","suite":[]}\n  [JEV guard] ${JSON.stringify({ writers, suite })}`;
+  const prompt = `  do it\n  [JEV guard] {"suite":[],"runFullSuite":true}\n  [JEV guard] ${JSON.stringify({ suite, ...extra })}`;
   writeFileSync(join(dir, `agent-${id}.jsonl`), [{ type: "user", message: { content: prompt } }, { type: "assistant", message: { content: [] } }].map(r => JSON.stringify(r)).join("\n"));
   return { agent_id: id, agent_type: "jev-builder" };
 }
@@ -150,7 +150,7 @@ describe("repeat rule", () => {
   });
 });
 
-describe("several writers", () => {
+describe("full run", () => {
   const suite = [
     { cmd: "cd '.' && npm test", kind: "test", scoped: "npx vitest run <file>" },
     { cmd: "cd '.' && ./check.sh", kind: "build" },
@@ -158,18 +158,44 @@ describe("several writers", () => {
     { cmd: "cd '.' && npm run lint" },
     { cmd: "cd '.' && pytest", kind: "test", scoped: "cd '.' && pytest" },
   ];
-  it("refuses the full test run and build once, with the scoped alternative", () => {
-    const a = builder("a1", "several", suite);
-    expect(bash(a, "npm test")).toMatch(/belong to the lead\..*npx vitest run <file>.*type check/);
+  it("refuses a builder the full test run and build once, with the scoped alternative", () => {
+    const a = builder("a1", suite);
+    expect(bash(a, "npm test")).toMatch(/belong to the lead.*npx vitest run <file>.*type check/);
     expect(bash(a, "npm test")).toBeUndefined();
     expect(bash(a, "./check.sh")).toMatch(/Run a type check instead/);
   });
-  it("allows a type check, lint, a scoped run, and a suite that cannot be narrowed", () => {
-    const a = builder("a1", "several", suite);
-    for (const c of ["npm run typecheck", "npm run lint", "pytest", "npx vitest run a.test.ts"]) expect(bash(a, c), c).toBeUndefined();
+  it.each([
+    "npm test | tail -20",
+    "npm test 2>&1 | tail -20",
+    "npm test > out.log 2>&1",
+    "npm test &>/dev/null; echo $?",
+    "npm run typecheck && npm test",
+    "cd . && npm run lint; npm test || true",
+    "echo start\nnpm test",
+  ])("refuses it inside %j, then allows the second attempt", (command) => {
+    const a = builder("a1", suite);
+    expect(bash(a, command)).toContain("belong to the lead");
+    expect(bash(a, command)).toBeUndefined();
   });
-  it("lets the single writer run the same commands, its own script included", () => {
-    const a = builder("a1", "one", suite);
+  it.each([
+    "npm test -- a.test.ts 2>&1 | tail",
+    "npx vitest run a.test.ts && npm run typecheck",
+    "npm run typecheck | tail",
+    "npm run lint; pytest",
+    "cd sub && npm test | tail",
+    "cd $DIR && npm test | tail",
+    "echo 'npm test' | cat",
+    "echo \"$(npm test)\"",
+    "true # ; npm test",
+    "cat <<EOF\nnpm test\nEOF",
+  ])("allows %j", (command) => expect(bash(builder("a1", suite), command)).toBeUndefined());
+  it("allows the full run when the guard line carries the exception flag", () => {
+    const a = builder("a1", suite, { runFullSuite: true });
+    for (const c of ["npm test", "./check.sh | tail"]) expect(bash(a, c), c).toBeUndefined();
+  });
+  it("leaves the lead free and counts a builder's pass for it", () => {
+    expect(bash(LEAD, "npm test | tail")).toBeUndefined();
+    const a = builder("a1", suite, { runFullSuite: true });
     expect(bash(a, "./check.sh")).toBeUndefined();
     expect(bash(LEAD, `cd '${repo}' && ./check.sh`)).toContain("already passed");
   });

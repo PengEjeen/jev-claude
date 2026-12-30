@@ -8,7 +8,7 @@ export type Kind = "code" | "bug" | "other";
 const TDD_REASONS = ["money", "auth", "security", "data-deletion", "data-migration", "user-request"] as const;
 /** A catalog key the planner picked and its one-line reason; without a reason the pick is dropped. */
 export type Pick = { key: string; reason?: string };
-export type Candidate = { id: string; title: string; refs?: string[]; requirement?: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; feature?: string; contract?: string; findings?: string; unverified?: string; kind?: Kind; tdd?: (typeof TDD_REASONS)[number]; skills?: Pick[]; mcp?: Pick };
+export type Candidate = { id: string; title: string; refs?: string[]; requirement?: string; reads?: string[]; writes?: string[]; dependsOn?: string[]; shared?: string[]; size?: Size; difficulty?: Level; risk?: Level; feature?: string; contract?: string; findings?: string; unverified?: string; kind?: Kind; tdd?: (typeof TDD_REASONS)[number]; sensitive?: boolean; skills?: Pick[]; mcp?: Pick };
 export type Piece = { id: string; title: string; prompt: string; agentType: "jev-builder" | "jev-explorer"; model?: "haiku" | "sonnet" | "opus"; effort?: "low" | "medium" | "high" | "xhigh" | "max"; readOnly: boolean; files: string[]; dependsOn: string[]; criteria?: Criterion[]; skills?: Skills; mcp?: string };
 /** role: preloaded by the agent definition; policy: from the Superpowers delegation rule; extra: picked by the planner for this work. */
 export type Skills = { role?: string[]; policy?: string[]; extra?: string[] };
@@ -81,6 +81,7 @@ export const CANDIDATE_SCHEMA = {
           unverified: { type: "string", description: "what you did not check or could not confirm and the worker must verify before relying on it; leave out when there is nothing" },
           kind: { type: "string", enum: ["code", "bug", "other"], description: "bug: fix wrong behaviour; code: any other change of program code; other: documents, configuration, reading" },
           tdd: { type: "string", enum: [...TDD_REASONS], description: "why this task needs test-driven development; leave out for ordinary code, also when it only checks permissions or adds a new table" },
+          sensitive: { type: "boolean", description: "true when the task changes authentication or permissions, money, data deletion or a database migration; otherwise leave out" },
           skills: { type: "array", items: PICK, description: "extra skills from the catalog this task clearly needs; normally left out" },
           mcp: { ...PICK, description: "the one MCP server from the catalog, only when this task needs an external service or the user names the server; normally left out" },
         },
@@ -120,7 +121,7 @@ function normPath(p: string): string | null {
 const overlaps = (a: string, b: string) => a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const anyOverlap = (xs: string[], ys: string[]) => xs.some(x => ys.some(y => overlaps(x, y)));
 
-export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; common?: string[]; requestEnd?: number; fileLines?: number; findings?: string; fullSuite?: SuiteCommand[]; install?: SuiteCommand[]; root?: string } | { ok: false; error: string[] } {
+export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[]; notes: string[]; common?: string[]; requestEnd?: number; fileLines?: number; findings?: string; fullSuite?: SuiteCommand[]; install?: SuiteCommand[]; root?: string; runFullSuite?: true } | { ok: false; error: string[] } {
   const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.tasks) ? raw.tasks : null;
   if (!list) return { ok: false, error: ["expected {tasks:[...]} or an array of candidates"] };
   const notes: string[] = [];
@@ -167,7 +168,7 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
       reads: paths("reads"), writes: paths("writes"), shared: paths("shared"),
       size: oneOf(item.size, ["small", "medium", "large"]), difficulty: oneOf(item.difficulty, ["low", "medium", "high"]), risk: oneOf(item.risk, ["low", "medium", "high"]),
       feature: str(item.feature), contract: str(item.contract), findings: str(item.findings), unverified: str(item.unverified),
-      kind: oneOf(item.kind, ["code", "bug", "other"]), tdd: oneOf(item.tdd, TDD_REASONS), skills: Array.isArray(item.skills) ? item.skills.flatMap(s => pick(s) ?? []) : undefined, mcp: pick(item.mcp),
+      kind: oneOf(item.kind, ["code", "bug", "other"]), tdd: oneOf(item.tdd, TDD_REASONS), sensitive: item.sensitive === true || undefined, skills: Array.isArray(item.skills) ? item.skills.flatMap(s => pick(s) ?? []) : undefined, mcp: pick(item.mcp),
     }));
   });
   if (!tasks.length) return { ok: false, error: [...errors, "no usable candidate tasks"] };
@@ -239,7 +240,9 @@ export function normalizeCandidates(raw: unknown): { ok: true; tasks: Candidate[
   };
   const suite = commands("fullSuite"), install = commands("install").out;
   // all rejected: leave the field out, so the lead looks for the suite instead of reporting that there is none
-  return { ok: true, tasks, notes, ...(common && { common }), ...(requestEnd && { requestEnd }), ...(fileLines && { fileLines }), ...(findings && { findings }), ...(suite.out && (suite.out.length || suite.none) && { fullSuite: suite.out }), ...(install?.length && { install }), ...(root.startsWith("/") && { root }) };
+  // a change of access, money or data gets the full suite within the request, not only before the push
+  const runFullSuite = tasks.some(t => t.sensitive || (t.tdd && t.tdd !== "user-request"));
+  return { ok: true, tasks, notes, ...(runFullSuite && { runFullSuite }), ...(common && { common }), ...(requestEnd && { requestEnd }), ...(fileLines && { fileLines }), ...(findings && { findings }), ...(suite.out && (suite.out.length || suite.none) && { fullSuite: suite.out }), ...(install?.length && { install }), ...(root.startsWith("/") && { root }) };
 }
 
 /**

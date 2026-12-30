@@ -274,11 +274,12 @@ describe("gate: simple passes, unknown scope routes", () => {
     expect(r.text).toContain("verification.unverified");
     expect(r.text).toContain("verification.interfaces");
     expect(r.text).not.toContain("finish at once");
-    expect(r.text).toMatch(/all rows are back.*run each command of verification\.fullSuite once yourself, exactly as written.*parallel in one message.*do not have a worker run them.*refusal that names an earlier pass counts as that command passed/);
+    expect(r.text).toMatch(/Do not run verification\.fullSuite or the production build for this request.*before a push or merge/);
+    expect(r.text).toMatch(/verification\.runFullSuite is true.*run each command of verification\.fullSuite once yourself, exactly as written.*parallel in one message.*do not have a worker run them.*refusal that names an earlier pass counts as that command passed/);
     expect(r.text).toMatch(/also fails without the change.*reported, not fixed.*rerun only the failing command, at most twice.*never as passed/);
-    expect(r.text).toContain("If the list is empty, say no full suite was found");
-    expect(r.text).toMatch(/field is absent.*planner failed.*find the repository's full-suite commands yourself/);
-    expect(r.text).toContain("which full-suite commands ran with their result");
+    expect(r.text).toContain("If that list is empty, say no full suite was found");
+    expect(r.text).toMatch(/planner failed.*exception kind.*find the repository's full-suite commands yourself/);
+    expect(r.text).toContain("that the full suite was not run and runs before the push");
     expect(r.text).toContain("rerun only the tests related to the fix");
     expect(r.text).toContain("no reviewer or other verification agent");
     expect(r.text).toContain("what you checked and what you fixed");

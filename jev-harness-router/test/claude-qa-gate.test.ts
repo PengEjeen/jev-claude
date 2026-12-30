@@ -71,7 +71,7 @@ describe("prompt hook QA gate", () => {
     expect(gate).toMatch(/one unit of change at a time/i);
     expect(gate).toContain("--unit");
     expect(gate).toMatch(/only checks covering the changed files/i);
-    expect(gate).toMatch(/full suite once before commit or merge/i);
+    expect(gate).toMatch(/full suite and build once, right before a push or merge/i);
     expect(gate.length).toBeLessThan(500);
   });
 

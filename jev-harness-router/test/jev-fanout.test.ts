@@ -289,7 +289,7 @@ describe("jev-fanout source", () => {
 // Request mode runs against a stub of the bundled core, so these tests do not depend on src/workflow-core.ts.
 const STUB = `var JEV = {
   CANDIDATE_SCHEMA: { type: 'object', title: 'stub' },
-  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], common: raw.common, requestEnd: raw.requestEnd, fileLines: raw.fileLines, fullSuite: raw.fullSuite } : { ok: false, error: ['bad', 'worse'] },
+  normalizeCandidates: raw => raw && Array.isArray(raw.tasks) && raw.tasks.length ? { ok: true, tasks: raw.tasks, notes: ['n1'], common: raw.common, requestEnd: raw.requestEnd, fileLines: raw.fileLines, fullSuite: raw.fullSuite, runFullSuite: raw.runFullSuite } : { ok: false, error: ['bad', 'worse'] },
   planRequest: (tasks, o) => ({ strategy: tasks.length > 1 ? 'parallel' : 'single', candidateStrategy: 'parallel', reason: 'stub', bundles: [], routing: [], notes: [],
     pieces: tasks.map(t => ({ id: t.id, title: t.title, prompt: t.requirement + (o.common ? ' [common:' + o.common + ' end:' + o.requestEnd + ' of:' + o.fileLines + ']' : '') + (o.requestFile ? ' [file:' + o.requestFile + ']' : ''), agentType: 'jev-builder', readOnly: false, files: t.writes, dependsOn: t.dependsOn || [], ...(o.locks.model && { model: o.locks.model }), ...(o.locks.effort && { effort: o.locks.effort }) })) }),
   summarizeVerification: (ps, rows) => ({ unverified: [], interfaces: [], seen: rows.map(r => r.id) }),
@@ -493,18 +493,19 @@ describe("jev-fanout direct outcome (real core)", () => {
   const guardOf = (prompt: string) => JSON.parse(/\n\[JEV guard\] (.+)$/.exec(prompt)![1]!);
   const suite = { fullSuite: [{ cmd: "npm test", kind: "test" }], install: [{ cmd: "npm ci", cwd: "web" }], root: "/repo" };
   const big = (id: string) => ({ id, title: id, requirement: `do ${id}`, writes: [`${id}/`], size: "large" });
-  it("a single writer gets the lead's suite commands and installs first; the guard line comes last", async () => {
+  it("a single writer installs first but gets no full-suite order; the guard line comes last", async () => {
     const calls: Calls = [];
     const out = await runReal({ requestFile: "/repo/.jev/requests/r.md" }, { ...suite, requestEnd: 1, fileLines: 1, tasks: [big("a")] }, calls);
     expect(out.verification.fullSuite).toEqual([{ cmd: "cd '/repo' && npm test", kind: "test" }]);
     expect(calls.map(c => c.opts.label)).toEqual(["plan", "a"]);
     const prompt = calls[1]!.prompt;
-    expect(prompt).toContain("\ncd '/repo' && npm test\n");
+    expect(prompt.slice(0, prompt.lastIndexOf("[JEV guard]"))).not.toContain("npm test");
+    expect(prompt).not.toContain("only worker");
     expect(prompt).toContain("\ncd '/repo/web' && npm ci\n");
-    expect(prompt).toContain("only worker");
-    expect(guardOf(prompt)).toEqual({ writers: "one", suite: [{ cmd: "cd '/repo' && npm test", kind: "test" }] });
+    expect(guardOf(prompt)).toEqual({ suite: [{ cmd: "cd '/repo' && npm test", kind: "test" }] });
+    expect(out.verification).not.toHaveProperty("runFullSuite");
   });
-  it("several writers leave the suite to the lead and get one install step per directory that holds nobody", async () => {
+  it("several writers get one install step per directory that holds nobody", async () => {
     const calls: Calls = [], logs: string[] = [];
     const plan = { ...suite, tasks: [big("a"), big("b")] };
     await new AsyncFunction("args", "agent", "parallel", "log", src)({ request: "x" }, async (prompt: string, opts: Opts) => {
@@ -516,11 +517,22 @@ describe("jev-fanout direct outcome (real core)", () => {
     expect(calls[1]!.prompt).toContain("cd 'web' && npm ci");
     expect(calls[1]!.prompt).not.toContain("[JEV guard]");
     for (const c of calls.slice(2)) {
-      expect(c.prompt).not.toContain("only worker");
       expect(c.prompt).toContain("env-blocked");
-      expect(guardOf(c.prompt).writers).toBe("several");
+      expect(c.prompt).toContain("Other workers are editing too");
     }
     expect(logs.some(l => l.includes("dependency install failed (cd 'web' && npm ci): no network"))).toBe(true);
+  });
+  it.each([
+    ["sensitive", { sensitive: true }, true],
+    ["a tdd reason", { tdd: "data-migration" }, true],
+    ["user-requested tdd and high risk only", { tdd: "user-request", risk: "high" }, false],
+  ])("sets the full-suite exception flag from %s", async (_n, extra, set) => {
+    const calls: Calls = [];
+    const out = await runReal({ request: "x" }, { ...suite, tasks: [{ ...big("a"), ...extra }] }, calls);
+    expect(out.verification.runFullSuite).toBe(set ? true : undefined);
+    expect(guardOf(calls.at(-1)!.prompt).runFullSuite).toBe(set ? true : undefined);
+    const direct = await runReal({ request: "x" }, { tasks: [{ id: "a", title: "a", requirement: "r", writes: ["a.ts"], size: "small", ...extra }] });
+    expect(direct.verification.runFullSuite).toBe(set ? true : undefined);
   });
   it("args.pieces and read-only workers get no guard line", async () => {
     const calls: Calls = [];
@@ -603,7 +615,7 @@ describe("jev-fanout skills and MCP (real core)", () => {
     expect(calls[1]!.prompt).not.toContain("catalog.json");
     expect(calls[0]!.prompt).toMatch(/return tdd only when.*\(money\).*main purpose \(auth\).*\(user-request\).*checks permissions, adds a new table or saves records is not enough/);
     expect(calls[0]!.prompt).toMatch(/None is the normal answer.*external service or the user names the server.*without a reason it is dropped/);
-    expect(calls[1]!.prompt).toContain("once at the end, again only after a fix");
+    expect(calls[1]!.prompt).toContain("once after your edits are complete");
     expect(calls[1]!.prompt).not.toContain("test-driven");
   });
   it("returns a worker's assumptions in verification.assumptions and starts nothing for them", async () => {

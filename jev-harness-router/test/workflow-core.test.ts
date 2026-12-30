@@ -275,7 +275,7 @@ describe("normalizeCandidates", () => {
   });
   it("describes only Candidate fields", () => {
     expect(Object.keys((CANDIDATE_SCHEMA as any).properties.tasks.items.properties).sort()).toEqual(
-      ["contract", "dependsOn", "difficulty", "feature", "findings", "id", "kind", "mcp", "reads", "refs", "requirement", "risk", "shared", "size", "skills", "tdd", "title", "unverified", "writes"],
+      ["contract", "dependsOn", "difficulty", "feature", "findings", "id", "kind", "mcp", "reads", "refs", "requirement", "risk", "sensitive", "shared", "size", "skills", "tdd", "title", "unverified", "writes"],
     );
   });
 });
